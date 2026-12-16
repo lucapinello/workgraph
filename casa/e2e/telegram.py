@@ -67,6 +67,9 @@ class Telegram:
         """Somebody writes to one of the helpers."""
         said = {"message_id": self._next(), "text": text, **self._from(person)}
         said["from"]["username"] = at_name
+        if text.startswith("/"):
+            length = len(text.split()[0])
+            said["entities"] = [{"type": "bot_command", "offset": 0, "length": length}]
         self._deliver(bot, message=said)
 
     def sends(self, person, bot, **what):

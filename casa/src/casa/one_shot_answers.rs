@@ -30,6 +30,7 @@ use crate::notify::ownership;
 use crate::notify::telegram::{TelegramChannel, TelegramConfig};
 use crate::notify::telegram_family_commands as family_commands;
 use crate::notify::telegram_group::{Election, parse_at_mention_tokens};
+use crate::notify::telegram_photo::shopping_now;
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -349,10 +350,16 @@ pub(crate) fn compose_family_reply_on(
         eprintln!("[casa] could not read the regular jobs: {e:#}");
         vec![]
     });
+    let shopping = (cmd.keyword == "/shopping").then(shopping_now);
+    let shopping = shopping.and_then(|list| {
+        list.inspect_err(|e| eprintln!("[casa] could not read the shopping list: {e:#}"))
+            .ok()
+    });
     let ctx = family_commands::CommandContext {
         graph: graph.as_ref(),
         roster: &roster,
         plans: &plans,
+        shopping: shopping.as_ref(),
         today,
         now,
         upcoming: &upcoming,

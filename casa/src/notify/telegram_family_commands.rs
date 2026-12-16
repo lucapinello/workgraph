@@ -43,6 +43,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, NaiveDate, Utc};
 
+use super::errand::ShoppingModel;
 use super::family_plan::{self, PlanDoc};
 use super::ownership::{Domain, OwnerMap};
 use super::telegram_standup::{self, StandupMember, humanize_title};
@@ -100,9 +101,10 @@ pub struct CommandContext<'a> {
     pub graph: Option<&'a WorkGraph>,
     /// The ordered project-local Telegram roster (for `/standup`).
     pub roster: &'a [StandupMember],
-    /// Parsed weekly plans, sorted oldest→newest (for `/dinner`, `/shopping`,
-    /// `/week`).
+    /// Parsed weekly plans, sorted oldest→newest (for `/dinner`, `/week`).
     pub plans: &'a [PlanDoc],
+    /// The shopping list as it is now (for `/shopping`), `None` when it cannot be read.
+    pub shopping: Option<&'a ShoppingModel>,
     /// The date "today" is resolved to (dinner + current-week selection).
     pub today: NaiveDate,
     /// The instant "now" for scheduling math (`/reminders`).
@@ -130,7 +132,7 @@ pub static FAMILY_COMMANDS: &[FamilyCommand] = &[
         keyword: "/shopping",
         domain: Domain::Shopping,
         description: "This week's shopping list",
-        data_source: "current week plan — shopping list",
+        data_source: "the house's website — the list as it is now",
         kind: CommandKind::Single,
         compose: compose_shopping,
     },
@@ -259,29 +261,31 @@ fn compose_dinner(ctx: &CommandContext<'_>) -> String {
     }
 }
 
-/// `/shopping` — Otto. THIS week's shopping list, phone-friendly, one block per
-/// store section.
-///
-/// A week with no plan of its own must decline, never borrow another week's list and
-/// present it as this week's.
+/// `/shopping` — what is still to buy, phone-friendly, one block per store. The plan alone does not know
+/// what somebody added or crossed off.
 fn compose_shopping(ctx: &CommandContext<'_>) -> String {
-    let plan = family_plan::plan_for(ctx.plans, ctx.today);
-    let sections = plan.map(|p| p.shopping.as_slice()).unwrap_or(&[]);
-    if sections.is_empty() {
+    let Some(list) = ctx.shopping else {
+        return "\u{1f6d2} I can't get at the shopping list just now. Ask me again in a minute?"
+            .to_string();
+    };
+    if list.groups.iter().all(|g| g.items.is_empty()) {
         return "\u{1f6d2} No shopping list yet for this week — I'll put one \
-             together once the plan's set."
+             together once the plan's set. If you need something before that, just tell me."
             .to_string();
     }
-    let mut out = String::from("\u{1f6d2} Here's the shopping list for this week:\n");
-    for sec in sections {
-        out.push('\n');
-        out.push_str(&sec.heading);
-        out.push('\n');
-        for item in &sec.items {
-            out.push_str("\u{2022} ");
-            out.push_str(item);
-            out.push('\n');
+    let mut out = String::from("\u{1f6d2} Here's what's still to buy:\n");
+    for group in &list.groups {
+        let open: Vec<_> = group.items.iter().filter(|item| !item.checked).collect();
+        if open.is_empty() {
+            continue;
         }
+        out.push_str(&format!("\n{}\n", group.store.trim()));
+        for item in open {
+            out.push_str(&format!("\u{2022} {}\n", item.text.trim()));
+        }
+    }
+    if list.remaining_count() == 0 {
+        return "\u{1f6d2} Everything on the shopping list is crossed off. \u{1f389}".to_string();
     }
     out.trim_end().to_string()
 }
@@ -549,6 +553,7 @@ mod tests {
             graph,
             roster,
             plans,
+            shopping: None,
             today,
             now: now(),
             upcoming: &[],
@@ -662,14 +667,39 @@ mod tests {
     }
 
     #[test]
-    fn shopping_lists_real_items_under_store_sections() {
-        let plans = w29();
-        let humans = HashSet::new();
-        let c = ctx(&plans, None, &humans, &[], date(2026, 7, 15));
-        let out = compose_shopping(&c);
-        assert!(out.contains("Fishmonger"), "store section: {out}");
-        assert!(out.contains("Salmon fillets"), "grounded item: {out}");
-        assert!(out.contains("\u{2022}"), "phone-friendly bullets: {out}");
+    fn shopping_lists_what_is_still_to_buy() {
+        let (plans, humans) = (w29(), HashSet::new());
+        let shopping = |list: serde_json::Value| {
+            let list: ShoppingModel = serde_json::from_value(list).unwrap();
+            let shopping = Some(&list);
+            compose_shopping(&CommandContext {
+                shopping,
+                ..ctx(&plans, None, &humans, &[], date(2026, 7, 15))
+            })
+        };
+        let salmon = serde_json::json!({"text": "Salmon fillets", "checked": false});
+        let milk = serde_json::json!({"text": "Milk", "checked": true});
+        let out = shopping(serde_json::json!({"ok": true, "groups": [
+            {"store": "Fishmonger", "items": [salmon]}, {"store": "Dairy", "items": [milk]}]}));
+        assert!(
+            out.contains("\nFishmonger\n\u{2022} Salmon fillets"),
+            "{out}"
+        );
+        assert!(!out.contains("Dairy"), "nothing to buy there: {out}");
+
+        let done = shopping(serde_json::json!({"groups": [{"store": "Dairy", "items": [milk]}]}));
+        assert!(done.contains("crossed off"), "{done}");
+        // Another week's list is not this week's, and the plan's is not the one they changed.
+        let none = shopping(serde_json::json!({"ok": true, "groups": []}));
+        assert!(
+            none.contains("No shopping list yet for this week"),
+            "{none}"
+        );
+        let unread = compose_shopping(&ctx(&plans, None, &humans, &[], date(2026, 7, 15)));
+        assert!(
+            unread.contains("can't get at the shopping list"),
+            "{unread}"
+        );
     }
 
     #[test]
@@ -689,12 +719,11 @@ mod tests {
     }
 
     /// THE BORROWED-WEEK BUG (2026-09-30). With only a plan for ANOTHER week on file,
-    /// `/week` and `/shopping` answered with that plan's content while presenting it as
-    /// "This week" — the following week's meals labelled as this week, with no dates on
-    /// the lines to give it away. `/dinner` declined honestly, so the three surfaces
-    /// contradicted one another.
+    /// `/week` answered with that plan's content while presenting it as "This week" —
+    /// the following week's meals labelled as this week, with no dates on the lines to
+    /// give it away. `/dinner` declined honestly, so the two contradicted one another.
     #[test]
-    fn week_and_shopping_never_borrow_a_neighbouring_week() {
+    fn week_never_borrows_a_neighbouring_week() {
         // The only plan on file covers Mon 2026-07-13 … Sun 2026-07-19 (W29).
         let plans = w29();
         let humans = HashSet::new();
@@ -711,21 +740,10 @@ mod tests {
             "an unplanned week is stated, not filled in: {week}"
         );
 
-        let shopping = compose_shopping(&outside);
-        assert!(
-            !shopping.contains("Salmon fillets"),
-            "next week's list must not be served as this week's: {shopping}"
-        );
-        assert!(
-            shopping.contains("No shopping list yet for this week"),
-            "an unplanned week is stated, not filled in: {shopping}"
-        );
-
-        // POSITIVE CONTROL: inside the plan's own week both still render, so the
+        // POSITIVE CONTROL: inside the plan's own week it still renders, so the
         // assertions above mean "does not reach for a neighbour", not "is broken".
         let inside = ctx(&plans, None, &humans, &[], date(2026, 7, 15));
         assert!(compose_week(&inside).contains("Chickpea & spinach curry"));
-        assert!(compose_shopping(&inside).contains("Salmon fillets"));
     }
 
     #[test]

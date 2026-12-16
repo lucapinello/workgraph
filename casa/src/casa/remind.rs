@@ -24,7 +24,7 @@ use crate::commands::telegram::{load_telegram_config, project_root};
 use crate::notify::family_plan;
 use crate::notify::ownership;
 use crate::notify::telegram::TelegramConfig;
-use crate::notify::telegram_photo::HttpShoppingGateway;
+use crate::notify::telegram_photo::shopping_now;
 
 /// Parse a `YYYY-MM-DDTHH:MM` (or space-separated) local wall-clock instant.
 pub(crate) fn parse_naive_now(s: &str) -> Option<chrono::NaiveDateTime> {
@@ -80,7 +80,7 @@ pub(crate) fn fire_errands(
     dry_run: bool,
 ) -> Result<usize> {
     use crate::notify::daily_digest::{DigestPolicy, DigestStore, Offer};
-    use crate::notify::errand::{self, ShoppingModel};
+    use crate::notify::errand;
     use crate::notify::reminder::{FirePolicy, FiredLog};
 
     let plan = match current {
@@ -104,10 +104,7 @@ pub(crate) fn fire_errands(
     let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
 
     // Live shopping state, fetched AT FIRE TIME: the body must never render from stale/empty state.
-    let list = rt
-        .block_on(HttpShoppingGateway::from_env().whole_list())
-        .context("the shopping list could not be read")?;
-    let shopping: ShoppingModel = serde_json::from_value(list)?;
+    let shopping = shopping_now().context("the shopping list could not be read")?;
 
     if dry_run {
         for f in &firings {

@@ -64,6 +64,7 @@ use crate::notify::parity;
 
 use super::NotificationChannel;
 use super::telegram::{TelegramBotConfig, TelegramChannel, TelegramConfig};
+use super::telegram_photo;
 
 /// Which entry point produced a conversational message. Carried for logging so
 /// every handled inbound records *how* it was addressed.
@@ -1867,6 +1868,9 @@ pub struct ForwardedContext<'a> {
     /// The acting member's scoped, non-authoritative Tier-1 family memory (task
     /// `p1-engine-memory-reader`, docs/39 §6).
     pub memory: Option<&'a str>,
+    /// What the gateway says about the shopping list ([`grounding::shopping_block`]), when the
+    /// message is about it. The engine asks for it itself.
+    pub shopping: Option<&'a str>,
 }
 
 /// Assemble the composer prompt: the persona's session-summary (voice + role),
@@ -1917,6 +1921,12 @@ fn build_compose_prompt(
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let shopping = grounding::is_about_shopping(human_message).then(|| {
+        let list = telegram_photo::shopping_now();
+        let list =
+            list.inspect_err(|e| eprintln!("[casa] could not read the shopping list: {e:#}"));
+        grounding::shopping_block(list.as_ref().ok())
+    });
     // Household local time is the existing `chrono::Local` seam (same as the
     // fast lane and task-stamping). Threaded through the `_at` variant so the
     // scope/clock rules are testable with a fixed clock.
@@ -1930,6 +1940,7 @@ fn build_compose_prompt(
             thread: thread.as_deref(),
             week: week.as_deref(),
             memory: memory.as_deref(),
+            shopping: shopping.as_deref(),
         },
     )
 }
@@ -1964,23 +1975,10 @@ fn build_compose_prompt_at(
         thread: thread_context,
         week: week_context,
         memory: memory_context,
+        shopping,
     } = forwarded;
     let summary = read_session_summary(workgraph_dir, session_ref);
-
-    // A few recent turns for continuity (best-effort; empty on a fresh session).
-    let mut history: Vec<String> = Vec::new();
-    if let Ok(inbox) = chat::read_inbox_ref(workgraph_dir, session_ref) {
-        for m in inbox.iter().rev().take(4).rev() {
-            if m.role == "user" {
-                history.push(format!("Human: {}", m.content.trim()));
-            }
-        }
-    }
-    if let Ok(outbox) = chat::read_outbox_since_ref(workgraph_dir, session_ref, 0) {
-        for m in outbox.iter().rev().take(4).rev() {
-            history.push(format!("You: {}", m.content.trim()));
-        }
-    }
+    let said = said_before(workgraph_dir, session_ref, human_message, now);
 
     let mut prompt = String::new();
     match &summary {
@@ -1995,10 +1993,15 @@ fn build_compose_prompt_at(
             ));
         }
     }
-    if !history.is_empty() {
+    if !said.is_empty() {
         prompt.push_str("Recent conversation:\n");
-        prompt.push_str(&history.join("\n"));
-        prompt.push_str("\n\n");
+        for line in &said {
+            let who = if line.by_us { "You" } else { "Human" };
+            let today = line.when.date() == now.date();
+            let when = if today { "" } else { " (yesterday)" };
+            prompt.push_str(&format!("{who}{when}: {}\n", line.text));
+        }
+        prompt.push('\n');
     }
     // THREAD CONTEXT (task nora-clarify-engine, fix 2): the recent turns of the
     // ORIGINATING conversation, forwarded by the gateway. A topic follow-up
@@ -2117,6 +2120,11 @@ fn build_compose_prompt_at(
         }
     }
 
+    if let Some(shopping) = shopping {
+        prompt.push_str(shopping);
+        prompt.push('\n');
+    }
+
     // CORRECTIONS (rule 3): replay every correction the family has made so the
     // persona honours it for the rest of the window and every future turn, and
     // never repeats a claim they already corrected.
@@ -2154,6 +2162,57 @@ fn build_compose_prompt_at(
     prompt
 }
 
+/// One line of a conversation with a helper.
+struct Said {
+    by_us: bool,
+    when: chrono::NaiveDateTime,
+    text: String,
+}
+
+/// What was last said with this helper before `human_message`, as far as its writer may know it: the
+/// helper has one memory for the whole house, and what somebody wrote in their own chat stays there.
+fn said_before(
+    workgraph_dir: &Path,
+    session_ref: &str,
+    human_message: &str,
+    now: chrono::NaiveDateTime,
+) -> Vec<Said> {
+    const LINES: usize = 8;
+    let inbox = chat::read_inbox_ref(workgraph_dir, session_ref).unwrap_or_default();
+    let outbox = chat::read_outbox_since_ref(workgraph_dir, session_ref, 0).unwrap_or_default();
+    // The message is written down before it is answered. A second attempt adds something to it
+    // (`parity::retry_message`).
+    let is_this = |m: &&chat::ChatMessage| {
+        let text = m.content.trim();
+        !text.is_empty() && human_message.trim().starts_with(text)
+    };
+    let this = inbox.iter().rfind(is_this).map(|m| m.request_id.as_str());
+    let here = this.and_then(private_chat);
+    let line = |m: &chat::ChatMessage, by_us: bool| {
+        let when = chrono::DateTime::parse_from_rfc3339(&m.timestamp).ok()?;
+        let when = when.with_timezone(&chrono::Local).naive_local();
+        let may_know = private_chat(&m.request_id).is_none_or(|chat| Some(chat) == here);
+        let recent = now - when < chrono::Duration::hours(24);
+        (Some(m.request_id.as_str()) != this && may_know && recent).then(|| Said {
+            by_us,
+            when,
+            text: m.content.trim().to_string(),
+        })
+    };
+    let theirs = inbox.iter().filter_map(|m| line(m, false));
+    let ours = outbox.iter().filter_map(|m| line(m, true));
+    let mut said: Vec<Said> = theirs.chain(ours).collect();
+    said.sort_by_key(|s| s.when);
+    said.split_off(said.len().saturating_sub(LINES))
+}
+
+/// The Telegram chat of one person with a helper in which a turn took place, if it did in one. Its id is
+/// `tg-<chat>-<message>-<sender>`, and the id of a group starts with a minus.
+fn private_chat(request_id: &str) -> Option<&str> {
+    let chat = request_id.strip_prefix("tg-")?.split('-').next()?;
+    (!chat.is_empty() && chat.bytes().all(|b| b.is_ascii_digit())).then_some(chat)
+}
+
 /// Read a bound persona's `session-summary.md` (its voice + role), trimmed;
 /// `None` when absent or empty. Public so the photo-to-shopping vision turn can
 /// ground its reply in the same persona summary the text composer uses.
@@ -2174,13 +2233,16 @@ impl ReplyComposer for OneshotComposer {
         agent_id: &str,
         human_message: &str,
     ) -> Result<String> {
-        let prompt = build_compose_prompt(workgraph_dir, session_ref, agent_id, human_message);
         let config = self.config.clone();
         let model = self.model_spec.clone();
         let timeout = self.timeout_secs;
+        let dir = workgraph_dir.to_path_buf();
+        let [session, agent, message] = [session_ref, agent_id, human_message].map(str::to_string);
         // `run_model_oneshot` is synchronous and spawns+waits a child CLI, so it
         // must run on a blocking thread rather than stalling the async runtime.
+        // The prompt may wait as well, for the shopping list.
         let result = tokio::task::spawn_blocking(move || {
+            let prompt = build_compose_prompt(&dir, &session, &agent, &message);
             crate::service::llm::run_model_oneshot(&config, &model, &prompt, timeout)
         })
         .await
@@ -3297,7 +3359,7 @@ async fn finalize_composed_reply(
     }
 
     // Read this persona's prior replies (this turn's outbox is not appended
-    // yet) for the repetition and style guards.
+    // yet) for the style guard.
     let prior_replies: Vec<String> = chat::read_outbox_since_ref(workgraph_dir, session_ref, 0)
         .map(|out| {
             out.into_iter()
@@ -3312,8 +3374,7 @@ async fn finalize_composed_reply(
 
     // STYLE (rule 4): at most one formulaic "Anything specific…?" tail per
     // conversation. If a prior reply already spent the allowance, drop this
-    // one's trailing filler question (never emptying the reply). Applied before
-    // the repetition guard so the honest fallback below is never itself trimmed.
+    // one's trailing filler question (never emptying the reply).
     let already_used = grounding::count_formulaic(&prior_replies) > 0;
     reply_text = grounding::enforce_style(&reply_text, already_used);
 
@@ -3321,9 +3382,7 @@ async fn finalize_composed_reply(
     // answered, not bounced back with a question. If the human asked a
     // read-shaped question and did NOT invite us to deliberate/plan, strip any
     // trailing question so the reply ends on a statement. The deliberation
-    // escape hatch ("let's think about the day") keeps its question. Applied
-    // before the repetition guard so the honest fallback's own question — an
-    // offer to go read the source — is never trimmed.
+    // escape hatch ("let's think about the day") keeps its question.
     if grounding::is_read_shaped(human_message)
         && !grounding::is_deliberation_request(human_message)
     {
@@ -3354,25 +3413,27 @@ async fn finalize_composed_reply(
     // assert a schedule/calendar fact — a meeting, a birthday, "back-to-back",
     // "packed" — with NO support in the REAL calendar. This runs on EVERY reply
     // (greeting chatter, 1:1, group), not just read-shaped asks, because the
-    // transcript's fabrication was volunteered, not requested. It runs BEFORE the
-    // repetition guard (mirroring the JS twin's §6.7-before-§6.3 order): an
-    // invented schedule fact must not survive even if it is a fresh, non-repeated
-    // line. Grounding is scoped to what the model was shown; an empty/absent
-    // calendar is strict — any schedule claim is then a fabrication.
+    // transcript's fabrication was volunteered, not requested. Grounding is scoped
+    // to what the model was shown and what the family told; an empty/absent
+    // calendar is strict — any schedule claim is then a fabrication. The family
+    // gets what the calendar says instead.
     {
         let now = chrono::Local::now().naive_local();
-        let sched = grounding::fetch_schedule_grounding(
-            &project_root_of(workgraph_dir),
-            now,
-            human_message,
+        let root = project_root_of(workgraph_dir);
+        let told = said_before(workgraph_dir, session_ref, human_message, now);
+        let known = told.iter().filter(|line| !line.by_us).fold(
+            grounding::fetch_schedule_grounding(&root, now, human_message),
+            |known, line| known.and_told(&line.text),
         );
-        let unsourced = grounding::find_unsourced_schedule_claims(&reply_text, &sched);
+        let unsourced = grounding::find_unsourced_schedule_claims(&reply_text, &known);
         if !unsourced.is_empty() {
             eprintln!(
-                "[{}] anti-fabrication guard: {agent_id}'s draft asserts unsourced schedule facts {unsourced:?} — rewriting to the honest fallback",
+                "[{}] anti-fabrication guard: {agent_id}'s draft asserts unsourced schedule facts {unsourced:?} — saying what the calendar says",
                 chrono::Utc::now().format("%H:%M:%S"),
             );
-            reply_text = grounding::grounding_fallback_line();
+            let before = grounding::before_unsourced_claims(&reply_text, &known);
+            let calendar = grounding::calendar_says(&root, now, human_message);
+            reply_text = format!("{before} {calendar}").trim().to_string();
         }
     }
 
@@ -3459,24 +3520,6 @@ async fn finalize_composed_reply(
                     .collect::<Vec<_>>(),
             );
             reply_text = grounding::week_pending_rewrite(&reply_text, &pending);
-        }
-    }
-
-    // REPETITION GUARD (rule 2): never send the same summary a third time. If
-    // this draft is substantially the same as the previous reply, answer
-    // honestly instead — own that the answer already went out and offer to
-    // actually go read the source. Delivered verbatim (style is not re-applied).
-    // With turn-one grounding in place this is a backstop; the transcript shows
-    // exactly why the backstop must exist.
-    if deterministic_historical.is_none()
-        && let Some(prev) = prior_replies.last()
-    {
-        if grounding::is_repetitive(&reply_text, prev) {
-            eprintln!(
-                "[{}] repetition guard: {agent_id}'s draft repeats its previous reply — answering honestly",
-                chrono::Utc::now().format("%H:%M:%S"),
-            );
-            reply_text = grounding::repetition_fallback_line();
         }
     }
 
@@ -7560,9 +7603,7 @@ domains = ["calendar", "coordination", "shopping"]
         assert_eq!(edits[0].0, "mira");
         assert_eq!(edits[0].3, C075_WORKOUT_REPLY);
 
-        // A second physical turn is allowed to receive the same truthful
-        // answer. Generic repetition handling must not replace typed evidence
-        // with a "go read the source" fallback.
+        // A second physical turn receives the same truthful answer.
         let repeated_composer = FakeComposer::ok("A model paraphrase that must be discarded.");
         let repeated = run_conversation_turn_with_week_context(
             &wg,
@@ -8482,11 +8523,10 @@ domains = ["calendar", "coordination", "shopping"]
         assert!(next.contains("Clara is not logged"));
     }
 
-    /// RULE 2 (repetition guard): the same summary is never sent twice. When the
-    /// composer drafts a reply substantially identical to its previous one, the
-    /// guard swaps in an honest offer to actually read the source.
+    /// The same question has the same answer. A check used to send "I already told you… I'm not going
+    /// to keep repeating it" in its place, also to somebody else who asked.
     #[tokio::test]
-    async fn ground_repetition_guard_replaces_the_repeated_summary() {
+    async fn who_asks_again_gets_the_answer_again() {
         let dir = tempdir().unwrap();
         let wg = dir.path().join(".wg");
         std::fs::create_dir_all(&wg).unwrap();
@@ -8495,60 +8535,113 @@ domains = ["calendar", "coordination", "shopping"]
         bind_agent(&wg, "otto", &uuid).unwrap();
         confirm_human(&wg, "theo-1", "human-theo", "otto");
         let plan = plan_conversation(&wg, &cfg, "telegram:otto", "555", "theo-1", Entry::Direct);
+        let answer = "Pasta with chickpeas tonight, about half an hour at the stove.";
+        for turn in ["req-1", "req-2"] {
+            let sink = RecSink::default();
+            run_conversation_turn(
+                &wg,
+                &plan,
+                "what's for dinner?",
+                turn,
+                fast_timing(),
+                Some(&FakeComposer::ok(answer)),
+                &sink,
+            )
+            .await
+            .unwrap();
+            assert_eq!(sink.calls().last().unwrap().2, answer, "{turn}");
+        }
+    }
 
-        let stall = "Meals are set, just waiting on confirmations from you and Clara.";
-
-        // Turn 1: the stall is a fresh reply — it goes out as-is.
-        let sink1 = RecSink::default();
-        let c1 = FakeComposer::ok(stall);
-        run_conversation_turn(
-            &wg,
-            &plan,
-            "Plans for tomorrow?",
-            "req-1",
-            fast_timing(),
-            Some(&c1),
-            &sink1,
-        )
-        .await
-        .unwrap();
-        assert!(
-            sink1
-                .calls()
-                .last()
-                .unwrap()
-                .2
-                .contains("waiting on confirmations")
+    /// A helper has one memory for the whole house. The last lines of it, whoever wrote them, used to
+    /// stand in front of the helper when the next one asked something, in the family group too.
+    #[test]
+    fn what_somebody_wrote_in_their_own_chat_stays_there() {
+        let dir = tempdir().unwrap();
+        let wg = dir.path().join(".wg");
+        std::fs::create_dir_all(&wg).unwrap();
+        let uuid = create_session(&wg, SessionKind::Interactive, &[], None).unwrap();
+        bind_agent(&wg, "otto", &uuid).unwrap();
+        let turn = |id: &str, says: &str, hears: Option<&str>| {
+            chat::append_inbox_ref(&wg, &uuid, says, id).unwrap();
+            if let Some(reply) = hears {
+                chat::append_outbox_ref(&wg, &uuid, reply, id).unwrap();
+            }
+        };
+        let prompt = |message: &str| build_compose_prompt(&wg, &uuid, "otto", message);
+        turn(
+            "tg-111-1-111",
+            "a surprise for Clara",
+            Some("My lips are sealed"),
+        );
+        turn(
+            "tg-collective-b3-v1-aa",
+            "pizza on Friday?",
+            Some("Friday it is"),
+        );
+        turn("tg--100222-5-111", "thanks all", None);
+        turn(
+            "web-request-b3-v1-bb",
+            "add lemons",
+            Some("Lemons are on the list"),
         );
 
-        // Turn 2: the SAME stall is drafted again → guard answers honestly.
-        let sink2 = RecSink::default();
-        let c2 = FakeComposer::ok(stall);
-        run_conversation_turn(
-            &wg,
-            &plan,
-            "walk me through it",
-            "req-2",
-            fast_timing(),
-            Some(&c2),
-            &sink2,
-        )
-        .await
-        .unwrap();
-        let last = sink2.calls().last().unwrap().2.clone();
-        assert!(
-            !last.contains("waiting on confirmations"),
-            "stall repeated: {last}"
-        );
-        assert!(
-            last.to_lowercase().contains("read"),
-            "not the honest fallback: {last}"
-        );
+        // In their own chat they go on from there, also when the helper gets a second attempt.
+        turn("tg-111-2-111", "what did I ask you?", None);
+        for message in [
+            "what did I ask you?".to_string(),
+            parity::retry_message("what did I ask you?", "I'll look"),
+        ] {
+            let said = prompt(&message);
+            let before = "Human: a surprise for Clara\nYou: My lips are sealed";
+            assert!(said.contains(before), "{said}");
+            assert!(!said.contains("Human: what did I ask you?"), "{said}");
+        }
+        // In the family group, on the website and in Clara's chat nobody hears of it.
+        for asks in [
+            "tg-collective-b3-v1-cc",
+            "web-request-b3-v1-dd",
+            "tg-333-9-333",
+        ] {
+            turn(asks, "what's new?", None);
+            let said = prompt("what's new?");
+            for private in ["surprise", "sealed", "what did I ask"] {
+                assert!(!said.contains(private), "{asks}: {said}");
+            }
+            let family = "Human: pizza on Friday?\nYou: Friday it is\nHuman: thanks all\n";
+            assert!(said.contains(family), "{asks}: {said}");
+        }
+        // Who cannot be placed is told nothing private.
+        assert!(!prompt("never written down").contains("surprise"));
+    }
+
+    #[test]
+    fn the_recent_conversation_is_recent() {
+        let dir = tempdir().unwrap();
+        let wg = dir.path().join(".wg");
+        let uuid = create_session(&wg, SessionKind::Interactive, &[], None).unwrap();
+        let now = chrono::Local::now();
+        let row = |id: u32, age: chrono::Duration, text: &str| {
+            let timestamp = (now - age).to_utc().to_rfc3339();
+            serde_json::json!({"id": id, "timestamp": timestamp, "role": "user",
+                "content": text, "request_id": format!("web-request-{id}")})
+        };
+        let inbox = chat::chat_dir_for_ref(&wg, &uuid).join("inbox.jsonl");
+        std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
+        let rows = [
+            row(1, chrono::Duration::days(40), "salmon on the 7th"),
+            row(2, chrono::Duration::hours(23), "pasta tonight"),
+        ];
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(inbox, rows).unwrap();
+        let said = said_before(&wg, &uuid, "hi", now.naive_local());
+        let texts: Vec<_> = said.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["pasta tonight"]);
     }
 
     /// RULE 5 (§6.7 anti-fabrication): a composed reply that INVENTS a schedule
     /// fact — a birthday, back-to-back meetings, a packed day — with nothing on
-    /// the calendar is rewritten to the honest fallback on the REAL delivery
+    /// the calendar gives way to what the calendar says on the REAL delivery
     /// path (run_conversation_turn → run_composed_turn's finalize), not merely in
     /// a unit test of the guard. This is Theo's exact transcript bug, end to end:
     /// the fabrication was volunteered on an ordinary greeting, so it never hit
@@ -8593,8 +8686,11 @@ domains = ["calendar", "coordination", "shopping"]
             !lc.contains("back to back") && !lc.contains("back-to-back"),
             "load claim survived: {last}"
         );
-        // The honest, calendar-referencing fallback went out instead.
-        assert!(lc.contains("calendar"), "not the honest fallback: {last}");
+        // They hear what came before it, and what the calendar says.
+        assert_eq!(
+            last,
+            "Morning! There's nothing else on the calendar for today."
+        );
     }
 
     /// The gateway's real `buildWeekContext` block for a week whose Friday and

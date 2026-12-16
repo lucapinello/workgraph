@@ -36,11 +36,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 
 use super::IncomingMessage;
+use super::errand::ShoppingModel;
 use super::grounding::{self, FamilyVoiceRoster};
 use crate::house::website;
 
@@ -565,8 +567,10 @@ pub struct HttpShoppingGateway {
 
 impl HttpShoppingGateway {
     pub fn new(base_url: impl Into<String>) -> Self {
+        // It runs on this computer. Somebody in a chat is waiting for the answer.
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(5));
         Self {
-            client: reqwest::Client::new(),
+            client: client.build().unwrap_or_default(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             back: 0,
             week_token: Mutex::default(),
@@ -610,6 +614,18 @@ impl HttpShoppingGateway {
         *self.week_token.lock().unwrap() = json["weekToken"].clone();
         Ok(json)
     }
+}
+
+/// The shopping list of this house as it is now. Whoever calls may or may not be in an async runtime, so
+/// the request has a thread and a runtime of its own.
+pub fn shopping_now() -> Result<ShoppingModel> {
+    let ask = || {
+        let list = HttpShoppingGateway::from_env();
+        let list = tokio::runtime::Runtime::new()?.block_on(list.whole_list())?;
+        Ok(serde_json::from_value(list)?)
+    };
+    let asked = std::thread::spawn(ask).join();
+    asked.map_err(|_| anyhow!("asking for the shopping list failed"))?
 }
 
 #[async_trait]

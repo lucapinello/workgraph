@@ -41,6 +41,18 @@ class Shopping(HouseTest):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(len(self.heard("lemons", GROUP)), 1)
 
+    def test_what_is_on_the_list(self):
+        (self.dir / "claude-says").write_text(json.dumps("Just the fruit."))
+        self.open_the_house("listen")
+        self.telegram.writes(SAM, ADA, "what's on the shopping list?")
+        self.until("Ada answers", lambda: self.heard("just the fruit"))
+        [told] = self.told("chat")
+        self.assertIn("Still to buy:\n- Greengrocer: Lemons\nAlready crossed off: Milk.", told)
+
+        self.telegram.writes(SAM, ADA, "/shopping")
+        [list] = self.until("the list itself", lambda: self.heard("lemons"))
+        self.assertNotIn("Milk", list.text)
+
     def test_a_photo(self):
         says = "The lemons are there. I put eggs on the list.\nSHOPPING_UPDATE: have=[lemons]; need=[eggs]"
         (self.dir / "claude-says").write_text(json.dumps(says))

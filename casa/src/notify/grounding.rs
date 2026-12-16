@@ -16,11 +16,10 @@
 //!    edit-shaped classifier). On a hit [`fetch_scoped`] gives the caller the real
 //!    week model for the compose context so the answer is turn-one grounded
 //!    instead of a stall.
-//! 2. **Repetition guard** — [`similarity`] (character-trigram Jaccard) plus
-//!    [`is_repetitive`] catch a drafted reply that is substantially the same as
-//!    the persona's previous reply; the caller then answers honestly
-//!    ([`repetition_fallback_line`]) rather than emit the same summary a third
-//!    time.
+//! 2. **Asked again, answered again.** A check used to take the place of a reply
+//!    that resembled the one before it, with "I already told you…". But two people
+//!    ask the same thing, and one day's dinner resembles the next one's. What Theo
+//!    saw had another cause: the helper had no plan to read from, see rule 1.
 //! 3. **Corrections stick** — [`detect_correction`] spots "Clara is not logged,
 //!    ignore this" and friends; the caller persists it and [`corrections_block`]
 //!    replays every recorded correction into the prompt so it is honoured for the
@@ -45,7 +44,7 @@
 //!   seam) drops today's already-passed events; when the day is spent the block
 //!   says so in one line and offers tomorrow's first item.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -54,6 +53,7 @@ use chrono::{
 };
 use regex::{Captures, Regex};
 
+use super::errand::{ShoppingGroup, ShoppingModel};
 use super::family_plan::{self, PlanDoc};
 use crate::agency::TelegramBindingMap;
 
@@ -179,8 +179,9 @@ pub fn is_read_shaped(message: &str) -> bool {
 }
 
 /// Render a [`PlanDoc`] as a compact, model-facing grounding block: the real
-/// meals, appointments, shopping, and workouts for the week, prefixed with an
-/// explicit instruction to answer FROM the data rather than stall. Pure.
+/// meals, appointments and workouts for the week, prefixed with an explicit
+/// instruction to answer FROM the data rather than stall. Pure. The shopping
+/// list is not in it, as the one that counts is the website's ([`shopping_block`]).
 pub fn plan_digest(doc: &PlanDoc, today: NaiveDate) -> String {
     let mut out = String::new();
     out.push_str(
@@ -229,14 +230,6 @@ pub fn plan_digest(doc: &PlanDoc, today: NaiveDate) -> String {
         }
     }
 
-    if !doc.shopping.is_empty() {
-        let count: usize = doc.shopping.iter().map(|s| s.items.len()).sum();
-        out.push_str(&format!(
-            "Shopping list: {count} items across {} sections.\n",
-            doc.shopping.len()
-        ));
-    }
-
     if !doc.workouts.is_empty() {
         out.push_str("Workouts:\n");
         for w in &doc.workouts {
@@ -245,49 +238,6 @@ pub fn plan_digest(doc: &PlanDoc, today: NaiveDate) -> String {
     }
 
     out
-}
-
-// ---------------------------------------------------------------------------
-// Rule 2 — repetition guard
-// ---------------------------------------------------------------------------
-
-/// Similarity threshold above which two replies count as "the same answer".
-/// Character-trigram Jaccard of ~0.6 already means heavily overlapping phrasing;
-/// 0.55 catches the transcript's near-identical stalls while leaving genuinely
-/// distinct answers (a stall vs. the real grounded rundown) well clear.
-pub const REPETITION_THRESHOLD: f64 = 0.55;
-
-/// Character-trigram Jaccard similarity of two strings, in `[0.0, 1.0]`.
-/// Normalised (lowercased, punctuation dropped, whitespace collapsed) so that
-/// re-punctuated or lightly reworded restatements still register as similar.
-/// Two empty (or sub-trigram) strings are `1.0` identical / `0.0` otherwise.
-pub fn similarity(a: &str, b: &str) -> f64 {
-    let sa = trigrams(&normalize(a));
-    let sb = trigrams(&normalize(b));
-    if sa.is_empty() && sb.is_empty() {
-        return 1.0;
-    }
-    if sa.is_empty() || sb.is_empty() {
-        return 0.0;
-    }
-    let inter = sa.intersection(&sb).count() as f64;
-    let union = sa.union(&sb).count() as f64;
-    inter / union
-}
-
-/// True when `candidate` is substantially the same as `previous` — the third
-/// identical summary the guard exists to stop.
-pub fn is_repetitive(candidate: &str, previous: &str) -> bool {
-    similarity(candidate, previous) >= REPETITION_THRESHOLD
-}
-
-/// The honest line to send instead of repeating a summary: own that the answer
-/// already went out and offer to actually go read the source. Never itself a
-/// carbon copy of the summary it replaces.
-pub fn repetition_fallback_line() -> String {
-    "I already told you what I've got on that — I'm not going to keep repeating it. \
-     Want me to actually open the week and read it line by line?"
-        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1653,29 +1603,34 @@ pub fn date_anchor(message: &str, now: NaiveDateTime) -> String {
 /// all) → today. This is what makes "what's the plan today" mean *today* and not
 /// a week-dump.
 pub fn detect_scope(message: &str, today: NaiveDate) -> AskScope {
+    scope_said(message, today).unwrap_or(AskScope::Day(today))
+}
+
+/// The same, or `None` when the message says nothing about a day.
+fn scope_said(message: &str, today: NaiveDate) -> Option<AskScope> {
     let norm = normalize(message);
     let says = |words: &[&str]| words.iter().any(|w| norm.contains(w));
     if let Some(day) = norm
         .split_whitespace()
         .find_map(|w| day_meant(&norm, w, today))
     {
-        return AskScope::Day(day);
+        return Some(AskScope::Day(day));
     }
     if says(&["day after tomorrow"]) {
-        return AskScope::Day(today + Days::new(2));
+        return Some(AskScope::Day(today + Days::new(2)));
     }
     if says(&["tomorrow", "tmrw", "tmw"]) {
-        return AskScope::Day(today + Days::new(1));
+        return Some(AskScope::Day(today + Days::new(1)));
     }
     if looks_at_yesterday(&norm) {
-        return AskScope::Day(today - Days::new(1));
+        return Some(AskScope::Day(today - Days::new(1)));
     }
     let monday = today.week(Weekday::Mon).first_day();
     if says(&["next week"]) {
-        return AskScope::Week(monday + Days::new(7));
+        return Some(AskScope::Week(monday + Days::new(7)));
     }
     if says(&["last week"]) {
-        return AskScope::Week(monday - Days::new(7));
+        return Some(AskScope::Week(monday - Days::new(7)));
     }
     if says(&[
         "week",
@@ -1684,9 +1639,16 @@ pub fn detect_scope(message: &str, today: NaiveDate) -> AskScope {
         "days ahead",
         "rest of",
     ]) {
-        return AskScope::Week(today);
+        return Some(AskScope::Week(today));
     }
-    AskScope::Day(today)
+    says(&[
+        "today",
+        "tonight",
+        "this morning",
+        "this afternoon",
+        "this evening",
+    ])
+    .then_some(AskScope::Day(today))
 }
 
 // ---------------------------------------------------------------------------
@@ -1926,8 +1888,8 @@ fn unplanned_week(day: NaiveDate, today: NaiveDate) -> String {
         );
     }
     format!(
-        "NO PLAN ({span}) — nobody has made a plan for {name} yet. No dinner, lunch, training or \
-         shopping is decided for any day of it. The plans of other weeks say NOTHING about it: \
+        "NO PLAN ({span}) — nobody has made a plan for {name} yet. No dinner, lunch or training \
+         is decided for any day of it. The plans of other weeks say NOTHING about it: \
          never take a dish, a trip or a training from them. If they ask what is planned, say in \
          one short line that there is no plan for {name} yet. If they want something changed or \
          put into it, say that there is no plan for {name} to put it in, and ask whether to make \
@@ -1947,172 +1909,251 @@ fn unplanned_week(day: NaiveDate, today: NaiveDate) -> String {
 // trust-killer distinct from the stall: it is a fabrication, and — critically —
 // it was not asked for, so the rule-1 read-shaped grounding never fired on it.
 // This rule is the Rust twin of the in-repo JS guard (`composerGuard.mjs` §6.7)
-// and it runs on EVERY composed reply (greeting chatter, 1:1, group), at a
-// STRICTER tolerance than generic repetition: a single unsourced schedule claim
-// rejects the whole draft. Absent/empty grounding is strict — "I can't see the
-// calendar" must never license inventing one.
+// and it runs on EVERY composed reply (greeting chatter, 1:1, group). Absent/empty
+// grounding is strict — "I can't see the calendar" must never license inventing one.
+//
+// Nor must it take a true answer for an invention. It used to look for single words, and
+// whoever asked "are we free on Saturday?" heard "I don't want to make something up" in
+// place of "Nothing's booked!". So a word counts only where something is claimed with it
+// ([`denied`]), and an entry may be called what people call it ([`says_which`]).
 
-/// SPECIFIC event nouns — a "meeting", a "birthday", an "appointment", a named
-/// happening. Groundable ONLY when the SAME noun literally appears in a real
-/// calendar title. A reply that says "birthday" with no birthday on the calendar
-/// is a fabrication. (Normalisation drops hyphens/apostrophes, see [`normalize`].)
-pub const SCHEDULE_EVENT_NOUNS: &[&str] = &[
-    "meeting",
-    "meetings",
-    "birthday",
-    "birthdays",
-    "appointment",
-    "appointments",
-    "appt",
-    "appts",
-    "interview",
-    "interviews",
-    "deadline",
-    "deadlines",
-    "anniversary",
-    "anniversaries",
-    "reservation",
-    "reservations",
-    "party",
-    "parties",
-    "checkup",
-    "check up",
+/// What any entry of a calendar may be called, each in all its forms. A reply may speak of one when the
+/// calendar or the family does, or when it says which entry it means: "the dentist appointment".
+const ENTRY_NOUNS: &[&[&str]] = &[
+    &["meeting", "meetings"],
+    &["appointment", "appointments", "appt", "appts"],
+    &["interview", "interviews"],
+    &["reservation", "reservations"],
+    &["checkup", "check up"],
 ];
 
-/// QUALITATIVE load claims — "back-to-back", "packed", "busy day". Not a title
-/// you can string-match; they assert the day is HEAVY. Groundable ONLY when the
-/// grounding actually holds MULTIPLE events (`>= LOAD_CLAIM_MIN_EVENTS`). With an
-/// empty (or single-event) calendar, "you're packed today" is a fabrication.
-pub const SCHEDULE_LOAD_PHRASES: &[&str] = &[
+/// What only the calendar or the family can know. "Elliot's birthday" is not borne out by an Elliot who
+/// has the dentist.
+const OCCASION_NOUNS: &[&[&str]] = &[
+    &["birthday", "birthdays"],
+    &["anniversary", "anniversaries"],
+    &["party", "parties"],
+    &["deadline", "deadlines"],
+];
+
+/// Words that call a day heavy: "back-to-back", "packed". They need a day with several events.
+const SCHEDULE_LOAD_PHRASES: &[&str] = &[
     "back to back",
-    "back-to-back",
-    "packed",
     "jam packed",
-    "jam-packed",
+    "packed day",
     "slammed",
     "swamped",
     "wall to wall",
-    "wall-to-wall",
     "crammed",
     "crazy busy",
     "busy day",
     "busy today",
     "busy morning",
     "busy afternoon",
-    "packed day",
     "full day",
     "fully booked",
     "booked solid",
     "hectic",
 ];
 
-/// Bare single-word load adjectives, caught as a fallback so a rephrase the
-/// phrase list misses ("today's pretty busy" → "busy" is too generic, but
-/// "packed"/"booked"/"hectic" alone still trip). Matched as whole tokens.
-const BARE_LOAD_WORDS: &[&str] = &[
-    "back to back",
-    "packed",
-    "slammed",
-    "swamped",
-    "hectic",
-    "booked",
-];
+/// These call a day heavy only when they are said of one: "you're booked", "today is packed". A lunch
+/// is packed as well, and a table booked.
+const DAY_IS: &[&str] = &["booked", "packed"];
 
-/// The density at/above which a QUALITATIVE load claim is considered grounded.
-/// One event does not make a "back-to-back" day.
-pub const LOAD_CLAIM_MIN_EVENTS: usize = 2;
+/// From how many events on a day may be called heavy.
+const LOAD_CLAIM_MIN_EVENTS: usize = 2;
 
-/// The grounding token bag against which a drafted reply's schedule claims are
-/// checked: a normalised haystack of every real event title (for noun matching)
-/// plus the event COUNT (for load claims). Built from the SAME plan calendar the
-/// read block uses. `Default` is the EMPTY/strict grounding — every schedule
-/// claim is then unsourced.
+/// What a reply about the calendar is checked against.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScheduleGrounding {
-    /// Normalised, ` | `-joined haystack of real event titles.
+    /// The titles of the events, and what the family says itself.
     pub text: String,
-    /// Number of real events in the grounded window (for load-claim density).
+    /// The words by which somebody can tell which event is meant: "dentist", "concert".
+    pub names: BTreeSet<String>,
+    /// How many events there are on the days in question.
     pub count: usize,
 }
 
-/// Build a [`ScheduleGrounding`] from a list of real event titles (the same
-/// event shape `/calendar.json` / the Week view / [`grounded_block`] consume).
-/// Blank titles are dropped; the count is the number of real titles.
-pub fn build_schedule_grounding(titles: &[String]) -> ScheduleGrounding {
-    let kept: Vec<&str> = titles
-        .iter()
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-        .collect();
-    ScheduleGrounding {
-        text: normalize(&kept.join(" | ")),
-        count: kept.len(),
+impl ScheduleGrounding {
+    /// What the family has told, in the chat or in its plan, is no invention of the house. What they ask
+    /// about may still not exist.
+    pub fn and_told(mut self, line: &str) -> Self {
+        if !line.contains('?') && !is_read_shaped(line) {
+            self.names.extend(telling(line));
+            self.text = format!("{} {}", self.text, normalize(line));
+        }
+        self
     }
+}
+
+pub fn build_schedule_grounding(titles: &[String]) -> ScheduleGrounding {
+    ScheduleGrounding {
+        text: normalize(&titles.join(" | ")),
+        names: titles.iter().flat_map(|t| telling(t)).collect(),
+        count: titles.iter().filter(|t| !t.trim().is_empty()).count(),
+    }
+}
+
+/// Whether `word` is one of `words`.
+fn one_of(words: &str, word: &str) -> bool {
+    words.split_whitespace().any(|w| w == word)
+}
+
+/// The words of `text` that can tell one event from another: not "the", and not "Friday".
+fn telling(text: &str) -> Vec<String> {
+    const TELLS_NOTHING: &str = "the and for with from our your his her their has have you are was not \
+        any all can this that there what whats when whens who where how day today tonight tomorrow \
+        yesterday week weekend morning afternoon evening night next last time calendar schedule plan \
+        plans anything something nothing please";
+    let is_day = |w: &str| weekday_token(w).or(weekday_token(w.trim_end_matches('s')));
+    normalize(text)
+        .split(' ')
+        .filter(|w| w.len() > 2 && w.chars().all(char::is_alphabetic))
+        .filter(|w| !one_of(TELLS_NOTHING, w) && is_day(w).is_none())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Where `phrase` begins in `words`.
+fn places<'a>(words: &'a [&'a str], phrase: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let phrase: Vec<&str> = phrase.split(' ').collect();
+    let n = phrase.len();
+    (0..(words.len() + 1).saturating_sub(n))
+        .filter(move |&at| words[at..at + n] == phrase[..])
+        .map(move |at| (at, at + n))
+}
+
+/// Words between a "no" and what it is said of.
+const IN_BETWEEN: &str = "a an any the one single other more much else or is are be been too so that \
+    really very super exactly particularly completely totally all quite pretty your at back to full \
+    fully busy packed";
+
+/// Whether the words around a claim take it back: "no meetings", "nothing's booked", "not a full day",
+/// "I don't see a vet appointment", "the birthday isn't on the calendar".
+fn denied(before: &[&str], after: &[&str]) -> bool {
+    const NO: &str = "no not nothing nothings none never without isnt arent wasnt neither nor";
+    const SEES: &str = "have has had see seeing got find";
+    const DOES_NOT: &str = "dont doesnt didnt not havent hasnt cant cannot never";
+    const TURNS: &str = "but except just only and then plus of";
+    if matches!(
+        after,
+        ["isnt" | "arent" | "wasnt", ..] | ["is" | "are" | "was", "not", ..]
+    ) {
+        return true;
+    }
+    let passed_over = |w: &str| {
+        let mut nouns = ENTRY_NOUNS.iter().chain(OCCASION_NOUNS).copied().flatten();
+        one_of(IN_BETWEEN, w) || nouns.any(|noun| *noun == w)
+    };
+    let mut rest = before;
+    // "a vet appointment": one word more may say which.
+    if let [others @ .., which] = rest
+        && ![NO, SEES, TURNS].iter().any(|words| one_of(words, which))
+    {
+        rest = if passed_over(which) { rest } else { others };
+    }
+    while let [others @ .., w] = rest
+        && passed_over(w)
+    {
+        rest = others;
+    }
+    match rest {
+        [.., "free" | "clear", "of"] => true,
+        [.., word, "of"] => one_of(NO, word),
+        [.., not, sees] if one_of(SEES, sees) => one_of(DOES_NOT, not),
+        [.., word] => one_of(NO, word),
+        [] => false,
+    }
+}
+
+/// Whether the reply says which entry it means, and there is one: "the dentist appointment", "an
+/// appointment at the vet".
+fn says_which(words: &[&str], (from, to): (usize, usize), known: &BTreeSet<String>) -> bool {
+    let is_known = |w: &&str| known.contains(*w) || known.contains(w.trim_end_matches('s'));
+    let small = |w: &&&str| one_of(IN_BETWEEN, w) || one_of("with for in about", w);
+    words[..from].last().is_some_and(is_known)
+        || words[to..].iter().find(|w| !small(w)).is_some_and(is_known)
+}
+
+/// Whether "packed" or "booked" is said of a day, or of somebody's day: "you're booked", "tomorrow looks
+/// packed".
+fn said_of_a_day(before: &[&str]) -> bool {
+    const VERBS: &str = "looks looking seems getting gets";
+    const DAYS: &str = "youre were its it day days morning afternoon evening week weekend schedule \
+        calendar today todays tomorrow tomorrows";
+    let mut before = before.iter().rev();
+    let of = before.find(|w| !one_of(IN_BETWEEN, w) && !one_of(VERBS, w));
+    of.is_some_and(|w| one_of(DAYS, w) || weekday_token(w.trim_end_matches('s')).is_some())
+}
+
+/// What `draft` says about the calendar that `known` does not bear out, one word or phrase for each.
+/// A single one makes the reply unfit to send.
+pub fn find_unsourced_schedule_claims(draft: &str, known: &ScheduleGrounding) -> Vec<String> {
+    // "Want me to make a reservation?" claims nothing.
+    const OFFERS: &[&str] = &[
+        "want me",
+        "shall i",
+        "should i",
+        "do you want",
+        "would you like",
+    ];
+    let mut offenders: Vec<String> = Vec::new();
+    for sentence in draft.split(['.', '!', '?', '\n', ';', ':', '\u{2014}', '\u{2013}']) {
+        let norm = normalize(sentence);
+        if OFFERS.iter().any(|offer| contains_phrase(&norm, offer)) {
+            continue;
+        }
+        let words: Vec<&str> = norm.split(' ').collect();
+        let mut check = |phrase: &str, fine: &dyn Fn((usize, usize)) -> bool| {
+            let claimed = places(&words, phrase)
+                .any(|at| !denied(&words[..at.0], &words[at.1..]) && !fine(at));
+            if claimed && !offenders.iter().any(|o| o == phrase) {
+                offenders.push(phrase.to_string());
+            }
+        };
+        let on_it = |forms: &&&[&str]| forms.iter().any(|noun| contains_phrase(&known.text, noun));
+        for noun in ENTRY_NOUNS.iter().filter(|f| !on_it(f)).copied().flatten() {
+            check(noun, &|at| says_which(&words, at, &known.names));
+        }
+        for noun in OCCASION_NOUNS
+            .iter()
+            .filter(|f| !on_it(f))
+            .copied()
+            .flatten()
+        {
+            check(noun, &|_| false);
+        }
+        if known.count < LOAD_CLAIM_MIN_EVENTS {
+            for phrase in SCHEDULE_LOAD_PHRASES {
+                check(phrase, &|_| false);
+            }
+            for word in DAY_IS {
+                check(word, &|(from, _)| !said_of_a_day(&words[..from]));
+            }
+        }
+    }
+    offenders
 }
 
 /// True when `term` (already normalised, may be multi-word) appears as a whole
 /// token run in the normalised `hay`. Space-padded so "appt" != "apptx".
 fn contains_phrase(hay: &str, term: &str) -> bool {
-    let t = term.trim();
-    if t.is_empty() {
-        return false;
-    }
-    format!(" {hay} ").contains(&format!(" {t} "))
+    format!(" {hay} ").contains(&format!(" {term} "))
 }
 
-/// The schedule/calendar claims in `draft` that have NO support in `grounding`.
-/// Empty means the draft asserts nothing the calendar cannot back. A non-empty
-/// result is the list of offending terms — a SINGLE one is enough to reject the
-/// draft. Specific nouns are unsourced unless the same noun is literally on the
-/// calendar; load claims are unsourced unless the window holds `>=2` events.
-pub fn find_unsourced_schedule_claims(draft: &str, grounding: &ScheduleGrounding) -> Vec<String> {
-    let text = normalize(draft);
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut offenders: Vec<String> = Vec::new();
-
-    // Specific event nouns — unsourced unless the SAME noun is on the calendar.
-    for noun in SCHEDULE_EVENT_NOUNS {
-        let n = normalize(noun);
-        if contains_phrase(&text, &n) && !contains_phrase(&grounding.text, &n) {
-            offenders.push((*noun).to_string());
-        }
-    }
-
-    // Qualitative load claims — unsourced unless the day genuinely has >=2 events.
-    if grounding.count < LOAD_CLAIM_MIN_EVENTS {
-        for phrase in SCHEDULE_LOAD_PHRASES {
-            let p = normalize(phrase);
-            if contains_phrase(&text, &p) && !offenders.iter().any(|o| normalize(o) == p) {
-                offenders.push((*phrase).to_string());
-            }
-        }
-        for bare in BARE_LOAD_WORDS {
-            let b = normalize(bare);
-            if contains_phrase(&text, &b) && !offenders.iter().any(|o| normalize(o) == b) {
-                offenders.push((*bare).to_string());
-            }
-        }
-    }
-
-    offenders
-}
-
-/// True when `draft` asserts a schedule/calendar fact absent from `grounding`.
-pub fn fabricates_schedule(draft: &str, grounding: &ScheduleGrounding) -> bool {
-    !find_unsourced_schedule_claims(draft, grounding).is_empty()
-}
-
-/// The honest, factually-EMPTY line sent in place of a fabricated schedule
-/// reply: warm, but volunteering NO invented specifics — it says plainly there
-/// is nothing on the calendar and hands the turn back. Like the repetition
-/// fallback it may end on a question, because it offers to do the real work
-/// rather than assert a fact it cannot back.
-pub fn grounding_fallback_line() -> String {
-    "I'm not seeing anything on the calendar for that — I don't want to make something up. \
-     Want me to open it and take a proper look?"
-        .to_string()
+/// What `draft` says before the first thing that `known` does not bear out. What comes after that may
+/// build on it.
+pub fn before_unsourced_claims<'a>(draft: &'a str, known: &ScheduleGrounding) -> &'a str {
+    let sentences = split_sentences_with_spans(draft);
+    let fine = |s: &&SpannedSentence| {
+        find_unsourced_schedule_claims(&draft[s.start..s.end], known).is_empty()
+    };
+    let end = sentences
+        .iter()
+        .take_while(fine)
+        .last()
+        .map_or(0, |s| s.end);
+    draft[..end].trim()
 }
 
 /// What is still to come on one day.
@@ -2161,33 +2202,179 @@ fn events_on(root: &Path, plans: &[PlanDoc], now: NaiveDateTime, day: NaiveDate)
     }
 }
 
+/// How many days ahead the gateway writes the calendar down.
+const CALENDAR_DAYS: usize = 14;
+
+/// The days whose events `message` speaks of by their names: "the vet", "the concert".
+fn days_of_named(
+    root: &Path,
+    plans: &[PlanDoc],
+    now: NaiveDateTime,
+    message: &str,
+) -> Vec<NaiveDate> {
+    let words = telling(message);
+    let named = |day: &NaiveDate| {
+        let titles = events_on(root, plans, now, *day).titles;
+        titles
+            .iter()
+            .flat_map(|t| telling(t))
+            .any(|w| words.contains(&w))
+    };
+    now.date()
+        .iter_days()
+        .take(CALENDAR_DAYS)
+        .filter(named)
+        .collect()
+}
+
+/// The days a message is about: those it says, else those of the events it names. Who asks when
+/// something is may mean any day.
+fn days_asked(root: &Path, plans: &[PlanDoc], now: NaiveDateTime, message: &str) -> Vec<NaiveDate> {
+    let today = now.date();
+    if let Some(scope) = scope_said(message, today) {
+        return scope.days();
+    }
+    let norm = normalize(message);
+    if norm.split(' ').any(|w| matches!(w, "when" | "whens")) {
+        return today.iter_days().take(CALENDAR_DAYS).collect();
+    }
+    let named = days_of_named(root, plans, now, message);
+    if named.is_empty() { vec![today] } else { named }
+}
+
 /// The days whose calendar is in the prompt: today, tomorrow, and those the message is about.
-fn days_shown(message: &str, today: NaiveDate) -> Vec<NaiveDate> {
+fn days_shown(root: &Path, plans: &[PlanDoc], now: NaiveDateTime, message: &str) -> Vec<NaiveDate> {
+    let today = now.date();
     let mut days = vec![today, today + Days::new(1)];
-    days.extend(detect_scope(message, today).days());
+    days.extend(days_asked(root, plans, now, message));
+    days.extend(days_of_named(root, plans, now, message));
     days.sort_unstable();
     days.dedup();
     days
 }
 
-/// What the anti-fabrication guard checks a reply to `message` against: the events the model was
-/// shown ([`fetch_schedule_context_line`]), counted over the days the message is about. With an
-/// empty calendar it is strict: every schedule claim in the reply is then treated as unsourced.
+/// What a reply to `message` is checked against: the events the model was shown
+/// ([`fetch_schedule_context_line`]), counted over the days the message is about, or tomorrow's when
+/// those are more. With an empty calendar it is strict: nothing that a reply says about one is then
+/// borne out.
 pub fn fetch_schedule_grounding(
     root: &Path,
     now: NaiveDateTime,
     message: &str,
 ) -> ScheduleGrounding {
     let plans = family_plan::load_plans(root);
-    let today = now.date();
-    let titles = |days: Vec<NaiveDate>| -> Vec<String> {
-        let events = days.into_iter().map(|d| events_on(root, &plans, now, d));
+    let titles = |days: &[NaiveDate]| -> Vec<String> {
+        let events = days.iter().map(|d| events_on(root, &plans, now, *d));
         events.flat_map(|e| e.titles).collect()
     };
-    ScheduleGrounding {
-        count: titles(detect_scope(message, today).days()).len(),
-        ..build_schedule_grounding(&titles(days_shown(message, today)))
+    let asked = titles(&days_asked(root, &plans, now, message)).len();
+    let tomorrow = titles(&[now.date() + Days::new(1)]).len();
+    let shown = days_shown(root, &plans, now, message);
+    let known = ScheduleGrounding {
+        count: asked.max(tomorrow),
+        ..build_schedule_grounding(&titles(&shown))
+    };
+    let meals = shown
+        .iter()
+        .filter_map(|day| family_plan::plan_for(&plans, *day)?.meal_on(*day));
+    meals.fold(known.and_told(message), |known, m| known.and_told(&m.dish))
+}
+
+/// What the calendar says about the days that `message` is about. They hear it when a reply says
+/// something about the calendar that is not so.
+pub fn calendar_says(root: &Path, now: NaiveDateTime, message: &str) -> String {
+    let plans = family_plan::load_plans(root);
+    let today = now.date();
+    let name = |day: NaiveDate| match (day - today).num_days() {
+        0 => "today".to_string(),
+        1 => "tomorrow".to_string(),
+        -6..=6 => family_plan::long_weekday(day).to_string(),
+        _ => format!(
+            "{}, {}",
+            family_plan::long_weekday(day),
+            day.format("%b %-d")
+        ),
+    };
+    let asked = days_asked(root, &plans, now, message);
+    let on: Vec<_> = asked
+        .iter()
+        .map(|day| (name(*day), events_on(root, &plans, now, *day)))
+        .collect();
+    let complete = on.iter().all(|(_, events)| events.complete);
+    let busy: Vec<_> = on.iter().filter(|(_, e)| !e.titles.is_empty()).collect();
+    let more = if complete {
+        ""
+    } else {
+        " I can't see all of it just now, so there may be more."
+    };
+    match (on.as_slice(), busy.as_slice()) {
+        ([(day, _)], []) if complete => {
+            // What is over is not on it any more.
+            let else_ = if day == "today" { " else" } else { "" };
+            format!("There's nothing{else_} on the calendar for {day}.")
+        }
+        (_, []) if complete => "There's nothing on the calendar for those days.".to_string(),
+        ([(day, _)], []) => format!("I can't see what's on the calendar for {day}."),
+        (_, []) => "I can't see what's on the calendar for those days.".to_string(),
+        ([(day, events)], _) => {
+            format!(
+                "On the calendar for {day}: {}.{more}",
+                events.titles.join(", ")
+            )
+        }
+        (_, busy) => {
+            let line = |(day, e): &&(String, DayEvents)| {
+                format!("\n{}: {}", capitalize_weekday(day), e.titles.join(", "))
+            };
+            let lines: String = busy.iter().map(line).collect();
+            format!("Here's what's on the calendar.{more}{lines}")
+        }
     }
+}
+
+/// Whether a message is about shopping, so that the helper should have the list before it answers.
+pub fn is_about_shopping(message: &str) -> bool {
+    const SAYS: &str = "shopping shop shops store stores supermarket market grocery groceries buy buying \
+        bought list need needs";
+    let norm = normalize(message);
+    let out_of = ["out of", "run out", "ran out"];
+    norm.split(' ').any(|w| one_of(SAYS, w)) || out_of.iter().any(|o| contains_phrase(&norm, o))
+}
+
+/// The shopping list for the prompt, `None` when it cannot be read. A helper that is not shown it says
+/// that there is none.
+pub fn shopping_block(list: Option<&ShoppingModel>) -> String {
+    let Some(list) = list else {
+        return "THE SHOPPING LIST is NOT visible to you just now. If they ask about it, say that you \
+                can't see it at the moment. Never say that there is none, or that something is or is \
+                not on it.\n"
+            .to_string();
+    };
+    let names = |group: &ShoppingGroup, checked: bool| -> Vec<String> {
+        let items = group.items.iter().filter(|item| item.checked == checked);
+        items.map(|item| item.text.trim().to_string()).collect()
+    };
+    let open: String = list
+        .groups
+        .iter()
+        .map(|group| (group.store.trim(), names(group, false)))
+        .filter(|(_, items)| !items.is_empty())
+        .map(|(store, items)| format!("- {store}: {}\n", items.join("; ")))
+        .collect();
+    let done: Vec<_> = list.groups.iter().flat_map(|g| names(g, true)).collect();
+    let mut out = if open.is_empty() {
+        "THE SHOPPING LIST as it is right now: nothing is left to buy on it.\n".to_string()
+    } else {
+        format!("THE SHOPPING LIST as it is right now. Still to buy:\n{open}")
+    };
+    if !done.is_empty() {
+        out.push_str(&format!("Already crossed off: {}.\n", done.join("; ")));
+    }
+    out.push_str(
+        "Answer questions about shopping from THIS list only, and never say that something is on it \
+         that is not. It is there whether or not the week has a plan.\n",
+    );
+    out
 }
 
 /// The ALWAYS-ON calendar truth, put into every compose prompt so the model has the real,
@@ -2206,7 +2393,7 @@ pub fn fetch_schedule_context_line(root: &Path, now: NaiveDateTime, message: &st
          NOT invent any other meeting, appointment or birthday, and call a day busy or packed only \
          if it genuinely has several:\n",
     );
-    for day in days_shown(message, today) {
+    for day in days_shown(root, &plans, now, message) {
         let events = events_on(root, &plans, now, day);
         let name = match (day - today).num_days() {
             0 => "today, ",
@@ -4256,19 +4443,6 @@ fn normalize(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// The set of character trigrams of an already-normalised string.
-fn trigrams(norm: &str) -> std::collections::HashSet<[char; 3]> {
-    let chars: Vec<char> = norm.chars().collect();
-    let mut set = std::collections::HashSet::new();
-    if chars.len() < 3 {
-        return set;
-    }
-    for w in chars.windows(3) {
-        set.insert([w[0], w[1], w[2]]);
-    }
-    set
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4556,37 +4730,6 @@ mod tests {
             said.contains("NO PLAN (next week, Mon Dec 28 to Sun Jan 3)"),
             "{said}"
         );
-    }
-
-    // -- Rule 2: repetition guard -------------------------------------------
-
-    #[test]
-    fn ground_repetition_flags_near_identical_stalls() {
-        // The transcript's repeated stall, lightly reworded each time.
-        let a =
-            "Meals are set, just waiting on confirmations from you and Clara. Want the rundown?";
-        let b = "Meals are all set — still waiting on confirmations from you and Clara. Want a rundown?";
-        assert!(is_repetitive(b, a), "sim={}", similarity(a, b));
-    }
-
-    #[test]
-    fn ground_repetition_allows_the_real_grounded_answer() {
-        let stall = "Meals are set, waiting on confirmations from you and Clara. Want the rundown?";
-        let real = "Tomorrow (Tue) it's baked salmon with roasted potatoes and green beans, \
-                    and you've got your PT check-in at 7:30pm.";
-        assert!(
-            !is_repetitive(real, stall),
-            "sim={}",
-            similarity(stall, real)
-        );
-    }
-
-    #[test]
-    fn ground_repetition_fallback_is_honest_and_distinct() {
-        let stall = "Meals are set, waiting on confirmations from you and Clara. Want the rundown?";
-        let fallback = repetition_fallback_line();
-        assert!(!is_repetitive(&fallback, stall));
-        assert!(fallback.to_lowercase().contains("read"));
     }
 
     // -- Rule 3: corrections stick ------------------------------------------
@@ -4907,6 +5050,10 @@ mod tests {
 
     // -- Rule 5 (§6.7): anti-fabrication grounding guard --------------------
 
+    fn fabricates_schedule(draft: &str, known: &ScheduleGrounding) -> bool {
+        !find_unsourced_schedule_claims(draft, known).is_empty()
+    }
+
     // The exact transcript fabrication: Otto volunteers a birthday + back-to-back
     // meetings + a packed day on an EMPTY calendar. EVERY invented specific must
     // be flagged so the draft is rejected.
@@ -5059,16 +5206,162 @@ mod tests {
         assert!(!may_say("what's on today?", "Don't forget the birthday!"));
     }
 
-    // The fallback is honest and volunteers no invented specifics.
+    /// "Are we free on Saturday?" was answered rightly with "Nothing's booked", and the check, which
+    /// looked for single words, took "booked" for an invention.
     #[test]
-    fn ground_fabrication_fallback_invents_nothing() {
+    fn to_say_that_there_is_nothing_invents_nothing() {
         let empty = ScheduleGrounding::default();
-        let fallback = grounding_fallback_line();
-        assert!(
-            !fabricates_schedule(&fallback, &empty),
-            "fallback must be clean: {fallback}"
+        for reply in [
+            "Nothing's booked on Saturday!",
+            "Saturday's wide open: no plans, no meetings, no appointments.",
+            "You're free, there isn't a single appointment.",
+            "No meetings, birthdays or parties this week.",
+            "I don't see a vet appointment on the calendar.",
+            "It's not a busy day, and you're not fully booked.",
+            "The birthday isn't on the calendar yet.",
+            "A day free of meetings, enjoy it.",
+            "No back-to-back meetings today.",
+            "Want me to make a reservation?",
+            "I booked nothing. Lunch is packed, by the way.",
+        ] {
+            let found = find_unsourced_schedule_claims(reply, &empty);
+            assert!(found.is_empty(), "{reply}: {found:?}");
+        }
+        for reply in [
+            "Nothing on Friday, but you have a meeting on Thursday.",
+            "No plans for lunch and a party in the evening.",
+            "Tomorrow looks packed.",
+            "You're booked all day.",
+        ] {
+            assert!(fabricates_schedule(reply, &empty), "{reply}");
+        }
+    }
+
+    /// "Otto, when is the vet?" The calendar says "Vet (8:30am)", and nobody says it like that.
+    #[test]
+    fn an_entry_of_the_calendar_may_be_called_an_appointment() {
+        let now = at(2026, 12, 16, 9, 0);
+        let vet = ("Vet, Mochi", at(2026, 12, 22, 8, 30));
+        let concert = ("School concert", at(2026, 12, 18, 18, 0));
+        let house = house_with_calendar(now, now, &[concert, vet]);
+        let known = |message: &str| fetch_schedule_grounding(house.path(), now, message);
+        let when = known("Otto, when is the vet?");
+        for reply in [
+            "The vet appointment is on Tuesday at 8:30!",
+            "Mochi's appointment is on Tuesday at 8:30.",
+            "You have an appointment with the vet on Tuesday.",
+        ] {
+            assert!(!fabricates_schedule(reply, &when), "{reply}");
+        }
+        for reply in [
+            "The dentist appointment is on Tuesday.",
+            "There's a meeting on Tuesday.",
+            "It's Mochi's birthday on Tuesday!",
+        ] {
+            assert!(fabricates_schedule(reply, &when), "{reply}");
+        }
+        // It is enough to name the event, and the prompt has the day of it.
+        let vet = known("is the vet still on?");
+        assert!(vet.names.contains("vet") && vet.count == 1, "{vet:?}");
+    }
+
+    #[test]
+    fn what_the_family_has_told_is_no_invention() {
+        let told = |line: &str| ScheduleGrounding::default().and_told(line);
+        let reply = "Happy birthday, Elliot!";
+        assert!(!fabricates_schedule(
+            reply,
+            &told("It's Elliot's birthday today")
+        ));
+        assert!(fabricates_schedule(
+            reply,
+            &told("Is it Elliot's birthday today?")
+        ));
+        assert!(fabricates_schedule(
+            reply,
+            &told("what birthdays do we have this week")
+        ));
+    }
+
+    #[test]
+    fn instead_of_an_invention_they_hear_what_the_calendar_says() {
+        let empty = ScheduleGrounding::default();
+        let before = |draft| before_unsourced_claims(draft, &empty);
+        assert_eq!(
+            before("Pizza tonight! Big party tomorrow. Rest well."),
+            "Pizza tonight!"
         );
-        assert!(fallback.to_lowercase().contains("calendar"));
+        assert_eq!(before("You have a meeting at 3. Good luck!"), "");
+
+        let now = at(2026, 12, 16, 20, 0);
+        let events = [
+            ("Dentist", at(2026, 12, 16, 16, 0)),
+            ("School concert", at(2026, 12, 18, 18, 0)),
+            ("Vet", at(2026, 12, 22, 8, 30)),
+        ];
+        let house = house_with_calendar(now, now, &events);
+        let says = |message: &str| calendar_says(house.path(), now, message);
+        assert_eq!(
+            says("do we have anything on Friday?"),
+            "On the calendar for Friday: School concert (6:00pm)."
+        );
+        assert_eq!(
+            says("are we free on Saturday?"),
+            "There's nothing on the calendar for Saturday."
+        );
+        // The dentist is over.
+        assert_eq!(
+            says("how's your day?"),
+            "There's nothing else on the calendar for today."
+        );
+        assert_eq!(
+            says("when do we have something?"),
+            "Here's what's on the calendar.\nFriday: School concert (6:00pm)\n\
+             Tuesday: Vet (8:30am)"
+        );
+
+        let old = house_with_calendar(now, now - chrono::Duration::hours(2), &events);
+        let says = |message: &str| calendar_says(old.path(), now, message);
+        assert!(says("anything on Friday?").ends_with("so there may be more."));
+        assert_eq!(
+            says("are we free on Saturday?"),
+            "I can't see what's on the calendar for Saturday."
+        );
+    }
+
+    // -- The shopping list in the prompt ------------------------------------
+
+    /// "What's on the shopping list?" was answered with "There's no shopping list for this week yet",
+    /// right after something was put on it: the helper had only ever seen the plan.
+    #[test]
+    fn who_asks_about_shopping_gets_the_list_itself() {
+        for message in [
+            "what's on the shopping list?",
+            "we need milk",
+            "are we out of eggs?",
+        ] {
+            assert!(is_about_shopping(message), "{message}");
+        }
+        assert!(!is_about_shopping("what's for dinner?"));
+
+        let list = serde_json::json!({"ok": true, "groups": [
+            {"store": "Market", "items": [
+                {"text": "Lentils", "checked": false}, {"text": "Milk", "checked": true}]},
+            {"store": "Bakery", "items": [{"text": "Bread", "checked": true}]},
+        ]});
+        let list: ShoppingModel = serde_json::from_value(list).unwrap();
+        let said = shopping_block(Some(&list));
+        assert!(
+            said.contains("Still to buy:\n- Market: Lentils\n"),
+            "{said}"
+        );
+        assert!(said.contains("crossed off: Milk; Bread."), "{said}");
+
+        let empty = shopping_block(Some(&ShoppingModel::default()));
+        assert!(empty.contains("nothing is left to buy"), "{empty}");
+        // Not to see it is something else.
+        let unseen = shopping_block(None);
+        assert!(unseen.contains("Never say that there is none"), "{unseen}");
     }
 
     // -- The calendar in the prompt -----------------------------------------
@@ -5203,6 +5496,9 @@ mod tests {
         assert!(saturday.contains("NOTHING"), "{saturday}");
         assert!(line("how does the week look?", "Friday Dec 18").contains("Parents meeting"));
         assert!(line("what's on next week?", "Wednesday Dec 23").contains("Concert"));
+        // Nor do they have to know the day, when it is the day they ask for.
+        assert!(line("when is the concert?", "Wednesday Dec 23").contains("Concert"));
+        assert!(line("is the concert still on?", "Wednesday Dec 23").contains("Concert"));
         // The calendar that is written down ends after two weeks. Beyond, nothing is known.
         let later = fetch_schedule_context_line(
             house.path(),

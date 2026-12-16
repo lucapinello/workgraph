@@ -1,6 +1,7 @@
 """What somebody hears who writes to a helper."""
 import datetime
 import json
+import time
 
 from house import ADA, BEN, GROUP, SAM, HouseTest
 
@@ -26,6 +27,15 @@ class Chat(HouseTest):
         this_week = self.root / f".casa/shopping/{datetime.date.today():%G-W%V}.json"
         self.until("this week has a list", this_week.exists)
         self.assertIn("lemons", this_week.read_text())
+
+    def test_the_same_question_again(self):
+        self.claude_will_say("Pasta tonight.")
+        for times in (1, 2):
+            self.telegram.writes(SAM, ADA, "what's for dinner?")
+            self.until("Ada answers", lambda: len(self.telegram.to(SAM)) == times)
+            time.sleep(1.1)  # the same words in the same second are the same message
+        self.assertEqual({m.text for m in self.telegram.to(SAM)}, {"Pasta tonight."})
+        self.assertIn("Human: what's for dinner?\nYou: Pasta tonight.\n", self.told("chat")[1])
 
     def test_a_piece_of_work(self):
         self.claude_will_say("Let me see.\nTASK_CREATE: find a cake for Saturday")
