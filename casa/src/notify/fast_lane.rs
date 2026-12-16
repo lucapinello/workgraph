@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 
 use super::family_plan::{self, PlanDoc};
+use super::shopping_overlay;
 
 // ---------------------------------------------------------------------------
 // The closed set of fast-lane operations
@@ -2213,119 +2214,60 @@ pub enum FastLaneResult {
     Fallback { reason: String },
 }
 
-/// Locate the plan file that is "current" as of `today`, returning its path,
-/// week code, and parsed doc. Mirrors [`family_plan::current_plan`] but keeps the
-/// path so the file can be edited in place.
-///
-/// GATED BY THE SHARED CANDIDACY RULE ([`family_plan::is_week_plan_candidate_stem`],
-/// pinned to the gateway by tests/fixtures/plan_file_candidates.json). This lane
-/// does not merely READ the file it picks — it rewrites it — so an ungated glob
-/// here is worse than the read hazard `sidecar-is-not` was opened for: a meal swap
-/// would land inside `<week>-nora-review.md` or a parked `-dinner-suggestions`
-/// note, be round-trip verified there, and be reported to the family as applied
-/// while the plan of record never changed. Same collapse as `load_plans`: one file
-/// per week, the richest parse, the canonical `-family-plan` winning ties.
-/// The week candidates a FAMILY shopping delta addresses, in the gateway's own precedence —
+/// The weeks whose shopping overlay a FAMILY delta addresses, in the gateway's own precedence —
 /// `overlayWeekKey` is `normalizeWeekKey(entry.file) || normalizeWeekKey(entry.plan?.weekKey) ||
-/// fallback`, i.e. the current plan's week code, then the calendar week. Derived once here so the
-/// add and the remove can never disagree about which week's overlay they are talking about: an
-/// add that lands in one week's file and a remove that looks in another is a silent no-op.
+/// fallback`, i.e. the week code of the plan for this week, then the calendar week. Derived once
+/// here so the add and the remove can never disagree about which week's overlay they are talking
+/// about: an add that lands in one week's file and a remove that looks in another is a silent
+/// no-op.
+///
+/// Without a plan for this week it is the calendar week, never the week of the last plan: that
+/// list is over, and what is added to it after the gateway has carried it over is never seen.
 ///
 /// Returns `(candidates, week_code)`, where `week_code` is what a report should name.
 fn shopping_delta_weeks(root: &Path, today: NaiveDate) -> (Vec<String>, String) {
     use chrono::Datelike as _;
     let iso = today.iso_week();
     let today_iso = format!("{}-W{:02}", iso.year(), iso.week());
-    let plan_week = current_plan_file(root, today).map(|(_, week_code, _)| week_code);
-    let mut owned: Vec<String> = Vec::new();
-    if let Some(ref week) = plan_week {
-        owned.push(week.clone());
+    match plan_file_for(root, today) {
+        Some((_, week)) => (vec![week.clone(), today_iso], week),
+        None => (vec![today_iso.clone()], today_iso),
     }
-    owned.push(today_iso.clone());
-    (owned, plan_week.unwrap_or(today_iso))
 }
 
-fn current_plan_file(root: &Path, today: NaiveDate) -> Option<(PathBuf, String, PlanDoc)> {
-    let plans_dir = root.join("plans");
-    // (path, week, doc) + the selection keys (content score, canonical?, mtime).
-    let mut best: Vec<(
-        (PathBuf, String, PlanDoc),
-        (usize, bool, std::time::SystemTime),
-    )> = Vec::new();
-    for entry in std::fs::read_dir(&plans_dir).ok()?.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
-        }
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if !family_plan::is_week_plan_candidate_stem(stem) {
-            continue;
-        }
-        let week_code = match week_code_of(stem) {
-            Some(w) => w,
-            None => continue,
-        };
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let doc = PlanDoc::parse(&week_code, &content);
-        let keys = (
-            family_plan::plan_content_score(&doc),
-            stem.to_ascii_lowercase().contains("family-plan"),
-            entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH),
-        );
-        match best.iter_mut().find(|((_, w, _), _)| *w == week_code) {
-            Some(slot) => {
-                if keys > slot.1 {
-                    *slot = ((path, week_code, doc), keys);
-                }
-            }
-            None => best.push(((path, week_code, doc), keys)),
-        }
-    }
-    let mut candidates: Vec<(PathBuf, String, PlanDoc)> =
-        best.into_iter().map(|(c, _)| c).collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates.sort_by(|a, b| a.1.cmp(&b.1));
-
-    // Covers today?
-    if let Some(idx) = candidates.iter().position(|(_, _, d)| d.covers(today)) {
-        return Some(candidates.swap_remove(idx));
-    }
-    // Nearest upcoming.
-    if let Some(idx) = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, _, d))| d.start.map(|s| s > today).unwrap_or(false))
-        .min_by_key(|(_, (_, _, d))| d.start.unwrap())
-        .map(|(i, _)| i)
-    {
-        return Some(candidates.swap_remove(idx));
-    }
-    // Latest we have.
-    candidates.pop()
+/// The plan file for the week `day` is in, and its week code. `None` when nobody has made one: a
+/// change for that day has nowhere to go, and must not end up on the same weekday of some older
+/// plan.
+///
+/// GATED BY THE SHARED CANDIDACY RULE ([`family_plan::load_plans`]). This lane does not merely
+/// READ the file it picks — it rewrites it: a meal swap that landed inside `<week>-nora-review.md`
+/// or a parked `-dinner-suggestions` note would be round-trip verified there, and be reported to
+/// the family as applied while the plan of record never changed.
+fn plan_file_for(root: &Path, day: NaiveDate) -> Option<(PathBuf, String)> {
+    let plans = family_plan::load_plans(root);
+    let plan = family_plan::plan_for(&plans, day)?;
+    Some((plan.path.clone(), plan.week_code.clone()))
 }
 
-/// The `YYYY-Wnn` code from a filename stem like `2026-W29-family-plan`.
-fn week_code_of(stem: &str) -> Option<String> {
-    let mut it = stem.splitn(3, '-');
-    let year = it.next()?;
-    let week = it.next()?;
-    if year.len() == 4
-        && year.chars().all(|c| c.is_ascii_digit())
-        && (week.starts_with('W') || week.starts_with('w'))
-        && week.len() >= 2
-        && week[1..].chars().all(|c| c.is_ascii_digit())
-    {
-        Some(format!("{}-{}", year, week.to_ascii_uppercase()))
-    } else {
-        None
-    }
+/// The plans that can hold a reminder to come, this week's and later ones, with their content.
+fn plans_from(root: &Path, today: NaiveDate) -> std::io::Result<Vec<PlanFile>> {
+    family_plan::load_plans(root)
+        .into_iter()
+        .filter(|plan| plan.end.is_some_and(|end| end >= today))
+        .map(|plan| {
+            Ok(PlanFile {
+                content: std::fs::read_to_string(&plan.path)?,
+                path: plan.path,
+                week_code: plan.week_code,
+            })
+        })
+        .collect()
+}
+
+struct PlanFile {
+    path: PathBuf,
+    week_code: String,
+    content: String,
 }
 
 /// Attempt the fast lane end-to-end against the live plan file under `root`.
@@ -2462,7 +2404,7 @@ pub fn run_fast_lane_at(
         let (owned, week_code) = shopping_delta_weeks(root, today);
         let candidates: Vec<&str> = owned.iter().map(String::as_str).collect();
 
-        return match super::shopping_overlay::add_item(root, &candidates, item, None, None) {
+        return match shopping_overlay::add_item(root, &candidates, item, None, None) {
             Ok(_) => FastLaneResult::Applied {
                 // The SAME line the family has always seen — only the store changed.
                 report: report_line(&op),
@@ -2492,7 +2434,16 @@ pub fn run_fast_lane_at(
     if let FastLaneOp::ShoppingRemove { item } = &op {
         let (owned, week_code) = shopping_delta_weeks(root, today);
         let candidates: Vec<&str> = owned.iter().map(String::as_str).collect();
-        match super::shopping_overlay::remove_item(root, &candidates, item) {
+        let removed = shopping_overlay::remove_item(root, &candidates, item).and_then(|found| {
+            // It can still be on the list it was written on, some weeks ago.
+            match shopping_overlay::carried_from(root, &owned[0]) {
+                Some(earlier) if found.is_none() => {
+                    shopping_overlay::remove_item(root, &[&earlier], item)
+                }
+                _ => Ok(found),
+            }
+        });
+        match removed {
             Ok(Some(_)) => {
                 return FastLaneResult::Applied {
                     report: report_line(&op),
@@ -2511,23 +2462,27 @@ pub fn run_fast_lane_at(
         }
     }
 
+    // A day is the coming one: "swap Monday to tacos", said on a Saturday, is about the next
+    // plan and not about the dinner they had five days ago. Without a plan for that week there is
+    // nothing to change, and the composer says so.
+    //
     // A reminder is filed on its RESOLVED date, which can fall in the next plan
     // week ("remind me Monday", said on a Sunday). Write it to the plan that
-    // actually covers that date when we have one; otherwise the current plan
+    // actually covers that date when we have one; otherwise this week's plan
     // still carries the correct, never-past day cell.
     let located = match &op {
         FastLaneOp::ReminderSet { date, .. } => {
-            plan_file_covering(root, *date).or_else(|| current_plan_file(root, today))
+            plan_file_for(root, *date).or_else(|| plan_file_for(root, today))
         }
-        _ => current_plan_file(root, today),
+        FastLaneOp::MealSwap { day, .. }
+        | FastLaneOp::MealAdd { day, .. }
+        | FastLaneOp::MealRemove { day, .. } => plan_file_for(root, upcoming_weekday(today, *day)),
+        _ => plan_file_for(root, today),
     };
-    let (path, week_code, _doc) = match located {
-        Some(t) => t,
-        None => {
-            return FastLaneResult::Fallback {
-                reason: "no current plan file".into(),
-            };
-        }
+    let Some((path, week_code)) = located else {
+        return FastLaneResult::Fallback {
+            reason: "nobody has made a plan for that week".into(),
+        };
     };
 
     // THE READ-MODIFY-WRITE OF A PLAN FILE IS ONE TRANSACTION, and this process is
@@ -2610,7 +2565,7 @@ pub fn run_fast_lane_at(
 /// the count across both ([`CancelSurvey::total`]) — never one surface's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CancelSurvey {
-    /// Pending `⏰ Reminder` rows in the plan of record that match.
+    /// Pending `⏰ Reminder` rows in this week's plan and later ones that match.
     pub plan: usize,
     /// Pending ad-hoc reminders (`.casa/reminders-adhoc.json`) that match.
     pub adhoc: usize,
@@ -2625,8 +2580,8 @@ impl CancelSurvey {
 
 /// Survey both reminder surfaces for a cancel ask, WITHOUT removing anything.
 ///
-/// `plan` is the `(week_code, content)` the caller already holds — the fast lane
-/// reads it under the week lock, so the count and the removal cannot straddle
+/// `plans` is what the caller already holds — the fast lane
+/// reads them under the week lock, so the count and the removal cannot straddle
 /// another writer. `since` is the instant an ad-hoc reminder must still be ahead
 /// of to be cancellable, and the caller supplies it so the survey and that
 /// caller's own removal share ONE predicate: the fast lane passes the start of
@@ -2635,7 +2590,7 @@ impl CancelSurvey {
 /// re-read the file it just counted.
 fn survey_cancel_targets(
     root: &Path,
-    plan: Option<(&str, &str)>,
+    plans: &[PlanFile],
     target: &str,
     day: Option<Weekday>,
     not_before: NaiveDate,
@@ -2646,11 +2601,10 @@ fn survey_cancel_targets(
     super::reminder::CancelRequest,
 ) {
     use super::reminder::{AdHocStore, CancelRequest};
-    let plan_hits = plan
-        .map(|(week_code, content)| {
-            matching_reminder_rows(week_code, content, target, day, not_before).len()
-        })
-        .unwrap_or(0);
+    let plan_hits = plans
+        .iter()
+        .map(|p| matching_reminder_rows(&p.week_code, &p.content, target, day, not_before).len())
+        .sum();
     let store = AdHocStore::load(&AdHocStore::path(root));
     let req = CancelRequest {
         target: target.to_string(),
@@ -2712,36 +2666,24 @@ fn cancel_one_reminder(
         };
     };
     let target = target.clone();
-    let plan_file = current_plan_file(root, today).map(|(path, week_code, _)| (path, week_code));
 
     let locked = super::project_lock::with_week_mutation_lock(root, || {
         // A plan we cannot READ is a surface we cannot count. Refusing here is the
         // point of the ordering: the old code had already deleted the ad-hoc row by
         // this line, so an unreadable plan meant a half-applied cancel.
-        let plan_read = match &plan_file {
-            Some((path, week_code)) => match std::fs::read_to_string(path) {
-                Ok(content) => Some((path.clone(), week_code.clone(), content)),
-                Err(e) => {
-                    return FastLaneResult::Fallback {
-                        reason: format!("read plan: {e}"),
-                    };
-                }
-            },
-            None => None,
+        let plans = match plans_from(root, today) {
+            Ok(plans) => plans,
+            Err(e) => {
+                return FastLaneResult::Fallback {
+                    reason: format!("read plan: {e}"),
+                };
+            }
         };
         // Pending as of the START of `not_before`, so a reminder due later today is
         // still cancellable on BOTH surfaces — the plan rows' own day-granular rule.
         let since = not_before.and_hms_opt(0, 0, 0).unwrap_or_default();
-        let (survey, mut store, req) = survey_cancel_targets(
-            root,
-            plan_read
-                .as_ref()
-                .map(|(_, week_code, content)| (week_code.as_str(), content.as_str())),
-            &target,
-            day,
-            not_before,
-            since,
-        );
+        let (survey, mut store, req) =
+            survey_cancel_targets(root, &plans, &target, day, not_before, since);
 
         match survey.total() {
             // Nothing live matches on either surface — unchanged behaviour: the
@@ -2750,19 +2692,22 @@ fn cancel_one_reminder(
                 reason: "no pending reminder matches that — deferring to full pipeline".to_string(),
             },
             1 if survey.plan == 1 => {
-                let Some((path, week_code, content)) = plan_read else {
-                    return FastLaneResult::Fallback {
-                        reason: "no current plan file".into(),
-                    };
+                let holds_it = |p: &PlanFile| {
+                    let rows =
+                        matching_reminder_rows(&p.week_code, &p.content, &target, day, not_before);
+                    !rows.is_empty()
                 };
+                let plan = plans.into_iter().find(holds_it).expect("just counted it");
                 match apply_to_content_with_calendar_owner(
-                    &week_code,
-                    &content,
+                    &plan.week_code,
+                    &plan.content,
                     &op,
                     calendar_owner,
                 ) {
                     Ok(edited) => {
-                        if let Err(e) = crate::atomic_file::write_atomic(&path, edited.as_bytes()) {
+                        if let Err(e) =
+                            crate::atomic_file::write_atomic(&plan.path, edited.as_bytes())
+                        {
                             return FastLaneResult::Fallback {
                                 reason: format!("write plan: {e}"),
                             };
@@ -2770,7 +2715,7 @@ fn cancel_one_reminder(
                         FastLaneResult::Applied {
                             report: report_line(&op),
                             op,
-                            week_code,
+                            week_code: plan.week_code,
                         }
                     }
                     // The survey said one row and the edit disagreed. That should be
@@ -2787,16 +2732,13 @@ fn cancel_one_reminder(
                     Ok(Some(_)) => {
                         let path = super::reminder::AdHocStore::path(root);
                         match store.save(&path) {
-                            Ok(()) => {
-                                let week_code = plan_read
-                                    .map(|(_, week_code, _)| week_code)
-                                    .unwrap_or_default();
-                                FastLaneResult::Applied {
-                                    report: report_line(&op),
-                                    op,
-                                    week_code,
-                                }
-                            }
+                            Ok(()) => FastLaneResult::Applied {
+                                report: report_line(&op),
+                                op,
+                                week_code: plan_file_for(root, today)
+                                    .map(|(_, week_code)| week_code)
+                                    .unwrap_or_default(),
+                            },
                             Err(e) => FastLaneResult::Fallback {
                                 reason: format!("could not update the ad-hoc reminders: {e}"),
                             },
@@ -2849,27 +2791,8 @@ pub fn cancel_candidates(
     now: NaiveDateTime,
 ) -> CancelSurvey {
     let today = now.date();
-    let plan = current_plan_file(root, today).and_then(|(path, week_code, _)| {
-        std::fs::read_to_string(&path)
-            .ok()
-            .map(|content| (week_code, content))
-    });
-    let (survey, _, _) = survey_cancel_targets(
-        root,
-        plan.as_ref()
-            .map(|(week_code, content)| (week_code.as_str(), content.as_str())),
-        target,
-        day,
-        today,
-        now,
-    );
-    survey
-}
-
-/// The plan file whose week covers `date`, when one exists on disk.
-fn plan_file_covering(root: &Path, date: NaiveDate) -> Option<(PathBuf, String, PlanDoc)> {
-    let found = current_plan_file(root, date)?;
-    found.2.covers(date).then_some(found)
+    let plans = plans_from(root, today).unwrap_or_default();
+    survey_cancel_targets(root, &plans, target, day, today, now).0
 }
 
 /// Record a fast-lane edit as a brief `queued → done` node in the work graph so
@@ -4473,6 +4396,112 @@ domains = ["meals"]
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    // ---- a plan speaks only for its own week ------------------------------
+
+    /// A house whose only plan is for the week of July 13 (W29).
+    fn house_with_an_old_plan() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let plan = root.path().join("plans/2026-W29-family-plan.md");
+        std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+        std::fs::write(&plan, W29).unwrap();
+        (root, plan)
+    }
+
+    fn jotted(root: &Path, week: &str) -> Vec<String> {
+        let list = shopping_overlay::overlay_path(root, week);
+        let list = std::fs::read_to_string(list).unwrap_or("{}".into());
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        let items = list["added"].as_array().cloned().unwrap_or_default();
+        let text = |item: serde_json::Value| item["text"].as_str().unwrap().to_string();
+        items.into_iter().map(text).collect()
+    }
+
+    #[test]
+    fn in_a_week_without_a_plan_the_last_one_stays_as_it_is() {
+        let (root, plan) = house_with_an_old_plan();
+        for ask in ["swap Friday to tacos", "make friday dinner tacos"] {
+            let result = run_fast_lane(root.path(), ask, on(2026, 8, 5));
+            assert!(
+                matches!(result, FastLaneResult::Fallback { .. }),
+                "{result:?}"
+            );
+        }
+        let list = "add lemons to the shopping list";
+        match run_fast_lane(root.path(), list, on(2026, 8, 5)) {
+            FastLaneResult::Applied { week_code, .. } => assert_eq!(week_code, "2026-W32"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(jotted(root.path(), "2026-W32"), ["lemons"]);
+        assert!(jotted(root.path(), "2026-W29").is_empty());
+        assert_eq!(std::fs::read_to_string(plan).unwrap(), W29);
+    }
+
+    #[test]
+    fn a_dinner_of_next_week_is_not_the_one_they_just_had() {
+        // Saturday July 18: there is no plan for Monday the 20th yet.
+        let (root, plan) = house_with_an_old_plan();
+        let ask = "swap Monday to tacos";
+        let result = run_fast_lane(root.path(), ask, on(2026, 7, 18));
+        assert!(
+            matches!(result, FastLaneResult::Fallback { .. }),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&plan).unwrap(), W29);
+
+        let next = plan.with_file_name("2026-W30-family-plan.md");
+        std::fs::write(&next, a_week_later(W29)).unwrap();
+        match run_fast_lane(root.path(), ask, on(2026, 7, 18)) {
+            FastLaneResult::Applied { week_code, .. } => assert_eq!(week_code, "2026-W30"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&plan).unwrap(), W29);
+    }
+
+    #[test]
+    fn a_reminder_in_next_weeks_plan_can_be_cancelled() {
+        let (root, plan) = house_with_an_old_plan();
+        let next = plan.with_file_name("2026-W30-family-plan.md");
+        std::fs::write(&next, a_week_later(W29)).unwrap();
+        let say = |what| match run_fast_lane_with_calendar_owner(
+            root.path(),
+            what,
+            on(2026, 7, 18),
+            Some("harbor"),
+        ) {
+            FastLaneResult::Applied { week_code, .. } => assert_eq!(week_code, "2026-W30"),
+            other => panic!("{what}: {other:?}"),
+        };
+        say("remind me Monday to take the bins out");
+        say("cancel the bins reminder");
+        assert!(!std::fs::read_to_string(next).unwrap().contains("bins"));
+    }
+
+    #[test]
+    fn what_the_website_shows_from_an_earlier_list_can_be_taken_off() {
+        let (root, _) = house_with_an_old_plan();
+        let root = root.path();
+        let jot = |week, item| shopping_overlay::add_item(root, &[week], item, None, None);
+        let take_off = |item| {
+            let ask = format!("take {item} off the shopping list");
+            matches!(
+                run_fast_lane(root, &ask, on(2026, 8, 5)),
+                FastLaneResult::Applied { .. }
+            )
+        };
+        jot("2026-W27", "sunscreen").unwrap();
+        assert!(!take_off("sunscreen"), "that was five weeks ago");
+        jot("2026-W30", "lemons").unwrap();
+        jot("2026-W30", "batteries").unwrap();
+        assert!(take_off("lemons"));
+        assert_eq!(jotted(root, "2026-W30"), ["batteries"]);
+
+        // Once the website has copied them, they are items of this week.
+        let list = shopping_overlay::overlay_path(root, "2026-W32");
+        let carried = serde_json::json!({"carriedWeeks": {"2026-W30": ["batteries"]}});
+        std::fs::write(list, carried.to_string()).unwrap();
+        assert!(!take_off("batteries"), "somebody took them off there");
+    }
+
     #[test]
     fn fast_lane_reminder_without_calendar_owner_leaves_plan_unchanged() {
         let root = tempfile::tempdir().unwrap();
@@ -4501,6 +4530,18 @@ domains = ["meals"]
 
     // ---- date-reminder-fail end-to-end ------------------------------------
 
+    fn a_week_later(plan: &str) -> String {
+        plan.replace("2026-07-13", "2026-07-20")
+            .replace("2026-07-19", "2026-07-26")
+            .replace("Mon 07-13", "Mon 07-20")
+            .replace("Tue 07-14", "Tue 07-21")
+            .replace("Wed 07-15", "Wed 07-22")
+            .replace("Thu 07-16", "Thu 07-23")
+            .replace("Fri 07-17", "Fri 07-24")
+            .replace("Sat 07-18", "Sat 07-25")
+            .replace("Sun 07-19", "Sun 07-26")
+    }
+
     #[test]
     fn e2e_forward_weekday_writes_the_next_weeks_plan_not_a_stale_row() {
         // Sat 2026-07-18: "Monday" is Jul 20 — which lives in the NEXT plan file.
@@ -4509,17 +4550,7 @@ domains = ["meals"]
         let plans = root.path().join("plans");
         std::fs::create_dir_all(&plans).unwrap();
         std::fs::write(plans.join("2026-W29-family-plan.md"), W29).unwrap();
-        let w30 = W29
-            .replace("2026-07-13", "2026-07-20")
-            .replace("2026-07-19", "2026-07-26")
-            .replace("Mon 07-13", "Mon 07-20")
-            .replace("Tue 07-14", "Tue 07-21")
-            .replace("Wed 07-15", "Wed 07-22")
-            .replace("Thu 07-16", "Thu 07-23")
-            .replace("Fri 07-17", "Fri 07-24")
-            .replace("Sat 07-18", "Sat 07-25")
-            .replace("Sun 07-19", "Sun 07-26");
-        std::fs::write(plans.join("2026-W30-family-plan.md"), &w30).unwrap();
+        std::fs::write(plans.join("2026-W30-family-plan.md"), a_week_later(W29)).unwrap();
 
         let result = run_fast_lane_with_calendar_owner(
             root.path(),

@@ -23,7 +23,7 @@
 //! sections are present. Everything here is pure (parse-from-string), so the
 //! compose functions and their tests never need a live filesystem.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, NaiveDate, Weekday};
 
@@ -100,6 +100,8 @@ pub struct WorkoutDay {
 /// A parsed weekly plan document.
 #[derive(Debug, Clone, Default)]
 pub struct PlanDoc {
+    /// The file it was read from, see [`load_plans`].
+    pub path: PathBuf,
     /// The ISO week code from the filename, e.g. `"2026-W29"`.
     pub week_code: String,
     /// Monday of the plan week, from the `**Week of Monday …**` line.
@@ -307,13 +309,33 @@ impl PlanDoc {
         }
     }
 
-    /// The dinner for `day`, matched by date when the cell parsed, else by
-    /// weekday name against `day`'s weekday.
+    /// The dinner for `day`: the row with that date, or else the row with that
+    /// weekday. A weekday without a date means the week this plan is for: it says
+    /// nothing about the same weekday of another week.
     pub fn meal_on(&self, day: NaiveDate) -> Option<&Meal> {
-        if let Some(m) = self.meals.iter().find(|m| m.date == Some(day)) {
-            return Some(m);
-        }
-        self.meals.iter().find(|m| weekday_matches(&m.weekday, day))
+        let dated = self.meals.iter().find(|m| m.date == Some(day));
+        let named = || self.meals.iter().find(|m| self.is_day(&m.weekday, day));
+        dated.or_else(named)
+    }
+
+    /// What the plan's calendar has on `day`, in document order.
+    pub fn calendar_on(&self, day: NaiveDate) -> impl Iterator<Item = &CalendarEvent> {
+        self.calendar.iter().filter(move |e| match e.date {
+            Some(date) => date == day,
+            None => self.is_day(&e.weekday, day),
+        })
+    }
+
+    /// The training on `day`, in document order.
+    pub fn workouts_on(&self, day: NaiveDate) -> impl Iterator<Item = &WorkoutDay> {
+        self.workouts
+            .iter()
+            .filter(move |w| self.is_day(&w.weekday, day))
+    }
+
+    /// Whether `weekday`, as written in this plan, is `day`.
+    fn is_day(&self, weekday: &str, day: NaiveDate) -> bool {
+        self.covers(day) && weekday_matches(weekday, day)
     }
 }
 
@@ -329,15 +351,14 @@ impl PlanDoc {
 ///   1. CANDIDACY ([`is_week_plan_candidate_stem`]) — a parked
 ///      `-dinner-suggestions` note, a `.draft.md` half-file, and the editorial
 ///      roles (`-review`, `-notes`, `-scratch`, `-wip`, `-summary`, `-check-in`)
-///      are not plans. THE LIVE HAZARD this closes: [`current_plan`] falls back
-///      to the most recent plan by week code, so a review file for the current
+///      are not plans. THE LIVE HAZARD this closes: a review file for the current
 ///      week — prose "## Dinners", zero meals — was returned as the plan of
 ///      record, and `week_start`'s `plan_covering` read it as "this week is
 ///      already planned".
 ///   2. SELECTION — several files legitimately target one week (the canonical
 ///      plan plus `-workouts` / `-recipes` / `-skeleton` companions). Before
 ///      this collapse both landed in the vec under the same week code and
-///      `current_plan` returned whichever `read_dir` happened to yield first, so
+///      readers got whichever `read_dir` happened to yield first, so
 ///      an empty companion could shadow the real plan. We keep the RICHEST
 ///      parse per week ([`plan_content_score`]), the canonical `-family-plan`
 ///      wins ties, then newest mtime. A companion therefore still represents its
@@ -373,7 +394,8 @@ pub fn load_plans(dir: &Path) -> Vec<PlanDoc> {
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let doc = PlanDoc::parse(&week_code, &content);
+        let mut doc = PlanDoc::parse(&week_code, &content);
+        doc.path = path.clone();
         let score = plan_content_score(&doc);
         let canonical = is_family_plan_stem(stem);
         let mtime = entry
@@ -395,23 +417,10 @@ pub fn load_plans(dir: &Path) -> Vec<PlanDoc> {
     docs
 }
 
-/// Pick the plan that is "current" as of `today`: the plan whose week covers
-/// today, else the nearest upcoming plan (soonest start after today), else the
-/// most recent plan by week code. `None` only when `plans` is empty.
-pub fn current_plan<'a>(plans: &'a [PlanDoc], today: NaiveDate) -> Option<&'a PlanDoc> {
-    if let Some(p) = plans.iter().find(|p| p.covers(today)) {
-        return Some(p);
-    }
-    // Nearest upcoming (smallest start strictly after today).
-    let upcoming = plans
-        .iter()
-        .filter(|p| p.start.map(|s| s > today).unwrap_or(false))
-        .min_by_key(|p| p.start.unwrap());
-    if upcoming.is_some() {
-        return upcoming;
-    }
-    // Fall back to the latest week we have (plans is sorted by week code).
-    plans.last()
+/// The plan for the week `day` is in. `None` when nobody has made one: then nothing is
+/// planned for that day, whatever the plans of other weeks say.
+pub fn plan_for(plans: &[PlanDoc], day: NaiveDate) -> Option<&PlanDoc> {
+    plans.iter().find(|p| p.covers(day))
 }
 
 /// Full weekday name for a date, e.g. `Monday`.
@@ -1060,40 +1069,66 @@ mod tests {
     }
 
     #[test]
-    fn current_plan_prefers_covering_week() {
-        let w28 = PlanDoc {
-            week_code: "2026-W28".to_string(),
-            start: Some(date(2026, 7, 6)),
-            end: Some(date(2026, 7, 12)),
+    fn a_plan_is_only_for_its_own_week() {
+        let week = |code: &str, monday| PlanDoc {
+            week_code: code.to_string(),
+            start: Some(monday),
+            end: Some(monday + chrono::Duration::days(6)),
             ..Default::default()
         };
-        let w29 = PlanDoc {
-            week_code: "2026-W29".to_string(),
-            start: Some(date(2026, 7, 13)),
-            end: Some(date(2026, 7, 19)),
-            ..Default::default()
-        };
-        let plans = vec![w28, w29];
-        // A day inside W28 → W28.
-        assert_eq!(
-            current_plan(&plans, date(2026, 7, 11)).unwrap().week_code,
-            "2026-W28"
-        );
-        // A day inside W29 → W29.
-        assert_eq!(
-            current_plan(&plans, date(2026, 7, 15)).unwrap().week_code,
-            "2026-W29"
-        );
-        // Before any plan → nearest upcoming (W28).
-        assert_eq!(
-            current_plan(&plans, date(2026, 7, 1)).unwrap().week_code,
-            "2026-W28"
-        );
-        // After every plan → latest (W29).
-        assert_eq!(
-            current_plan(&plans, date(2026, 8, 1)).unwrap().week_code,
-            "2026-W29"
-        );
+        let plans = [
+            week("2026-W28", date(2026, 7, 6)),
+            week("2026-W30", date(2026, 7, 20)),
+        ];
+        let code = |day| plan_for(&plans, day).map(|p| p.week_code.as_str());
+        assert_eq!(code(date(2026, 7, 6)), Some("2026-W28"));
+        assert_eq!(code(date(2026, 7, 12)), Some("2026-W28"));
+        assert_eq!(code(date(2026, 7, 22)), Some("2026-W30"));
+        // Before the first plan, in the week between, and after the last one.
+        for day in [date(2026, 7, 1), date(2026, 7, 15), date(2026, 8, 1)] {
+            assert_eq!(code(day), None, "{day}");
+        }
+    }
+
+    #[test]
+    fn a_weekday_without_a_date_is_a_day_of_the_plans_own_week() {
+        // Plans with and without dates in the day column: both are for July 13-19.
+        for wednesday in ["Wed 07-15", "Wednesday"] {
+            let doc = PlanDoc::parse(
+                "2026-W29",
+                &format!(
+                    "# Plan\n\n\
+                     ## 1. Dinners\n\n\
+                     | Day | Slot type | Dinner | Prep |\n\
+                     |-----|-----------|--------|------|\n\
+                     | {wednesday} | Fish | Baked trout | ~25 min |\n\n\
+                     ## 2. Workouts\n\n\
+                     ### Dana\n\n\
+                     | Day | Session |\n\
+                     |-----|---------|\n\
+                     | Wed | Easy run |\n\n\
+                     ## 3. Calendar\n\n\
+                     | Day | Time | Event | Source |\n\
+                     |-----|------|-------|--------|\n\
+                     | {wednesday} | 17:00 | Dentist | Otto |\n"
+                ),
+            );
+            let on = |day| {
+                (
+                    doc.meal_on(day).map(|m| m.dish.as_str()),
+                    doc.workouts_on(day).count(),
+                    doc.calendar_on(day).count(),
+                )
+            };
+            assert_eq!(
+                on(date(2026, 7, 15)),
+                (Some("Baked trout"), 1, 1),
+                "{wednesday}: {doc:#?}"
+            );
+            for other_week in [date(2026, 7, 8), date(2026, 7, 22), date(2026, 12, 16)] {
+                assert_eq!(on(other_week), (None, 0, 0), "{wednesday}, {other_week}");
+            }
+        }
     }
 
     #[test]
@@ -1111,9 +1146,8 @@ mod tests {
     // A file under `plans/` whose name carries a week code is not automatically a
     // plan. `week-start-engine` closed the parked `-dinner-suggestions` note at
     // two points; the SAME corruption class was still open one lane over, in the
-    // glob every other reader goes through: `current_plan` falls back to "the most
-    // recent plan by week code", so a review or a companion for the current week
-    // came back as the plan of record with no meals in it.
+    // glob every other reader goes through: a review or a companion for the
+    // current week came back as the plan of record with no meals in it.
 
     /// A plan with real content for a week — the plan of record.
     fn family_plan_md(week: &str, monday: &str, sunday: &str) -> String {
@@ -1174,7 +1208,7 @@ mod tests {
         );
         let plans = load_plans(dir.path());
         assert_eq!(plans.len(), 1, "one document per ISO week: {plans:#?}");
-        let chosen = current_plan(&plans, today).expect("a plan of record");
+        let chosen = plan_for(&plans, today).expect("a plan of record");
         assert_eq!(chosen.week_code, "2026-W31");
         assert_eq!(
             chosen.meals.len(),
@@ -1193,27 +1227,6 @@ mod tests {
         assert!(
             load_plans(bare.path()).is_empty(),
             "a review is not a plan, even when it is the only file"
-        );
-        assert!(current_plan(&load_plans(bare.path()), today).is_none());
-
-        // Nor may it shadow an OLDER real plan by sorting last (the `plans.last()`
-        // fallback in current_plan is exactly how a sidecar became "the week").
-        let older = project();
-        write(
-            older.path(),
-            "2026-W30-family-plan.md",
-            &family_plan_md("2026-W30", "2026-07-20", "2026-07-26"),
-        );
-        write(
-            older.path(),
-            "2026-W31-nora-review.md",
-            &review_md("2026-W31", MON, SUN),
-        );
-        let plans = load_plans(older.path());
-        assert_eq!(
-            current_plan(&plans, today).unwrap().week_code,
-            "2026-W30",
-            "the last real plan, never the newer review"
         );
     }
 
@@ -1246,7 +1259,7 @@ mod tests {
                 ));
             }
         }
-        let stale = current_plan(&docs, date(2026, 7, 28)).expect("the pre-fix hazard");
+        let stale = plan_for(&docs, date(2026, 7, 28)).expect("the pre-fix hazard");
         assert_eq!(stale.week_code, "2026-W31");
         assert!(
             stale.meals.is_empty(),

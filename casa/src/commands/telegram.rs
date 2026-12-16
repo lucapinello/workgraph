@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::casa::reply_delivery::{FamilyReplyDelivery, GuardPolicy, MirrorOutcome, ReplyScope};
 use crate::casa::telegram_photo::handle_photo_shopping_turn;
-use crate::house::{people, website};
+use crate::house::{again, people, website};
 use crate::notify::NotificationChannel;
 use crate::notify::casa_feed;
 use crate::notify::config::NotifyConfig;
@@ -497,8 +497,13 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 let root = project_root(&lifecycle_dir);
                 let log_path = crate::notify::reminder::FiredLog::path(&root);
                 let fired = crate::notify::reminder::FiredLog::load(&log_path);
+                let given_up = crate::house::House::new(&lifecycle_dir)
+                    .and_then(|house| again::given_up(&house))
+                    .unwrap_or_default();
                 let pending =
-                    crate::notify::lifecycle::pending_fires(graph.tasks(), |id| fired.contains(id));
+                    crate::notify::lifecycle::pending_fires(graph.tasks(), &given_up, |id| {
+                        fired.contains(id)
+                    });
                 if pending.is_empty() && !lifecycle_reconciliation_needs_tick(&log_path) {
                     continue; // no unreported transition — stay quiet
                 }
@@ -3280,11 +3285,29 @@ async fn run_web_fast_lane_occurrence(
                     calendar_owner,
                 ) {
                     FastLaneResult::Fallback { .. } => {
-                        // This closed-set classifier did not ultimately own the turn
-                        // (for example, no current plan could be edited). Persist that
-                        // decision so a dispatcher refire takes the same normal path.
-                        journal.mark_passed_through()?;
-                        return Ok(WebFastLaneDispatch::PassedThrough);
+                        // A reminder does not need a plan: without one for that week it
+                        // goes where "remind me …" on Telegram goes.
+                        let Some(reply) = try_register_reminder(
+                            workgraph_dir,
+                            auth_sender,
+                            auth_sender,
+                            message,
+                            crate::casa::plan_edits::web_fast_lane_now(today),
+                        ) else {
+                            // This closed-set classifier did not ultimately own the turn
+                            // (for example, no current plan could be edited). Persist that
+                            // decision so a dispatcher refire takes the same normal path.
+                            journal.mark_passed_through()?;
+                            return Ok(WebFastLaneDispatch::PassedThrough);
+                        };
+                        let outcome = crate::casa::plan_edits::WebFastLaneOutcome {
+                            op_kind: "reminder-set".to_string(),
+                            report: reply,
+                            bot_id: bot_id.to_string(),
+                            chat_id: chat_id.to_string(),
+                        };
+                        journal.mark_applied(&outcome)?;
+                        (outcome, false)
                     }
                     // A safety lane owned the turn and wrote NOTHING: the reply is a
                     // question ("I don't know what glorptwax is…") or an honest "that isn't
@@ -6502,211 +6525,6 @@ domains = ["coordination"]
     }
 
     #[test]
-    fn operator_alert_route_refuses_unproven_coordination_dm() {
-        use crate::notify::lifecycle::OperatorAlert;
-
-        fn config_with_order(reverse: bool) -> TelegramConfig {
-            let entries = [
-                (
-                    "fallback-wire",
-                    TelegramBotConfig {
-                        bot_token: "100:AAA".to_string(),
-                        chat_id: "7001".to_string(),
-                        agent_id: Some("pantry-orbit".to_string()),
-                        username: None,
-                    },
-                ),
-                (
-                    "coordination-wire",
-                    TelegramBotConfig {
-                        bot_token: "200:BBB".to_string(),
-                        chat_id: "7002".to_string(),
-                        agent_id: Some("night-orbit".to_string()),
-                        username: None,
-                    },
-                ),
-            ];
-            let mut bots = HashMap::new();
-            let order: &[usize] = if reverse { &[1, 0] } else { &[0, 1] };
-            for index in order {
-                let (id, bot) = &entries[*index];
-                bots.insert((*id).to_string(), bot.clone());
-            }
-            TelegramConfig {
-                bot_token: String::new(),
-                chat_id: String::new(),
-                bots,
-            }
-        }
-
-        let alert = OperatorAlert {
-            task_id: "stalled-porch-light".to_string(),
-            requester: "Household Member".to_string(),
-            text: "The porch-light request needs a look.".to_string(),
-            notification_id: "alert-stalled-porch-light".to_string(),
-        };
-        for reverse in [false, true] {
-            let config = config_with_order(reverse);
-            assert_eq!(
-                crate::casa::lifecycle::operator_alert_route(&config, Some("night-orbit")),
-                None,
-                "coordination ownership does not prove who owns a helper bot's private chat",
-            );
-            let line = crate::notify::lifecycle::dry_run_alert_line(&alert, None);
-            assert!(
-                line.contains("logged only"),
-                "dry-run must expose the fail-closed route: {line}",
-            );
-        }
-    }
-
-    #[test]
-    fn operator_alert_route_falls_back_honestly_without_a_valid_owner() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy = TelegramConfig {
-            bot_token: "300:CCC".to_string(),
-            chat_id: "7003".to_string(),
-            bots: HashMap::new(),
-        };
-        for invalid_household in [None, Some("agent = [")] {
-            if let Some(body) = invalid_household {
-                std::fs::write(dir.path().join("household.toml"), body).unwrap();
-            }
-            let owner_map = ownership::OwnerMap::load(dir.path());
-            let owner = owner_map.owner_for_domain(ownership::Domain::Coordination);
-            assert_eq!(owner, None);
-            assert_eq!(
-                crate::casa::lifecycle::operator_alert_route(&legacy, owner),
-                Some((String::new(), "7003".to_string())),
-                "missing or malformed ownership must retain the explicit legacy route",
-            );
-        }
-
-        let mut bots = HashMap::new();
-        bots.insert(
-            "only-configured-wire".to_string(),
-            TelegramBotConfig {
-                bot_token: "400:DDD".to_string(),
-                chat_id: "7004".to_string(),
-                agent_id: Some("unowned-orbit".to_string()),
-                username: None,
-            },
-        );
-        let one_bot = TelegramConfig {
-            bot_token: String::new(),
-            chat_id: String::new(),
-            bots,
-        };
-        assert_eq!(
-            crate::casa::lifecycle::operator_alert_route(&one_bot, None),
-            None,
-            "an arbitrary private member chat is not an owner-alert fallback",
-        );
-
-        assert_eq!(
-            crate::casa::lifecycle::operator_alert_route(&TelegramConfig::default(), None),
-            None
-        );
-        let alert = crate::notify::lifecycle::OperatorAlert {
-            task_id: "stalled-entry-key".to_string(),
-            requester: "Household Member".to_string(),
-            text: "The entry-key request needs a look.".to_string(),
-            notification_id: "alert-stalled-entry-key".to_string(),
-        };
-        let line = crate::notify::lifecycle::dry_run_alert_line(&alert, None);
-        assert!(
-            line.contains("no configured bot") && line.contains("logged only"),
-            "an unavailable route must be visible in dry-run output: {line}",
-        );
-    }
-
-    #[test]
-    fn operator_alert_route_refuses_group_chat_ids() {
-        use crate::notify::lifecycle::OperatorAlert;
-
-        let mut bots = HashMap::new();
-        bots.insert(
-            "coordination-wire".to_string(),
-            TelegramBotConfig {
-                bot_token: "200:BBB".to_string(),
-                chat_id: "-1007002".to_string(),
-                agent_id: Some("configured-owner".to_string()),
-                username: None,
-            },
-        );
-        bots.insert(
-            "fallback-wire".to_string(),
-            TelegramBotConfig {
-                bot_token: "100:AAA".to_string(),
-                chat_id: "-1007001".to_string(),
-                agent_id: Some("other-member".to_string()),
-                username: None,
-            },
-        );
-        let config = TelegramConfig {
-            bot_token: "300:CCC".to_string(),
-            chat_id: "-1007003".to_string(),
-            bots,
-        };
-
-        assert_eq!(
-            crate::casa::lifecycle::operator_alert_route(&config, Some("configured-owner")),
-            None,
-            "normal negative family-group ids must never masquerade as an owner DM",
-        );
-
-        let alert = OperatorAlert {
-            task_id: "stalled-porch-light".to_string(),
-            requester: "Household Member".to_string(),
-            text: "The porch-light request needs a look.".to_string(),
-            notification_id: "alert-stalled-porch-light".to_string(),
-        };
-        let sink = RecordingSink::default();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        assert!(
-            !rt.block_on(crate::casa::lifecycle::deliver_operator_alert(
-                &sink,
-                &config,
-                Some("configured-owner"),
-                &alert,
-            )),
-            "group-only configuration must retain the alert as a loud log record",
-        );
-        assert!(
-            sink.sends.lock().unwrap().is_empty(),
-            "owner-facing task details must never be sent into a family group",
-        );
-
-        let unrelated_private = TelegramConfig {
-            bot_token: String::new(),
-            chat_id: String::new(),
-            bots: HashMap::from([(
-                "unrelated-wire".to_string(),
-                TelegramBotConfig {
-                    bot_token: "400:DDD".to_string(),
-                    chat_id: "7004".to_string(),
-                    agent_id: Some("other-member".to_string()),
-                    username: None,
-                },
-            )]),
-        };
-        assert_eq!(
-            crate::casa::lifecycle::operator_alert_route(
-                &unrelated_private,
-                Some("configured-owner")
-            ),
-            None,
-            "a positive private id is not proof that the chat belongs to the owner",
-        );
-
-        let line = crate::notify::lifecycle::dry_run_alert_line(&alert, None);
-        assert!(
-            line.contains("logged only"),
-            "the dry-run must report the fail-closed route honestly: {line}",
-        );
-    }
-
-    #[test]
     fn web_inbound_chat_id_prefers_legacy_top_level_then_none_when_unconfigured() {
         // Legacy top-level chat_id wins over the (absent) bots map.
         let legacy = TelegramConfig {
@@ -9463,7 +9281,7 @@ domains = ["coordination"]
         let fire = lc_fire(
             OriginChannel::TelegramGroup,
             LifecycleEvent::Started,
-            "Dinner is underway.",
+            "Harbor is on it 🍳",
         );
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -9484,10 +9302,7 @@ domains = ["coordination"]
         let v: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(v["kind"], "agent", "{v}");
         assert_eq!(v["agentId"], "harbor", "{v}");
-        assert!(
-            v["text"].as_str().unwrap().contains("underway"),
-            "the ledger carries the guarded report-back: {v}"
-        );
+        assert_eq!(v["text"], "Harbor is on it 🍳", "{v}");
     }
 
     #[test]
@@ -9609,7 +9424,6 @@ domains = ["coordination"]
             workers: vec!["configured-worker".to_string()],
             summary: None,
             failure: FailureShape::Dropped,
-            what: "check the entry lamp".to_string(),
         };
         let policy = DigestPolicy::default();
         let lifecycle_id = lifecycle::notification_id(&input.task_id, input.event);
@@ -9710,11 +9524,9 @@ domains = ["coordination"]
             workers: vec!["configured-worker".to_string()],
             summary: None,
             failure: FailureShape::Final,
-            what: "replace the porch light".to_string(),
         };
         let policy = DigestPolicy::default();
         let lifecycle_id = lifecycle::notification_id(&input.task_id, LifecycleEvent::Failed);
-        let alert_id = lifecycle::alert_notification_id(&input.task_id);
 
         let mut log = FiredLog::default();
         let mut store = DigestStore::default();
@@ -9726,9 +9538,7 @@ domains = ["coordination"]
             &policy,
         );
         assert_eq!(first.fired.len(), 1);
-        assert_eq!(first.operator_alerts.len(), 1);
         assert!(log.contains(&lifecycle_id));
-        assert!(log.contains(&alert_id));
         crate::casa::lifecycle::persist_lifecycle_state_before_transport(
             &first,
             &log,
@@ -9738,30 +9548,12 @@ domains = ["coordination"]
         )
         .unwrap();
 
-        let mut bots = HashMap::new();
-        bots.insert(
-            "owner-wire".to_string(),
-            TelegramBotConfig {
-                bot_token: "500:EEE".to_string(),
-                chat_id: "7005".to_string(),
-                agent_id: Some("configured-owner".to_string()),
-                username: None,
-            },
-        );
-        let config = TelegramConfig {
-            bot_token: "600:FFF".to_string(),
-            chat_id: "7006".to_string(),
-            bots,
-        };
-        // Operator alert fails once, then both family-send attempts fail.
-        let failing_sink = FlakySink::new(3);
+        let failing_sink = FlakySink::new(2);
         let blocked_store_path = dir.path().join(".casa").join("blocked-store");
         std::fs::create_dir(&blocked_store_path).unwrap();
         let failure = crate::casa::lifecycle::deliver_lifecycle_tick_result(
             &failing_sink,
             &delivery,
-            &config,
-            Some("configured-owner"),
             &first,
             &mut log,
             &log_path,
@@ -9777,8 +9569,8 @@ domains = ["coordination"]
         );
         assert_eq!(
             failing_sink.attempts.lock().unwrap().len(),
-            3,
-            "one owner-alert attempt plus two family-delivery attempts",
+            2,
+            "both attempts to deliver",
         );
         let journal_path = crate::casa::lifecycle::lifecycle_rearm_path(&log_path);
         assert_eq!(
@@ -9786,8 +9578,8 @@ domains = ["coordination"]
                 .unwrap()
                 .entries
                 .len(),
-            2,
-            "both exact undelivered ids remain in the reconciliation record",
+            1,
+            "the exact undelivered id remains in the reconciliation record",
         );
         std::fs::remove_dir(&blocked_store_path).unwrap();
 
@@ -9817,7 +9609,7 @@ domains = ["coordination"]
                 &mut reloaded_store,
             )
             .unwrap(),
-            2,
+            1,
         );
         assert!(
             crate::casa::lifecycle::load_lifecycle_rearm_journal(&journal_path)
@@ -9827,7 +9619,6 @@ domains = ["coordination"]
             "the record clears only after both reconciled files save",
         );
         assert!(!reloaded_log.contains(&lifecycle_id));
-        assert!(!reloaded_log.contains(&alert_id));
         let second = lifecycle::lifecycle_tick(
             std::slice::from_ref(&input),
             &mut reloaded_log,
@@ -9839,11 +9630,6 @@ domains = ["coordination"]
             second.fired.len(),
             1,
             "the next tick retries the failed family report-back",
-        );
-        assert_eq!(
-            second.operator_alerts.len(),
-            1,
-            "the next tick retries the failed private owner alert",
         );
 
         // A confirmed second-tick delivery becomes durable exactly once again.
@@ -9859,8 +9645,6 @@ domains = ["coordination"]
         let delivered = crate::casa::lifecycle::deliver_lifecycle_tick_result(
             &succeeding_sink,
             &delivery,
-            &config,
-            Some("configured-owner"),
             &second,
             &mut reloaded_log,
             &log_path,
@@ -9869,16 +9653,14 @@ domains = ["coordination"]
         )
         .unwrap();
         assert_eq!(delivered.sent, 1);
-        assert_eq!(delivered.alerted, 1);
         assert_eq!(delivered.rearmed, 0);
-        assert_eq!(succeeding_sink.sends.lock().unwrap().len(), 2);
+        assert_eq!(succeeding_sink.sends.lock().unwrap().len(), 1);
 
         let mut final_log = FiredLog::load(&log_path);
         let mut final_store = DigestStore::load(&store_path);
         let third =
             lifecycle::lifecycle_tick(&[input], &mut final_log, &mut final_store, now, &policy);
         assert!(third.fired.is_empty());
-        assert!(third.operator_alerts.is_empty());
     }
 
     // ── Daily-digest flush delivery (task re-arm-the) ──────────────────────

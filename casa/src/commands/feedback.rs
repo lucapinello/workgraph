@@ -81,7 +81,7 @@ fn resolve_today(today: Option<&str>) -> Result<NaiveDate> {
 /// Tonight's dish from the plan covering `day`, if any.
 fn dish_for(root: &Path, day: NaiveDate) -> Option<String> {
     let plans = family_plan::load_plans(root);
-    let plan = plans.iter().find(|p| p.covers(day))?;
+    let plan = family_plan::plan_for(&plans, day)?;
     plan.meal_on(day).map(|m| m.dish.clone())
 }
 

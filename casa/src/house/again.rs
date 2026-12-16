@@ -121,10 +121,15 @@ pub fn let_go(house: &House, task: &str) -> Result<()> {
     })
 }
 
+/// The work that stopped for good.
+pub fn given_up(house: &House) -> Result<BTreeSet<String>> {
+    let book: Book = read_state(&house.state(FILE))?;
+    let over = book.into_iter().filter(|(_, chances)| chances.over);
+    Ok(over.map(|(id, _)| id).collect())
+}
+
 pub fn is_over(house: &House, task: &str) -> Result<bool> {
-    Ok(read_state::<Book>(&house.state(FILE))?
-        .get(task)
-        .is_some_and(|c| c.over))
+    Ok(given_up(house)?.contains(task))
 }
 
 /// Whether nothing more will come of this task: it is done, or given up.

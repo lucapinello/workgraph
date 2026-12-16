@@ -23,18 +23,14 @@
 //! * **The lines** — [`render_line`] composes the family-voice notification for
 //!   each event, in the composing persona's voice ("Nora and Bruno are on it
 //!   🍳" / "Done! …, the week's updated" / an honest, never-technical snag line).
-//! * **Only promise what happens** — [`FailureShape`], derived from live task
-//!   evidence by [`failure_shape`], decides WHICH honest not-done line goes out
-//!   (and whether one goes out at all). Theo's 2026-07-24 pizza exchange is the
-//!   regression: three rapid messages minted three tasks, dedupe abandoned two
+//! * **Only say what is so** — work that broke off gets a few more chances
+//!   (`house::again`), and the family hears nothing until the last one is gone:
+//!   then this line goes out, and the owner is told the reason. [`failure_shape`]
+//!   decides WHICH honest not-done line it is. Theo's 2026-07-24 pizza exchange is
+//!   the regression: three rapid messages minted three tasks, dedupe abandoned two
 //!   as duplicates, and each abandon spoke "Ran into a snag — I'll take another
-//!   crack at it" to the family — twice, from two personas, promising a retry no
-//!   machinery performs, when nothing had actually failed and the survivor
-//!   landed the pizza. A duplicate-abandon is now **silent**; a genuinely
-//!   dropped abandon says so without promising a retry; and the retry promise
-//!   is spoken ONLY when a re-attempt is actually queued
-//!   ([`retry_is_scheduled`]). A final, no-retry failure of a family-origin task
-//!   also raises an [`OperatorAlert`] so it is never a dead end.
+//!   crack at it" to the family, when nothing had actually failed and the survivor
+//!   landed the pizza. A duplicate-abandon is now **silent**.
 //! * **"Are they done yet?"** — [`is_status_question`] + [`answer_status`]
 //!   answer a status question from LIVE task state, not a generic chat turn.
 //! * **"Let me know when…"** — [`is_follow_request`] + [`FOLLOW_ACK`] acknowledge
@@ -46,6 +42,7 @@
 //!   [`FiredLog`], keyed on `(task, event)`) to that pacing.
 
 use crate::graph::HouseholdTask;
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use chrono::NaiveDateTime;
@@ -84,15 +81,18 @@ impl LifecycleEvent {
     }
 }
 
-/// The lifecycle event a task's current [`Status`] warrants, or `None` for a
-/// status that owes no notification yet (still `Open`/`Waiting`/etc.).
+/// The lifecycle event a task warrants — or `None` when it owes the family no
+/// word, or no word yet.
+///
+/// `given_up` is the keeper's verdict (`house::again`): until it has tried for the
+/// last time, work that broke off has not failed and simply goes on.
 ///
 /// `PendingEval`/`PendingValidation` count as still-running (they follow a
 /// `wg done` but the human's payoff should wait for the *real* `Done`), so they
 /// map to `Started` — the human still deserves the "on it" if they haven't had
 /// it, but never a premature "done".
-pub fn event_for_status(status: Status) -> Option<LifecycleEvent> {
-    match status {
+pub fn event_for_task(task: &Task, given_up: bool) -> Option<LifecycleEvent> {
+    match task.status {
         // Running, or still being resolved after a soft done/fail — the human
         // gets "on it" but never a premature "done"/"failed" while the gate runs.
         Status::InProgress
@@ -100,73 +100,28 @@ pub fn event_for_status(status: Status) -> Option<LifecycleEvent> {
         | Status::PendingEval
         | Status::FailedPendingEval => Some(LifecycleEvent::Started),
         Status::Done => Some(LifecycleEvent::Done),
-        Status::Failed | Status::Abandoned => Some(LifecycleEvent::Failed),
-        // Not yet claimed, or an ambiguous/terminal-unclear state — owe nothing.
-        Status::Open | Status::Waiting | Status::Blocked | Status::Incomplete => None,
+        Status::Failed | Status::Incomplete => given_up.then_some(LifecycleEvent::Failed),
+        // Of sibling tasks minted from one exchange, the survivor speaks for all.
+        Status::Abandoned => (!is_silent_duplicate(task)).then_some(LifecycleEvent::Failed),
+        Status::Open | Status::Waiting | Status::Blocked => None,
     }
-}
-
-/// The lifecycle event a task warrants, given its live status — **or `None` when
-/// the task owes the family silence**.
-///
-/// The silence case is the duplicate-abandon (Theo's pizza exchange): when the
-/// dedupe consolidates sibling tasks minted from one exchange, the losers are
-/// abandoned with a `Duplicate of <survivor>` reason. Nothing failed and nothing
-/// was dropped — the survivor is doing the work and its own `Done` line is the
-/// only thing the family should ever hear. Suppressing the event HERE keeps
-/// every consumer silent at once: [`pending_fires`] never spins the coordinator's
-/// trigger for it, [`LifecycleInput::from_task`] never builds an input, and
-/// [`lifecycle_tick`] never fires a line.
-pub fn event_for_task(task: &Task) -> Option<LifecycleEvent> {
-    if is_silent_duplicate(task) {
-        return None;
-    }
-    event_for_status(task.status)
 }
 
 // ---------------------------------------------------------------------------
-// Only promise what actually happens: the shape of a not-done outcome
+// The shape of a not-done outcome
 // ---------------------------------------------------------------------------
 
 /// WHY a task is not done — which decides what the family may honestly be told.
-///
-/// The old code had one `Failed` line for all four of these, and it promised a
-/// retry: "Ran into a snag on that one — I'll take another crack at it." That is
-/// a lie in three of the four cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureShape {
-    /// A re-attempt is genuinely queued (redispatchable status, pending backoff,
-    /// or a rescue/replacement task exists). ONLY this shape may promise
-    /// "I'll take another crack at it".
-    RetryScheduled,
-    /// It failed and nothing will re-attempt it — retries exhausted, or a
-    /// rejected verdict. Honest copy, and an [`OperatorAlert`] so a family-origin
-    /// failure is never a dead end.
+    /// It failed, and the last attempt is over.
     Final,
     /// Genuinely dropped work: abandoned for a reason that is NOT "duplicate of
-    /// something else". Honest copy, no retry claim — the family is invited to
-    /// ask again.
+    /// something else". The family is invited to ask again.
     Dropped,
     /// Abandoned as a duplicate of a surviving sibling. The family hears NOTHING:
     /// the survivor's own `Done` line is the whole story.
     Duplicate,
-}
-
-impl FailureShape {
-    /// Stable slug for logs and the `--dry-run` seam.
-    pub fn slug(self) -> &'static str {
-        match self {
-            FailureShape::RetryScheduled => "retry-scheduled",
-            FailureShape::Final => "final",
-            FailureShape::Dropped => "dropped",
-            FailureShape::Duplicate => "duplicate",
-        }
-    }
-
-    /// Whether this shape owes the family any line at all.
-    pub fn is_silent(self) -> bool {
-        self == FailureShape::Duplicate
-    }
 }
 
 /// Reason substrings that mark an abandon as *"this ask is already being handled
@@ -207,94 +162,14 @@ pub fn is_silent_duplicate(task: &Task) -> bool {
     is_duplicate_abandon_reason(task.failure_reason.as_deref())
 }
 
-/// Reason/log substrings that positively say NO further attempt will happen.
-/// These win over any retry evidence — a task that exhausted its retries has
-/// often also logged the earlier "marked as incomplete (attempt #1)" breadcrumbs.
-const RETRY_EXHAUSTED_MARKERS: &[&str] = &[
-    "retry exhausted",
-    "retries exhausted",
-    "no retries remaining",
-    "verdict", // "evaluation verdict X rejected: score=…" — the eval declined to rescue
-    "giving up",
-    "quarantine",
-];
-
-/// Log/reason substrings the engine writes when a re-attempt IS genuinely
-/// queued. `wg incomplete` writes the first one when it leaves retries on the
-/// clock and re-arms the task for dispatch with a backoff `ready_after`;
-/// `wg rescue` writes the rescue-task breadcrumb.
-const RETRY_SCHEDULED_MARKERS: &[&str] = &[
-    "marked as incomplete (attempt",
-    "retry scheduled",
-    "scheduled for retry",
-    "requeued for retry",
-    "respawn scheduled",
-    "will retry",
-    "rescue task",
-];
-
-/// Whether a re-attempt of `task` is ACTUALLY scheduled — the only condition
-/// under which the family may be promised another crack at it.
-///
-/// Positive evidence only, and it defaults to `false`: an unproven promise is
-/// exactly the bug. The engine's real re-attempt paths are
-///
-/// * [`Status::Incomplete`] — `wg incomplete` left retries on the clock and the
-///   dispatcher picks `Open | Incomplete` up again (with the configured backoff
-///   in `ready_after`);
-/// * a rescue/replacement task recorded in `superseded_by` (or logged by
-///   `wg rescue`) — a different task will do the work;
-/// * an explicit retry/respawn breadcrumb in the log.
-///
-/// A bare [`Status::Failed`] with retries nominally "remaining" is NOT a
-/// scheduled retry: nothing in the dispatcher re-opens a Failed task on its own.
-/// The eval-driven auto-rescue path reopens the task to `Open` (so the family
-/// hears no failure at all); when the verdict is rejected instead, the task
-/// lands `Failed` and stays there — final.
-pub fn retry_is_scheduled(task: &Task) -> bool {
-    // A terminal-dead reason that names exhaustion/rejection settles it.
-    let reason_low = task
-        .failure_reason
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if RETRY_EXHAUSTED_MARKERS
-        .iter()
-        .any(|m| reason_low.contains(m))
-    {
-        return false;
-    }
-    // Redispatchable: the coordinator will claim this again.
-    if task.status == Status::Incomplete {
-        return true;
-    }
-    // A replacement/rescue task carries the work forward.
-    if !task.superseded_by.is_empty() {
-        return true;
-    }
-    task.log.iter().any(|e| {
-        let low = e.message.to_ascii_lowercase();
-        RETRY_SCHEDULED_MARKERS.iter().any(|m| low.contains(m))
-            && !RETRY_EXHAUSTED_MARKERS.iter().any(|m| low.contains(m))
-    })
-}
-
 /// The honest shape of `task`'s not-done outcome (see [`FailureShape`]).
-///
-/// An abandon splits on WHY: a duplicate is silent, anything else is dropped
-/// work. A failure splits on whether a re-attempt is really queued.
 pub fn failure_shape(task: &Task) -> FailureShape {
-    if task.status == Status::Abandoned {
-        return if is_silent_duplicate(task) {
-            FailureShape::Duplicate
-        } else {
-            FailureShape::Dropped
-        };
-    }
-    if retry_is_scheduled(task) {
-        FailureShape::RetryScheduled
-    } else {
+    if task.status != Status::Abandoned {
         FailureShape::Final
+    } else if is_silent_duplicate(task) {
+        FailureShape::Duplicate
+    } else {
+        FailureShape::Dropped
     }
 }
 
@@ -457,14 +332,9 @@ fn join_names(names: &[String]) -> String {
     }
 }
 
-/// The ONLY line that may promise a retry — spoken exclusively when
-/// [`retry_is_scheduled`] is true, i.e. a re-attempt really is queued.
-pub const FAILED_RETRY_LINE: &str =
-    "Ran into a snag on that one — I'll take another crack at it. Sorry for the wait!";
-
 /// The honest line for a failure with NO retry behind it: no promise, but the
-/// ask is not silently dropped either — it is flagged to the operator (see
-/// [`OperatorAlert`]).
+/// ask is not silently dropped either — the keeper tells the owner the reason
+/// (`house::again`).
 pub const FAILED_FINAL_LINE: &str =
     "That didn't work out — I've flagged it so it isn't forgotten 🙏";
 
@@ -480,9 +350,7 @@ pub const ABANDON_DROPPED_LINE: &str =
 ///   the composing persona's own "on it".
 /// * `Done` — "Done! {what changed}" when a change summary was recorded, else a
 ///   warm generic completion.
-/// * `Failed` — an honest, never-technical one-liner chosen by `failure`, which
-///   is the whole point: [`FailureShape::RetryScheduled`] gets the retry promise
-///   ([`FAILED_RETRY_LINE`]) because a retry really is queued;
+/// * `Failed` — an honest, never-technical one-liner chosen by `failure`:
 ///   [`FailureShape::Final`] gets [`FAILED_FINAL_LINE`];
 ///   [`FailureShape::Dropped`] gets [`ABANDON_DROPPED_LINE`]; and
 ///   [`FailureShape::Duplicate`] gets **`None`** — a consolidated sibling is not
@@ -533,7 +401,6 @@ pub fn render_line(
         LifecycleEvent::Failed => match failure {
             // A duplicate-abandon is not news: the survivor speaks for the ask.
             FailureShape::Duplicate => return None,
-            FailureShape::RetryScheduled => FAILED_RETRY_LINE.to_string(),
             FailureShape::Final => FAILED_FINAL_LINE.to_string(),
             FailureShape::Dropped => ABANDON_DROPPED_LINE.to_string(),
         },
@@ -590,9 +457,8 @@ pub struct TaskState {
     pub event: Option<LifecycleEvent>,
     /// The "what changed" summary, when the task is done and recorded one.
     pub summary: Option<String>,
-    /// For a not-done task, WHY — so a status answer promises a retry only when
-    /// one is queued, and skips a consolidated duplicate entirely. `None` for a
-    /// task that is running or done.
+    /// For a not-done task, WHY — so a status answer skips a consolidated duplicate
+    /// entirely. `None` for a task that is running or done.
     pub shape: Option<FailureShape>,
 }
 
@@ -600,8 +466,8 @@ impl TaskState {
     /// Derive a status snapshot from a live task: its human-facing ask, its
     /// lifecycle stage, any recorded change summary, and — when it is not done —
     /// the honest [`FailureShape`] of that outcome.
-    pub fn from_task(task: &Task) -> Self {
-        let event = event_for_task(task);
+    pub fn from_task(task: &Task, given_up: bool) -> Self {
+        let event = event_for_task(task, given_up);
         let shape = match task.status {
             Status::Failed | Status::Abandoned | Status::Incomplete => Some(failure_shape(task)),
             _ => None,
@@ -665,16 +531,9 @@ pub fn answer_status(states: &[TaskState]) -> Option<String> {
         parts.push(format!("All done{payoff} ✅"));
     }
     if !failed.is_empty() {
-        // Same honesty rule as the lifecycle line: only claim it's being sorted
-        // when a re-attempt is actually queued.
-        let retrying = failed
-            .iter()
-            .any(|st| st.shape == Some(FailureShape::RetryScheduled));
-        parts.push(if retrying {
-            "One of them hit a snag — I'm getting it sorted and will let you know.".to_string()
-        } else {
-            "One of them didn't work out — I've flagged it so it isn't forgotten 🙏".to_string()
-        });
+        parts.push(
+            "One of them didn't work out — I've flagged it so it isn't forgotten 🙏".to_string(),
+        );
     }
     if parts.is_empty() {
         // Everything on file was silent (e.g. only consolidated duplicates) —
@@ -896,6 +755,7 @@ pub struct PendingFire {
 /// * **non-origin tasks → silence** (no `origin` stamp → skipped),
 /// * **unaddressed origins → silence** (empty `requester` → skipped, matching
 ///   [`lifecycle_tick`], so a task with no one to reach can't spin the trigger),
+/// * **work that will be tried again → silence** (not in `given_up`),
 /// * **already-reported events → silence** (`already_fired(id)` true → skipped),
 ///
 /// and the trigger stays idle until a genuine start/done/fail transition lands.
@@ -904,6 +764,7 @@ pub struct PendingFire {
 /// would fire without touching any state.
 pub fn pending_fires<'a>(
     tasks: impl Iterator<Item = &'a Task>,
+    given_up: &BTreeSet<String>,
     already_fired: impl Fn(&str) -> bool,
 ) -> Vec<PendingFire> {
     let mut out = Vec::new();
@@ -914,7 +775,7 @@ pub fn pending_fires<'a>(
         if origin.requester.trim().is_empty() {
             continue; // no one to reach
         }
-        let Some(event) = event_for_task(task) else {
+        let Some(event) = event_for_task(task, given_up.contains(&task.id)) else {
             continue; // still queued — owes nothing yet
         };
         let id = notification_id(&task.id, event);
@@ -963,35 +824,25 @@ pub struct LifecycleInput {
     pub workers: Vec<String>,
     pub summary: Option<String>,
     /// For a `Failed` event, the honest shape of the outcome — which line may be
-    /// spoken, and whether one may be spoken at all. Irrelevant (and
-    /// [`FailureShape::Final`] by convention) for `Started`/`Done`.
+    /// spoken, and whether one may be spoken at all. Irrelevant for `Started`/`Done`.
     pub failure: FailureShape,
-    /// The human-facing description of the ask ([`task_what`]) — used by the
-    /// dead-end [`OperatorAlert`], never by a family line.
-    pub what: String,
 }
 
 impl LifecycleInput {
     /// Build the input for a task, or `None` when it is not origin-stamped or
-    /// owes no notification yet (including the duplicate-abandon that owes
-    /// silence — see [`event_for_task`]). `workers` is the persona name(s) doing
-    /// the work (resolved by the caller from the task's assignee, falling back to
-    /// the origin persona).
-    pub fn from_task(task: &Task, workers: Vec<String>) -> Option<Self> {
+    /// owes no notification yet (see [`event_for_task`]). `workers` is the persona
+    /// name(s) doing the work (resolved by the caller from the task's assignee,
+    /// falling back to the origin persona).
+    pub fn from_task(task: &Task, given_up: bool, workers: Vec<String>) -> Option<Self> {
         let origin = task.family_origin()?;
-        let event = event_for_task(task)?;
+        let event = event_for_task(task, given_up)?;
         Some(Self {
             task_id: task.id.clone(),
             origin,
             event,
             workers,
             summary: summary_with_fallback(task, event),
-            failure: if event == LifecycleEvent::Failed {
-                failure_shape(task)
-            } else {
-                FailureShape::Final
-            },
-            what: task_what(task),
+            failure: failure_shape(task),
         })
     }
 
@@ -1026,50 +877,6 @@ pub struct LifecycleTickResult {
     /// `(task, event)` notifications skipped because the pacing cap was spent —
     /// folded into the next digest rather than piling on standalone pings.
     pub capped: Vec<LifecycleFire>,
-    /// Owner-facing alerts for family-origin tasks that failed with NO retry
-    /// behind them. The family got an honest "I've flagged it" line; this is the
-    /// flag actually being raised, so the ask is never a dead end.
-    pub operator_alerts: Vec<OperatorAlert>,
-}
-
-/// A dead-end family ask, escalated to the household owner through the
-/// project-configured coordination voice. Raised exactly once per task, keyed by
-/// [`alert_notification_id`] in the same [`FiredLog`] the family lines use.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OperatorAlert {
-    /// The task that dead-ended.
-    pub task_id: String,
-    /// Who asked for it (so the owner knows whose ask is stuck).
-    pub requester: String,
-    /// The plain-language alert body.
-    pub text: String,
-    /// The exactly-once id recorded for this alert.
-    pub notification_id: String,
-}
-
-/// The exactly-once id for a task's dead-end operator alert. Distinct from the
-/// family line's [`notification_id`] so the two are independent: the alert still
-/// fires when the family line was capped, and neither swallows the other.
-pub fn alert_notification_id(task_id: &str) -> String {
-    format!("lifecycle-alert:{task_id}:failed")
-}
-
-/// The owner-facing body for a dead-end family ask. Plain language (the owner is
-/// a person, not a log reader) but it DOES name the task id — unlike a family
-/// line, this one exists to be acted on.
-pub fn operator_alert_text(task_id: &str, what: &str, requester: &str) -> String {
-    let who = requester.trim();
-    let who = if who.is_empty() { "someone" } else { who };
-    let what = what.trim();
-    let what = if what.is_empty() {
-        "a chat request"
-    } else {
-        what
-    };
-    format!(
-        "⚠️ {who} asked for something that didn't get done and won't retry on its own: \
-         \"{what}\". I told them it's flagged, not fixed. Task `{task_id}` — worth a look."
-    )
 }
 
 /// Scan `inputs`, firing each not-yet-sent `(task, event)` notification exactly
@@ -1086,8 +893,6 @@ pub fn operator_alert_text(task_id: &str, what: &str, requester: &str) -> String
 ///   handled — folded into the digest by the pacing layer — so it never re-fires).
 /// * Owing silence (a duplicate-abandon that reached here anyway) → skipped
 ///   WITHOUT recording, so nothing is fired and nothing is falsely marked sent.
-/// * A dead-end failure ([`FailureShape::Final`]) → additionally raises one
-///   [`OperatorAlert`], on its own exactly-once id.
 pub fn lifecycle_tick(
     inputs: &[LifecycleInput],
     log: &mut FiredLog,
@@ -1108,23 +913,6 @@ pub fn lifecycle_tick(
         let Some(text) = input.render() else {
             continue;
         };
-
-        // DEAD-END ESCALATION. A family-origin task that failed with no retry
-        // behind it told the family "I've flagged it" — so actually raise the
-        // flag. Keyed independently of the family line so a capped/duplicate
-        // family line can never swallow the alert.
-        if input.event == LifecycleEvent::Failed && input.failure == FailureShape::Final {
-            let alert_id = alert_notification_id(&input.task_id);
-            if !log.contains(&alert_id) {
-                log.record(&alert_id, now, Outcome::OnTime);
-                result.operator_alerts.push(OperatorAlert {
-                    task_id: input.task_id.clone(),
-                    requester: input.origin.requester.clone(),
-                    text: operator_alert_text(&input.task_id, &input.what, &input.origin.requester),
-                    notification_id: alert_id,
-                });
-            }
-        }
 
         let id = notification_id(&input.task_id, input.event);
         if log.contains(&id) {
@@ -1173,23 +961,6 @@ pub fn dry_run_line(fire: &LifecycleFire) -> String {
         bot,
         fire.origin.persona,
         fire.text,
-    )
-}
-
-/// Format a dead-end [`OperatorAlert`] for the `--dry-run` seam using the route
-/// the caller actually resolved from project configuration.
-///
-/// `Some("")` denotes the legacy single-bot route. `None` is reported honestly
-/// as log-only rather than inventing a persona that cannot receive the alert.
-pub fn dry_run_alert_line(alert: &OperatorAlert, resolved_bot: Option<&str>) -> String {
-    let route = match resolved_bot {
-        Some(bot) if !bot.trim().is_empty() => format!("via bot '{}'", bot.trim()),
-        Some(_) => "via legacy bot".to_string(),
-        None => "with no configured bot (logged only)".to_string(),
-    };
-    format!(
-        "[dry-run] operator-alert for {} → owner DM {route}: {}",
-        alert.task_id, alert.text,
     )
 }
 
@@ -1251,26 +1022,38 @@ mod tests {
 
     #[test]
     fn lifecycle_event_derives_from_status() {
-        assert_eq!(event_for_status(Status::Open), None);
-        assert_eq!(event_for_status(Status::Waiting), None);
+        let event = |status| event_for_task(&task_with("t", status), false);
+        assert_eq!(event(Status::Open), None);
+        assert_eq!(event(Status::Waiting), None);
+        assert_eq!(event(Status::InProgress), Some(LifecycleEvent::Started));
         assert_eq!(
-            event_for_status(Status::InProgress),
-            Some(LifecycleEvent::Started)
-        );
-        assert_eq!(
-            event_for_status(Status::PendingEval),
+            event(Status::PendingEval),
             Some(LifecycleEvent::Started),
             "soft-done must not fire a premature 'done'"
         );
-        assert_eq!(event_for_status(Status::Done), Some(LifecycleEvent::Done));
-        assert_eq!(
-            event_for_status(Status::Failed),
-            Some(LifecycleEvent::Failed)
-        );
-        assert_eq!(
-            event_for_status(Status::Abandoned),
-            Some(LifecycleEvent::Failed)
-        );
+        assert_eq!(event(Status::Done), Some(LifecycleEvent::Done));
+        assert_eq!(event(Status::Abandoned), Some(LifecycleEvent::Failed));
+    }
+
+    #[test]
+    fn work_that_broke_off_has_failed_only_when_the_keeper_gives_it_up() {
+        for status in [Status::Failed, Status::Incomplete] {
+            let task = task_with("swap-thursday-dinner", status);
+            assert_eq!(event_for_task(&task, false), None);
+            let never = |_: &str| false;
+            assert!(pending_fires([&task].into_iter(), &BTreeSet::new(), never).is_empty());
+            let answer = answer_status(&[TaskState::from_task(&task, false)]).unwrap();
+            assert!(answer.contains("get to it shortly"), "{answer}");
+
+            let over = BTreeSet::from([task.id.clone()]);
+            assert_eq!(pending_fires([&task].into_iter(), &over, never).len(), 1);
+            let line = LifecycleInput::from_task(&task, true, vec![])
+                .unwrap()
+                .render();
+            assert_eq!(line.as_deref(), Some(FAILED_FINAL_LINE));
+            let answer = answer_status(&[TaskState::from_task(&task, true)]).unwrap();
+            assert!(answer.contains("flagged"), "{answer}");
+        }
     }
 
     // -- TASK_CREATE tail parsing ---------------------------------------------
@@ -1422,11 +1205,7 @@ mod tests {
                 ] {
                     // Every not-done shape must clear the gate too — the honest
                     // final/dropped copies are family lines like any other.
-                    for shape in [
-                        FailureShape::RetryScheduled,
-                        FailureShape::Final,
-                        FailureShape::Dropped,
-                    ] {
+                    for shape in [FailureShape::Final, FailureShape::Dropped] {
                         forbidden(
                             &render_line(&o, event, &workers, Some(clean_summary), shape).unwrap(),
                         );
@@ -1461,28 +1240,12 @@ mod tests {
     #[test]
     fn lifecycle_failed_is_honest_never_technical() {
         // Every family-facing not-done line stays plain and jargon-free.
-        for shape in [
-            FailureShape::RetryScheduled,
-            FailureShape::Final,
-            FailureShape::Dropped,
-        ] {
+        for shape in [FailureShape::Final, FailureShape::Dropped] {
             let line = render_line(&origin(), LifecycleEvent::Failed, &[], None, shape).unwrap();
             for jargon in ["panic", "error", "exit", "stderr", "None", "unwrap", "task"] {
                 assert!(!line.contains(jargon), "no jargon '{jargon}' in: {line}");
             }
         }
-        assert!(
-            render_line(
-                &origin(),
-                LifecycleEvent::Failed,
-                &[],
-                None,
-                FailureShape::RetryScheduled
-            )
-            .unwrap()
-            .to_lowercase()
-            .contains("snag")
-        );
     }
 
     // -- status questions ------------------------------------------------------
@@ -1576,8 +1339,7 @@ mod tests {
             event,
             workers: vec!["nora".into(), "bruno".into()],
             summary: None,
-            failure: FailureShape::RetryScheduled,
-            what: "tweak this week's meals".to_string(),
+            failure: FailureShape::Final,
         }
     }
 
@@ -1648,14 +1410,14 @@ mod tests {
     #[test]
     fn lifecycle_input_from_task_needs_origin_and_an_event() {
         let stamped_running = task_with("t", Status::InProgress);
-        assert!(LifecycleInput::from_task(&stamped_running, vec![]).is_some());
+        assert!(LifecycleInput::from_task(&stamped_running, false, vec![]).is_some());
 
         let mut unstamped = task_with("t", Status::InProgress);
         unstamped.tags.clear();
-        assert!(LifecycleInput::from_task(&unstamped, vec![]).is_none());
+        assert!(LifecycleInput::from_task(&unstamped, false, vec![]).is_none());
 
         let stamped_open = task_with("t", Status::Open); // no event yet
-        assert!(LifecycleInput::from_task(&stamped_open, vec![]).is_none());
+        assert!(LifecycleInput::from_task(&stamped_open, false, vec![]).is_none());
     }
 
     #[test]
@@ -1680,7 +1442,7 @@ mod tests {
         // generic — it echoes what changed from the title (the first-live-test gap).
         let mut t = task_with("replace-friday-dinner-chicken-with-trout", Status::Done);
         t.title = "replace friday dinner chicken with trout".into();
-        let input = LifecycleInput::from_task(&t, vec![]).unwrap();
+        let input = LifecycleInput::from_task(&t, false, vec![]).unwrap();
         let line = input.render().unwrap();
         assert!(line.starts_with("Done!"), "{line}");
         assert!(line.contains("trout"), "must say what changed: {line}");
@@ -1700,7 +1462,7 @@ mod tests {
         );
         let mut t = task_with("report-casa-calendar-sync-issue", Status::Done);
         t.title = leaked.into();
-        let line = LifecycleInput::from_task(&t, vec![])
+        let line = LifecycleInput::from_task(&t, false, vec![])
             .unwrap()
             .render()
             .unwrap();
@@ -1749,7 +1511,7 @@ mod tests {
             user: None,
             message: "LIFECYCLE_SUMMARY: Friday's dinner is now roast trout & potatoes".into(),
         });
-        let line = LifecycleInput::from_task(&t, vec![])
+        let line = LifecycleInput::from_task(&t, false, vec![])
             .unwrap()
             .render()
             .unwrap();
@@ -1764,11 +1526,13 @@ mod tests {
         // The fallback is Done-only: a Started/Failed line stays voice-generic.
         let running = task_with("swap-the-meals", Status::InProgress);
         assert_eq!(
-            LifecycleInput::from_task(&running, vec![]).unwrap().summary,
+            LifecycleInput::from_task(&running, false, vec![])
+                .unwrap()
+                .summary,
             None
         );
         let failed = task_with("swap-the-meals", Status::Failed);
-        let line = LifecycleInput::from_task(&failed, vec![])
+        let line = LifecycleInput::from_task(&failed, true, vec![])
             .unwrap()
             .render()
             .unwrap();
@@ -1805,10 +1569,11 @@ mod tests {
     #[test]
     fn lifecycle_pending_fires_only_for_unreported_origin_transitions() {
         let never = |_: &str| false;
+        let over = BTreeSet::new();
 
         // Origin-stamped + running + not-yet-fired → one pending fire.
         let running = task_with("t1", Status::InProgress);
-        let p = pending_fires([running.clone()].iter(), never);
+        let p = pending_fires([&running].into_iter(), &over, never);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].event, LifecycleEvent::Started);
         assert_eq!(
@@ -1819,12 +1584,12 @@ mod tests {
         // Already fired → silence (dedupe on retries).
         let fired_id = p[0].notification_id.clone();
         let already = |id: &str| id == fired_id;
-        assert!(pending_fires([running.clone()].iter(), already).is_empty());
+        assert!(pending_fires([&running].into_iter(), &over, already).is_empty());
 
         // Non-origin task → silence.
         let mut unstamped = task_with("t2", Status::InProgress);
         unstamped.tags.clear();
-        assert!(pending_fires([unstamped].iter(), never).is_empty());
+        assert!(pending_fires([&unstamped].into_iter(), &over, never).is_empty());
 
         // Origin but nobody to reach → silence (can't spin the trigger).
         let mut unaddressed = task_with("t3", Status::Done);
@@ -1833,11 +1598,11 @@ mod tests {
             ..origin()
         };
         unaddressed.set_family_origin(&nobody);
-        assert!(pending_fires([unaddressed].iter(), never).is_empty());
+        assert!(pending_fires([&unaddressed].into_iter(), &over, never).is_empty());
 
         // Still queued (Open) → owes nothing yet.
         let open = task_with("t4", Status::Open);
-        assert!(pending_fires([open].iter(), never).is_empty());
+        assert!(pending_fires([&open].into_iter(), &over, never).is_empty());
     }
 
     #[test]
@@ -1845,7 +1610,7 @@ mod tests {
         let never = |_: &str| false;
         // The SAME task at Done is a distinct pending fire from its Started one.
         let done = task_with("t1", Status::Done);
-        let p = pending_fires([done].iter(), never);
+        let p = pending_fires([&done].into_iter(), &BTreeSet::new(), never);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].event, LifecycleEvent::Done);
     }
@@ -1881,19 +1646,19 @@ mod tests {
         assert!(is_silent_duplicate(&dup));
         assert_eq!(failure_shape(&dup), FailureShape::Duplicate);
         assert_eq!(
-            event_for_task(&dup),
+            event_for_task(&dup, false),
             None,
             "a duplicate-abandon owes the family NO lifecycle event"
         );
 
         // (b) The coordinator's trigger never spins for it.
         assert!(
-            pending_fires([dup.clone()].iter(), |_| false).is_empty(),
+            pending_fires([&dup].into_iter(), &BTreeSet::new(), |_| false).is_empty(),
             "a duplicate-abandon must not be a pending fire"
         );
 
         // (c) No input is built, so nothing can be rendered or sent.
-        assert!(LifecycleInput::from_task(&dup, vec!["bruno".into()]).is_none());
+        assert!(LifecycleInput::from_task(&dup, false, vec!["bruno".into()]).is_none());
 
         // (d) Even if a Duplicate shape reaches the renderer, it renders nothing.
         assert_eq!(
@@ -1916,10 +1681,6 @@ mod tests {
         let r = lifecycle_tick(&[inp], &mut log, &mut store, now(), &policy);
         assert!(r.fired.is_empty(), "no family line for a duplicate-abandon");
         assert!(r.capped.is_empty());
-        assert!(
-            r.operator_alerts.is_empty(),
-            "a duplicate is not a dead end — nothing to escalate"
-        );
     }
 
     #[test]
@@ -1929,166 +1690,33 @@ mod tests {
         let mut dup = task_with("change-saturday-dinner-from-pasta", Status::Abandoned);
         dup.superseded_by = vec!["update-saturday-dinner-plan-to".to_string()];
         assert!(is_silent_duplicate(&dup));
-        assert_eq!(event_for_task(&dup), None);
+        assert_eq!(event_for_task(&dup, false), None);
     }
 
     #[test]
-    fn non_duplicate_abandon_is_honest_without_promising_a_retry() {
-        // Genuinely dropped work still owes the family a word — but never the
-        // retry promise, because nothing will retry it.
+    fn non_duplicate_abandon_is_honest() {
+        // Genuinely dropped work still owes the family a word.
         let mut dropped = task_with("book-the-dentist", Status::Abandoned);
         dropped.failure_reason = Some("no longer needed for this week".into());
         assert!(!is_silent_duplicate(&dropped));
         assert_eq!(failure_shape(&dropped), FailureShape::Dropped);
         assert_eq!(
-            event_for_task(&dropped),
+            event_for_task(&dropped, false),
             Some(LifecycleEvent::Failed),
             "a real drop is still reported"
         );
 
-        let line = LifecycleInput::from_task(&dropped, vec![])
+        let line = LifecycleInput::from_task(&dropped, false, vec![])
             .unwrap()
-            .render()
-            .unwrap();
-        assert_eq!(line, ABANDON_DROPPED_LINE);
-        assert!(!line.contains("another crack"), "no retry promise: {line}");
-        assert!(line.contains("ask me again"), "{line}");
+            .render();
+        assert_eq!(line.as_deref(), Some(ABANDON_DROPPED_LINE));
     }
 
     #[test]
-    fn failed_promises_a_retry_only_when_one_is_scheduled() {
-        // (a) Retries left on the clock and the task re-armed for dispatch —
-        //     `wg incomplete`'s real state. The promise is TRUE here.
-        let mut retrying = task_with("swap-thursday-dinner", Status::Incomplete);
-        retrying.retry_count = 1;
-        retrying.max_retries = Some(3);
-        retrying.log.push(LogEntry {
-            timestamp: "2026-07-24T14:31:00".into(),
-            actor: None,
-            user: None,
-            message: "Task marked as incomplete (attempt #1 (2 remaining)): tool timeout".into(),
-        });
-        assert!(retry_is_scheduled(&retrying));
-        assert_eq!(failure_shape(&retrying), FailureShape::RetryScheduled);
-        assert_eq!(
-            render_line(
-                &origin(),
-                LifecycleEvent::Failed,
-                &[],
-                None,
-                FailureShape::RetryScheduled
-            )
-            .unwrap(),
-            FAILED_RETRY_LINE
-        );
-
-        // (b) Retries exhausted → Failed, and NOTHING re-opens a Failed task.
-        //     The promise would be a lie, so the honest copy goes out instead.
-        let mut exhausted = task_with("swap-thursday-dinner", Status::Failed);
-        exhausted.retry_count = 3;
-        exhausted.max_retries = Some(3);
-        exhausted.failure_reason =
-            Some("Retry exhausted (3/3 attempts). Last incomplete reason: tool timeout".into());
-        exhausted.log.push(LogEntry {
-            timestamp: "2026-07-24T14:31:00".into(),
-            actor: None,
-            user: None,
-            // The earlier retry breadcrumb is still in the log — exhaustion wins.
-            message: "Task marked as incomplete (attempt #1 (2 remaining)): tool timeout".into(),
-        });
-        assert!(!retry_is_scheduled(&exhausted));
-        assert_eq!(failure_shape(&exhausted), FailureShape::Final);
-        let line = LifecycleInput::from_task(&exhausted, vec![])
-            .unwrap()
-            .render()
-            .unwrap();
-        assert_eq!(line, FAILED_FINAL_LINE);
-        assert!(!line.contains("another crack"), "no false promise: {line}");
-        assert!(line.contains("flagged"), "{line}");
-
-        // (c) A bare Failed with retries nominally "remaining" is STILL final:
-        //     the dispatcher only claims Open|Incomplete, so nothing re-attempts
-        //     it. Default-to-honest is the whole point.
-        let mut bare = task_with("swap-thursday-dinner", Status::Failed);
-        bare.retry_count = 1;
-        bare.max_retries = Some(5);
-        assert!(!retry_is_scheduled(&bare));
-        assert_eq!(failure_shape(&bare), FailureShape::Final);
-
-        // (d) A rejected eval verdict is final too (auto-rescue reopens to Open
-        //     instead, which fires no failure line at all).
-        let mut rejected = task_with("swap-thursday-dinner", Status::Failed);
-        rejected.failure_reason =
-            Some("evaluation verdict v-7 rejected: score=0.31 < threshold=0.70".into());
-        assert_eq!(failure_shape(&rejected), FailureShape::Final);
-
-        // (e) A rescue/replacement task carries the work forward → honest promise.
-        let mut rescued = task_with("swap-thursday-dinner", Status::Failed);
-        rescued.superseded_by = vec!["rescue-swap-thursday-dinner".to_string()];
-        assert!(retry_is_scheduled(&rescued));
-        assert_eq!(failure_shape(&rescued), FailureShape::RetryScheduled);
-    }
-
-    #[test]
-    fn final_failure_raises_exactly_one_operator_alert() {
-        let mut log = FiredLog::default();
-        let mut store = DigestStore::default();
-        let policy = DigestPolicy::default();
-
-        let mut inp = input("swap-thursday-dinner", LifecycleEvent::Failed);
-        inp.failure = FailureShape::Final;
-        let r = lifecycle_tick(&[inp.clone()], &mut log, &mut store, now(), &policy);
-
-        // The family got the honest line…
-        assert_eq!(r.fired.len(), 1);
-        assert_eq!(r.fired[0].text, FAILED_FINAL_LINE);
-        // …and the flag was actually raised to the owner.
-        assert_eq!(r.operator_alerts.len(), 1);
-        let alert = &r.operator_alerts[0];
-        assert_eq!(alert.task_id, "swap-thursday-dinner");
-        assert_eq!(alert.requester, "Theo");
-        assert!(alert.text.contains("Theo"), "{}", alert.text);
-        assert!(
-            alert.text.contains("swap-thursday-dinner"),
-            "{}",
-            alert.text
-        );
-        assert_eq!(
-            alert.notification_id,
-            alert_notification_id("swap-thursday-dinner")
-        );
-
-        // Exactly once: a re-tick escalates nothing again.
-        let r2 = lifecycle_tick(&[inp], &mut log, &mut store, now(), &policy);
-        assert!(
-            r2.operator_alerts.is_empty(),
-            "alert must fire exactly once"
-        );
-        assert!(r2.fired.is_empty());
-    }
-
-    #[test]
-    fn a_retrying_or_dropped_failure_raises_no_operator_alert() {
-        let policy = DigestPolicy::default();
-        for shape in [FailureShape::RetryScheduled, FailureShape::Dropped] {
-            let mut log = FiredLog::default();
-            let mut store = DigestStore::default();
-            let mut inp = input("swap-thursday-dinner", LifecycleEvent::Failed);
-            inp.failure = shape;
-            let r = lifecycle_tick(&[inp], &mut log, &mut store, now(), &policy);
-            assert_eq!(r.fired.len(), 1, "{shape:?} still tells the family");
-            assert!(
-                r.operator_alerts.is_empty(),
-                "{shape:?} is not a dead end — no owner alert"
-            );
-        }
-    }
-
-    #[test]
-    fn status_answer_skips_duplicates_and_never_over_promises() {
+    fn status_answer_skips_duplicates() {
         // A consolidated duplicate is invisible to "are they done yet?" — the
         // survivor's own state answers the question.
-        let dup = TaskState::from_task(&abandoned_duplicate("prep-margherita-pizza"));
+        let dup = TaskState::from_task(&abandoned_duplicate("prep-margherita-pizza"), false);
         assert_eq!(dup.shape, Some(FailureShape::Duplicate));
         assert_eq!(
             answer_status(&[dup.clone()]),
@@ -2105,24 +1733,6 @@ mod tests {
         let a = answer_status(&[dup, done]).unwrap();
         assert!(a.starts_with("All done"), "{a}");
         assert!(!a.contains("queued"), "a duplicate is not 'queued up': {a}");
-
-        // A dead-end failure is not described as being sorted out.
-        let mut ex = task_with("swap-thursday-dinner", Status::Failed);
-        ex.failure_reason = Some("Retry exhausted (3/3 attempts).".into());
-        let a2 = answer_status(&[TaskState::from_task(&ex)]).unwrap();
-        assert!(a2.contains("flagged"), "{a2}");
-        assert!(!a2.contains("getting it sorted"), "no false promise: {a2}");
-
-        // …but a genuinely retrying one is.
-        let mut inc = task_with("swap-thursday-dinner", Status::Incomplete);
-        inc.log.push(LogEntry {
-            timestamp: "2026-07-24T14:31:00".into(),
-            actor: None,
-            user: None,
-            message: "Task marked as incomplete (attempt #1 (2 remaining)): timeout".into(),
-        });
-        let a3 = answer_status(&[TaskState::from_task(&inc)]).unwrap();
-        assert!(a3.contains("queued up") || a3.contains("sorted"), "{a3}");
     }
 
     #[test]

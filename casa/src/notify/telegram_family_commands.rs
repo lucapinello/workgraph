@@ -239,7 +239,7 @@ pub fn is_family_voice(text: &str) -> bool {
 
 /// `/dinner` — Bruno. Tonight's dinner from the plan covering today.
 fn compose_dinner(ctx: &CommandContext<'_>) -> String {
-    let plan = ctx.plans.iter().find(|p| p.covers(ctx.today));
+    let plan = family_plan::plan_for(ctx.plans, ctx.today);
     let meal = plan.and_then(|p| p.meal_on(ctx.today));
     match meal {
         Some(m) => {
@@ -262,13 +262,10 @@ fn compose_dinner(ctx: &CommandContext<'_>) -> String {
 /// `/shopping` — Otto. THIS week's shopping list, phone-friendly, one block per
 /// store section.
 ///
-/// "This week" means the plan that COVERS today, not the newest plan on file. A
-/// week with no plan of its own must decline, never borrow the next week's list and
-/// present it as this week's (`current_plan` falls back to the nearest upcoming
-/// week, which is how `/shopping` came to answer with the following week's list while
-/// `/dinner` — which does gate on `covers` — honestly said there was no plan).
+/// A week with no plan of its own must decline, never borrow another week's list and
+/// present it as this week's.
 fn compose_shopping(ctx: &CommandContext<'_>) -> String {
-    let plan = ctx.plans.iter().find(|p| p.covers(ctx.today));
+    let plan = family_plan::plan_for(ctx.plans, ctx.today);
     let sections = plan.map(|p| p.shopping.as_slice()).unwrap_or(&[]);
     if sections.is_empty() {
         return "\u{1f6d2} No shopping list yet for this week — I'll put one \
@@ -292,13 +289,7 @@ fn compose_shopping(ctx: &CommandContext<'_>) -> String {
 /// `/week` — Otto. Meals by day + a workouts line + pending confirmations.
 /// Dates render as weekday names; the block stays compact.
 fn compose_week(ctx: &CommandContext<'_>) -> String {
-    // The plan that COVERS today — not `current_plan`, which falls back to the nearest
-    // upcoming week. That fallback made this command answer
-    // "This week at a glance: Monday — <next week's Monday dish>" on a week with no
-    // plan: next week's meals labelled as this week, with no dates on the lines to give
-    // it away, while `/dinner` (which gates on `covers`) declined honestly. Three
-    // surfaces, two answers, and the family had no way to tell.
-    let plan = ctx.plans.iter().find(|p| p.covers(ctx.today));
+    let plan = family_plan::plan_for(ctx.plans, ctx.today);
     let mut out = String::from("\u{1f4c5} This week at a glance:\n");
 
     match plan {
@@ -700,10 +691,8 @@ mod tests {
     /// THE BORROWED-WEEK BUG (2026-09-30). With only a plan for ANOTHER week on file,
     /// `/week` and `/shopping` answered with that plan's content while presenting it as
     /// "This week" — the following week's meals labelled as this week, with no dates on
-    /// the lines to give it away. `/dinner` gates on `covers(today)` and declined
-    /// honestly, so the three surfaces contradicted one another. `current_plan`'s
-    /// nearest-upcoming fallback is right for "show me the next plan we have"; it is
-    /// wrong for "what is this week".
+    /// the lines to give it away. `/dinner` declined honestly, so the three surfaces
+    /// contradicted one another.
     #[test]
     fn week_and_shopping_never_borrow_a_neighbouring_week() {
         // The only plan on file covers Mon 2026-07-13 … Sun 2026-07-19 (W29).

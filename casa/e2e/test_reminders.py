@@ -28,6 +28,13 @@ class Reminders(HouseTest):
         self.assertEqual(reminder.bot, BEN, "from the one who may write to Sam")
         self.assertEqual(self.telegram.to(GROUP), [])
 
+    def test_from_the_kitchen_screen_when_the_week_has_no_plan(self):
+        kitchen = ("telegram", "web-inbound", "--sender", "Sam", "--default-owner", "ada")
+        asked = self.casa(*kitchen, "--message", "remind me tomorrow at 9am to call the vet")
+        self.assertEqual(asked.returncode, 0, asked.stderr)
+        self.assertIn("Call the vet", self.casa("telegram", "remind", "--list").stdout)
+        self.assertEqual(self.told("chat"), [], "nobody has to think about it")
+
     def test_one_in_the_plan_that_is_for_everybody(self):
         in_a_minute = datetime.datetime.now() + datetime.timedelta(minutes=1)
         self.plan(in_a_minute, "⏰ Put the bins out")

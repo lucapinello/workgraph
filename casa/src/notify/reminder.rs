@@ -134,6 +134,21 @@ impl Reminder {
     }
 }
 
+/// The reminders in all plans, without those that are long past at `now`. A row counts by its own
+/// date: which week's plan it is in does not matter, nor whether there is a plan for this week.
+pub fn reminders_from_plans(
+    plans: &[PlanDoc],
+    members: &[String],
+    owners: &OwnerMap,
+    now: NaiveDateTime,
+) -> Vec<Reminder> {
+    plans
+        .iter()
+        .flat_map(|plan| reminders_from_plan(plan, members, owners))
+        .filter(|r| r.due > now - Duration::days(7))
+        .collect()
+}
+
 /// Collect every reminder-shaped row in a parsed plan into [`Reminder`]s.
 pub fn reminders_from_plan(plan: &PlanDoc, members: &[String], owners: &OwnerMap) -> Vec<Reminder> {
     plan.calendar

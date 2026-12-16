@@ -42,6 +42,7 @@
 
 use std::path::{Path, PathBuf};
 
+use chrono::{Days, NaiveDate, Weekday};
 use serde_json::{Value, json};
 
 use super::project_lock;
@@ -254,6 +255,24 @@ pub fn add_item(
             detail: refusal.detail().to_string(),
         }),
     }
+}
+
+/// The earlier list whose unbought items the website shows on the list of `week_key` as well: the
+/// newest one of the four weeks before. `None` when there is none, and once the website has copied
+/// them, since then they are items of this week (`_carrySourceFor` in `weekSource.mjs`).
+pub fn carried_from(root: &Path, week_key: &str) -> Option<String> {
+    let (year, week) = week_key.split_once("-W")?;
+    let monday = NaiveDate::from_isoywd_opt(year.parse().ok()?, week.parse().ok()?, Weekday::Mon)?;
+    let oldest = (monday - Days::new(28)).format("%G-W%V").to_string();
+    let path = overlay_path(root, week_key);
+    let earlier = std::fs::read_dir(path.parent()?)
+        .ok()?
+        .flatten()
+        .filter_map(|file| normalize_week_key(&file.file_name().to_string_lossy()))
+        .filter(|week| *week >= oldest && week.as_str() < week_key)
+        .max()?;
+    let copied = read_state(&path).is_ok_and(|s| s["carriedWeeks"].get(&earlier).is_some());
+    (!copied).then_some(earlier)
 }
 
 /// Take a FAMILY-ADDED item back off the week's overlay. Returns the row that was removed, or

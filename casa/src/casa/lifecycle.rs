@@ -10,8 +10,8 @@ use crate::casa::reply_delivery::{
 };
 use crate::commands::telegram::load_telegram_config;
 use crate::commands::telegram::project_root;
-use crate::notify::ownership;
-use crate::notify::telegram::TelegramConfig;
+use crate::house::{House, again};
+use crate::notify::lifecycle::{LifecycleEvent, LifecycleFire};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -19,18 +19,15 @@ use std::path::{Path, PathBuf};
 pub(crate) struct LifecycleDeliverySummary {
     pub(crate) sent: usize,
     undelivered: usize,
-    pub(crate) alerted: usize,
     pub(crate) rearmed: usize,
 }
 
 /// One exact lifecycle suppressor that must be removed before a notification can
-/// be retried. Operator alerts have no pacing entry; family report-backs carry
-/// the one recipient whose `DigestStore.seen` entry must be reconciled.
+/// be retried, with the recipient whose `DigestStore.seen` entry must be reconciled.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LifecycleRearmEntry {
     notification_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    recipient: Option<String>,
+    recipient: String,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -59,15 +56,7 @@ pub(crate) fn load_lifecycle_rearm_journal(path: &Path) -> Result<LifecycleRearm
     let mut journal: LifecycleRearmJournal = serde_json::from_str(&body)
         .with_context(|| format!("failed to parse {}", path.display()))?;
     for entry in &journal.entries {
-        let id = entry.notification_id.trim();
-        if id.is_empty()
-            || (!id.starts_with("lifecycle:") && !id.starts_with("lifecycle-alert:"))
-            || entry
-                .recipient
-                .as_deref()
-                .is_some_and(|recipient| recipient.trim().is_empty())
-            || (entry.recipient.is_some() && !id.starts_with("lifecycle:"))
-        {
+        if !entry.notification_id.starts_with("lifecycle:") || entry.recipient.trim().is_empty() {
             anyhow::bail!(
                 "refusing invalid lifecycle reconciliation entry in {}",
                 path.display()
@@ -125,9 +114,7 @@ pub(crate) fn apply_lifecycle_rearms(
 ) {
     for entry in entries {
         log.rearm(&entry.notification_id);
-        if let Some(recipient) = &entry.recipient {
-            store.rearm_lifecycle(recipient, &entry.notification_id);
-        }
+        store.rearm_lifecycle(&entry.recipient, &entry.notification_id);
     }
 }
 
@@ -165,25 +152,18 @@ pub(crate) fn reconcile_lifecycle_rearms(
     Ok(journal.entries.len())
 }
 
+fn rearm_entry(fire: &LifecycleFire) -> LifecycleRearmEntry {
+    LifecycleRearmEntry {
+        notification_id: crate::notify::lifecycle::notification_id(&fire.task_id, fire.event),
+        recipient: fire.origin.requester.clone(),
+    }
+}
+
 pub(crate) fn lifecycle_result_rearms(
     result: &crate::notify::lifecycle::LifecycleTickResult,
 ) -> Vec<LifecycleRearmEntry> {
-    let family = result
-        .fired
-        .iter()
-        .chain(result.capped.iter())
-        .map(|fire| LifecycleRearmEntry {
-            notification_id: crate::notify::lifecycle::notification_id(&fire.task_id, fire.event),
-            recipient: Some(fire.origin.requester.clone()),
-        });
-    let alerts = result
-        .operator_alerts
-        .iter()
-        .map(|alert| LifecycleRearmEntry {
-            notification_id: alert.notification_id.clone(),
-            recipient: None,
-        });
-    family.chain(alerts).collect()
+    let fires = result.fired.iter().chain(&result.capped);
+    fires.map(rearm_entry).collect()
 }
 
 /// The persona name(s) doing a task's work, for the "on it" line: the task's
@@ -227,100 +207,6 @@ pub(crate) fn lifecycle_delivery_line(
     )
 }
 
-/// The owner's DM chat for a dead-end escalation, and the bot that speaks it.
-///
-/// Uses only the explicit positive legacy top-level operator chat.
-///
-/// A helper bot's `chat_id` identifies a conversation, not who owns that
-/// conversation. Even when the helper is assigned the coordination domain, a
-/// positive id proves only that the target is a DM; it does not prove that the
-/// DM belongs to the household operator. Owner-facing alerts contain task
-/// details, so every per-helper target fails closed to the loud stderr record.
-/// Group/negative/empty legacy targets fail closed too. `None` means there is no
-/// proven private operator target; no persona or recipient is guessed.
-pub(crate) fn operator_alert_route(
-    config: &TelegramConfig,
-    _coordination_owner: Option<&str>,
-) -> Option<(String, String)> {
-    // Legacy single-bot operator chat, only when it is explicitly a private id.
-    if !config.bot_token.trim().is_empty()
-        && crate::notify::telegram::is_dm_chat_id(&config.chat_id)
-    {
-        return Some((String::new(), config.chat_id.clone()));
-    }
-    // A positive id proves only that a chat is private, not that its member is
-    // the coordination owner. Without an owner-bound or legacy operator target,
-    // deliberately fall through to the log-only path.
-    None
-}
-
-/// Deliver ONE dead-end operator alert — a family-origin task that failed with
-/// no retry behind it. The family already heard the honest "I've flagged it"
-/// line; this is the flag being raised, so the ask is never a dead end.
-///
-/// Loud on stderr FIRST (that record survives a missing/broken bot config),
-/// then best-effort DM'd through the explicit legacy operator target. Errors are
-/// reported, never propagated: a failed escalation must not abort the remaining
-/// report-backs.
-pub(crate) async fn deliver_operator_alert(
-    sink: &dyn crate::notify::telegram_conversation::ReplySink,
-    config: &TelegramConfig,
-    coordination_owner: Option<&str>,
-    alert: &crate::notify::lifecycle::OperatorAlert,
-) -> bool {
-    // DELIBERATELY NOT REDACTED, unlike the routing lines below it. This is the
-    // escalation of last resort: it fires precisely when the DM cannot be sent, and
-    // an operator reading it needs to know WHAT the family asked that dead-ended.
-    // Reducing it to a hash would leave the alert with nothing to act on. It
-    // carries no chat id, no sender id and no message id — the requester is a
-    // roster name the operator must be able to read.
-    eprintln!(
-        "[{}] DEAD-END family ask {} ({}): {}",
-        chrono::Utc::now().format("%H:%M:%S"),
-        alert.task_id,
-        if alert.requester.trim().is_empty() {
-            "unknown requester"
-        } else {
-            alert.requester.trim()
-        },
-        alert.text,
-    );
-    let Some((bot_id, chat_id)) = operator_alert_route(config, coordination_owner) else {
-        eprintln!(
-            "[{}] operator alert for {} not DM'd: no telegram bot/chat configured (logged only)",
-            chrono::Utc::now().format("%H:%M:%S"),
-            alert.task_id,
-        );
-        return false;
-    };
-    match sink.send(&bot_id, &chat_id, &alert.text).await {
-        Ok(_) => {
-            // The owner's DM chat id is the most personal identifier in this file.
-            println!(
-                "[{}] operator alert for {} → owner {} via {}",
-                chrono::Utc::now().format("%H:%M:%S"),
-                alert.task_id,
-                crate::notify::telegram::redact_chat_id(&chat_id),
-                if bot_id.is_empty() {
-                    "legacy bot"
-                } else {
-                    &bot_id
-                },
-            );
-            true
-        }
-        Err(e) => {
-            eprintln!(
-                "[{}] operator alert for {} FAILED to send: {}",
-                chrono::Utc::now().format("%H:%M:%S"),
-                alert.task_id,
-                crate::notify::telegram::redact_bot_token(&format!("{e:#}")),
-            );
-            false
-        }
-    }
-}
-
 /// Deliver ONE lifecycle report-back through the same one-path writer the
 /// conversation replies use — the fix for docs/20 ("every origin writes to the
 /// ledger; Telegram is a mirror") and the "sends must verify delivery" rule.
@@ -361,7 +247,13 @@ pub(crate) async fn deliver_lifecycle_fire(
     } else {
         ReplyScope::Private
     };
-    let sink = delivery.wrap(BorrowedReplySink(sink), scope, GuardPolicy::Enforce);
+    // "Bruno is on it" is made of names that may be said, but it is also what the check
+    // takes off the end of a reply, where it would be an empty promise.
+    let guard = match fire.event {
+        LifecycleEvent::Started => GuardPolicy::AlreadyGuarded,
+        LifecycleEvent::Done | LifecycleEvent::Failed => GuardPolicy::Enforce,
+    };
+    let sink = delivery.wrap(BorrowedReplySink(sink), scope, guard);
 
     // DELIVERY VERIFICATION with a single retry. `send` bails on a non-`ok`
     // Telegram response, so `Ok` here means the API accepted the message.
@@ -394,7 +286,7 @@ pub(crate) async fn deliver_lifecycle_fire(
     Ok(())
 }
 
-/// Deliver one tick's report-backs and alerts, then durably re-arm every
+/// Deliver one tick's report-backs, then durably re-arm every
 /// notification whose transport was not confirmed.
 ///
 /// `lifecycle_tick` records ids before transport so a process crash cannot
@@ -406,8 +298,6 @@ pub(crate) async fn deliver_lifecycle_fire(
 pub(crate) fn deliver_lifecycle_tick_result(
     sink: &dyn crate::notify::telegram_conversation::ReplySink,
     family_delivery: &FamilyReplyDelivery,
-    config: &TelegramConfig,
-    coordination_owner: Option<&str>,
     result: &crate::notify::lifecycle::LifecycleTickResult,
     log: &mut crate::notify::reminder::FiredLog,
     log_path: &Path,
@@ -416,26 +306,12 @@ pub(crate) fn deliver_lifecycle_tick_result(
 ) -> Result<LifecycleDeliverySummary> {
     let mut summary = LifecycleDeliverySummary::default();
     let mut failed_rearms = Vec::new();
-    if result.fired.is_empty() && result.operator_alerts.is_empty() {
+    if result.fired.is_empty() {
         return Ok(summary);
     }
 
     let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
     rt.block_on(async {
-        // DEAD-END ESCALATION FIRST. A family-origin task that failed with no
-        // retry behind it just told the family "I've flagged it so it isn't
-        // forgotten" — raising the flag is what makes that line true, so it
-        // goes out even if a report-back delivery below fails.
-        for alert in &result.operator_alerts {
-            if deliver_operator_alert(sink, config, coordination_owner, alert).await {
-                summary.alerted += 1;
-            } else {
-                failed_rearms.push(LifecycleRearmEntry {
-                    notification_id: alert.notification_id.clone(),
-                    recipient: None,
-                });
-            }
-        }
         for fire in &result.fired {
             match deliver_lifecycle_fire(sink, family_delivery, fire).await {
                 Ok(()) => summary.sent += 1,
@@ -444,12 +320,7 @@ pub(crate) fn deliver_lifecycle_tick_result(
                     // web-inbound "make failure visible" rule) so a dropped
                     // report-back can never masquerade as delivered in the log.
                     summary.undelivered += 1;
-                    let notification_id =
-                        crate::notify::lifecycle::notification_id(&fire.task_id, fire.event);
-                    failed_rearms.push(LifecycleRearmEntry {
-                        notification_id,
-                        recipient: Some(fire.origin.requester.clone()),
-                    });
+                    failed_rearms.push(rearm_entry(fire));
                     eprintln!(
                         "[{}] UNDELIVERED lifecycle {} for {} after 2 attempts; re-armed for the next tick: {}",
                         chrono::Utc::now().format("%H:%M:%S"),
@@ -469,9 +340,7 @@ pub(crate) fn deliver_lifecycle_tick_result(
             if log.rearm(&entry.notification_id) {
                 summary.rearmed += 1;
             }
-            if let Some(recipient) = &entry.recipient {
-                store.rearm_lifecycle(recipient, &entry.notification_id);
-            }
+            store.rearm_lifecycle(&entry.recipient, &entry.notification_id);
         }
         log.save(log_path).with_context(|| {
             format!(
@@ -560,6 +429,7 @@ pub fn run_lifecycle(
     } else {
         worksgood::WorkGraph::new()
     };
+    let given_up = House::new(workgraph_dir).and_then(|house| again::given_up(&house))?;
     let mut inputs: Vec<LifecycleInput> = Vec::new();
     for task in graph.tasks() {
         if let Some(want) = task_id {
@@ -570,7 +440,8 @@ pub fn run_lifecycle(
         // Workers doing the work, for the "Nora and Bruno are on it" line: the
         // assignee display name when it reads as a name, else the origin persona.
         let workers = lifecycle_workers(task);
-        if let Some(input) = LifecycleInput::from_task(task, workers) {
+        let over = given_up.contains(&task.id);
+        if let Some(input) = LifecycleInput::from_task(task, over, workers) {
             inputs.push(input);
         }
     }
@@ -590,11 +461,6 @@ pub fn run_lifecycle(
         }
     }
     let policy = DigestPolicy::default();
-    let config = load_telegram_config().unwrap_or_default();
-    let owner_map = ownership::OwnerMap::load(&root);
-    let coordination_owner = owner_map
-        .owner_for_domain(ownership::Domain::Coordination)
-        .map(str::to_string);
 
     if dry_run {
         // Compute against throwaway copies so a dry run records nothing.
@@ -619,29 +485,7 @@ pub fn run_lifecycle(
                 })
                 .collect();
             println!("{}", serde_json::to_string_pretty(&rows)?);
-            let alerts: Vec<_> = result
-                .operator_alerts
-                .iter()
-                .map(|a| {
-                    let route =
-                        operator_alert_route(&config, coordination_owner.as_deref());
-                    serde_json::json!({
-                        "task": a.task_id,
-                        "operator_alert": true,
-                        "requester": a.requester,
-                        "bot": route.as_ref().map(|(bot, _)| if bot.is_empty() { "legacy bot" } else { bot.as_str() }),
-                        "chat": route.as_ref().map(|(_, chat)| chat.as_str()),
-                        "text": a.text,
-                    })
-                })
-                .collect();
-            if !alerts.is_empty() {
-                println!("{}", serde_json::to_string_pretty(&alerts)?);
-            }
-        } else if result.fired.is_empty()
-            && result.capped.is_empty()
-            && result.operator_alerts.is_empty()
-        {
+        } else if result.fired.is_empty() && result.capped.is_empty() {
             println!(
                 "Nothing to report at {} (family-local; the telegram.log delivery lines are UTC).",
                 now.format("%Y-%m-%d %H:%M")
@@ -654,13 +498,6 @@ pub fn run_lifecycle(
                 println!(
                     "[dry-run] (capped → folds into digest) {}",
                     lifecycle::dry_run_line(f)
-                );
-            }
-            for a in &result.operator_alerts {
-                let route = operator_alert_route(&config, coordination_owner.as_deref());
-                println!(
-                    "{}",
-                    lifecycle::dry_run_alert_line(a, route.as_ref().map(|(bot, _)| bot.as_str()),)
                 );
             }
         }
@@ -687,8 +524,6 @@ pub fn run_lifecycle(
     let delivery_summary = deliver_lifecycle_tick_result(
         sink.as_ref(),
         &family_delivery,
-        &config,
-        coordination_owner.as_deref(),
         &result,
         &mut log,
         &log_path,
@@ -704,14 +539,9 @@ pub fn run_lifecycle(
                 "sent": delivery_summary.sent,
                 "undelivered": delivery_summary.undelivered,
                 "capped": result.capped.len(),
-                "operator_alerts": result.operator_alerts.len(),
-                "operator_alerts_sent": delivery_summary.alerted,
             })
         );
-    } else if result.fired.is_empty()
-        && result.capped.is_empty()
-        && result.operator_alerts.is_empty()
-    {
+    } else if result.fired.is_empty() && result.capped.is_empty() {
         println!(
             "Nothing to report at {} (family-local; the telegram.log delivery lines are UTC).",
             now.format("%Y-%m-%d %H:%M")

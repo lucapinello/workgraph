@@ -8,14 +8,14 @@
 //! reply (with data) was excellent. That quality has to be turn one.
 //!
 //! This module is the pure, testable core of the fix. Nothing here spawns a
-//! model, touches the network, or blocks; the thin filesystem wrapper
-//! ([`fetch`]) is the only impure function and it is best-effort. The four rules:
+//! model, touches the network, or blocks; the thin filesystem wrappers
+//! (`fetch_…`) are the only impure functions and they are best-effort. The four rules:
 //!
 //! 1. **Grounding** — [`is_read_shaped`] recognises a question/read-shaped ask
 //!    about plans/calendar/meals/schedule (the read-side twin of the fast lane's
-//!    edit-shaped classifier). On a hit the caller injects [`plan_digest`] — the
-//!    real week model — into the compose context so the answer is turn-one
-//!    grounded instead of a stall.
+//!    edit-shaped classifier). On a hit [`fetch_scoped`] gives the caller the real
+//!    week model for the compose context so the answer is turn-one grounded
+//!    instead of a stall.
 //! 2. **Repetition guard** — [`similarity`] (character-trigram Jaccard) plus
 //!    [`is_repetitive`] catch a drafted reply that is substantially the same as
 //!    the persona's previous reply; the caller then answers honestly
@@ -49,7 +49,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Weekday};
+use chrono::{
+    Datelike, Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Weekday,
+};
 use regex::{Captures, Regex};
 
 use super::family_plan::{self, PlanDoc};
@@ -162,7 +164,10 @@ pub fn is_read_shaped(message: &str) -> bool {
     if READ_TRIGGERS.iter().any(|t| norm.contains(t)) {
         return true;
     }
-    let has_topic = PLAN_TOPICS.iter().any(|t| norm.contains(t));
+    // A named day is as good as "tomorrow": "do we have anything on Friday?"
+    let names_a_day = |w: &str| w.ends_with("day") && weekday_token(w).is_some();
+    let has_topic =
+        PLAN_TOPICS.iter().any(|t| norm.contains(t)) || norm.split_whitespace().any(names_a_day);
     if !has_topic {
         return false;
     }
@@ -173,22 +178,13 @@ pub fn is_read_shaped(message: &str) -> bool {
     is_question
 }
 
-/// Load the current week model under `root` and render it as a compact
-/// grounding block, or `None` when there is no plan to read. Best-effort
-/// filesystem read — the only impure function in this module.
-pub fn fetch(root: &Path, today: NaiveDate) -> Option<String> {
-    let plans = family_plan::load_plans(root);
-    let doc = family_plan::current_plan(&plans, today)?;
-    Some(plan_digest(doc, today))
-}
-
 /// Render a [`PlanDoc`] as a compact, model-facing grounding block: the real
 /// meals, appointments, shopping, and workouts for the week, prefixed with an
 /// explicit instruction to answer FROM the data rather than stall. Pure.
 pub fn plan_digest(doc: &PlanDoc, today: NaiveDate) -> String {
     let mut out = String::new();
     out.push_str(
-        "GROUNDING — this is the family's ACTUAL current plan. Answer the question directly \
+        "GROUNDING — this is the family's ACTUAL plan for that week. Answer the question directly \
          and specifically from it. Do NOT stall, do NOT say you are \"waiting on confirmations\" \
          or offer a \"rundown\" instead of giving one — just tell them what is on the plan.\n",
     );
@@ -1501,10 +1497,27 @@ pub fn enforce_family_voice_with(
 /// question was asked so the caller can filter the plan to exactly this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AskScope {
-    /// A single concrete day (today, tomorrow, or a named weekday).
+    /// A single concrete day (today, yesterday, tomorrow, or a named weekday).
     Day(NaiveDate),
-    /// The whole plan week — only when the ask says "week"/"weekend".
-    Week,
+    /// A week, from this day on — only when the ask says "week"/"weekend". For this
+    /// week that is today, for any other its Monday.
+    Week(NaiveDate),
+}
+
+impl AskScope {
+    /// The first day of it, which is in the week the plan has to be for.
+    fn start(self) -> NaiveDate {
+        match self {
+            AskScope::Day(day) | AskScope::Week(day) => day,
+        }
+    }
+
+    fn days(self) -> Vec<NaiveDate> {
+        match self {
+            AskScope::Day(day) => vec![day],
+            AskScope::Week(from) => from.iter_days().take(7).collect(),
+        }
+    }
 }
 
 /// Match a whole token against a weekday name/abbreviation. Token equality (not
@@ -1520,6 +1533,35 @@ fn weekday_token(tok: &str) -> Option<Weekday> {
         "sunday" | "sun" => Some(Weekday::Sun),
         _ => None,
     }
+}
+
+/// The day `name` means in a message. "Wednesday" on a Wednesday is today and
+/// "next Wednesday" is not; somebody who looks back ("what did we have on
+/// Monday?") means the one before today.
+fn day_meant(norm: &str, name: &str, today: NaiveDate) -> Option<NaiveDate> {
+    const LOOKS_BACK: &[&str] = &[
+        "did we have",
+        "did we eat",
+        "did we cook",
+        "we had",
+        "we ate",
+        "was for",
+        "was dinner",
+    ];
+    let wd = weekday_token(name)?;
+    let looks_back =
+        norm.contains(&format!("last {name}")) || LOOKS_BACK.iter().any(|cue| norm.contains(cue));
+    Some(if looks_back {
+        next_on_or_after(today - Days::new(7), wd)
+    } else if norm.contains(&format!("next {name}")) {
+        next_on_or_after(today + Days::new(1), wd)
+    } else {
+        next_on_or_after(today, wd)
+    })
+}
+
+fn looks_at_yesterday(norm: &str) -> bool {
+    norm.contains("yesterday") || norm.contains("last night")
 }
 
 /// The first date on or after `from` whose weekday is `wd` (so "Wednesday"
@@ -1548,8 +1590,8 @@ fn next_on_or_after(from: NaiveDate, wd: Weekday) -> NaiveDate {
 /// needs the same "today is …, tomorrow = …" anchor as a read-ask. It states
 /// the local weekday + date, resolves each relative term present ("tomorrow",
 /// "tonight"/"today", "day after tomorrow", and any named weekday → its next
-/// occurrence on or after today, never the past), and forbids scheduling into a
-/// day that has already passed. `now` is the household local time
+/// occurrence on or after today, unless the message looks back), and forbids
+/// scheduling into a day that has already passed. `now` is the household local time
 /// (`chrono::Local::now()` in production; a fixed clock under test).
 pub fn date_anchor(message: &str, now: NaiveDateTime) -> String {
     let today = now.date();
@@ -1577,17 +1619,21 @@ pub fn date_anchor(message: &str, now: NaiveDateTime) -> String {
     if norm.contains("tonight") || norm.contains("today") || norm.contains("this evening") {
         parts.push(format!("\"tonight\"/\"today\" = {} (today)", fmt(today)));
     }
+    if looks_at_yesterday(&norm) {
+        let d = fmt(today - Days::new(1));
+        parts.push(format!("\"yesterday\"/\"last night\" = {d}"));
+    }
     // Named weekdays → the next occurrence on or after today, so a weekday that
-    // already passed this week resolves to the coming one, never a past day.
-    let mut seen_wd: Vec<Weekday> = Vec::new();
-    for tok in norm.split_whitespace() {
-        if let Some(wd) = weekday_token(tok) {
-            if seen_wd.contains(&wd) {
-                continue;
-            }
-            seen_wd.push(wd);
-            let d = next_on_or_after(today, wd);
-            parts.push(format!("\"{}\" = {}", family_plan::long_weekday(d), fmt(d)));
+    // already passed this week resolves to the coming one (see `day_meant`).
+    let mut named: Vec<NaiveDate> = Vec::new();
+    for day in norm
+        .split_whitespace()
+        .filter_map(|w| day_meant(&norm, w, today))
+    {
+        if !named.contains(&day) {
+            named.push(day);
+            let name = family_plan::long_weekday(day);
+            parts.push(format!("\"{name}\" = {}", fmt(day)));
         }
     }
 
@@ -1602,32 +1648,43 @@ pub fn date_anchor(message: &str, now: NaiveDateTime) -> String {
 
 /// Detect the scope of a read-ask relative to `today`. Priority, most specific
 /// first: an explicit weekday name → that day; "day after tomorrow" → today+2;
-/// "tomorrow" → today+1; "week"/"weekend" → the whole week; otherwise (the
-/// default, including "today"/"tonight"/no time word at all) → today. This is
-/// what makes "what's the plan today" mean *today* and not a week-dump.
+/// "tomorrow" → today+1; "yesterday" → today-1; "week"/"weekend" → the whole
+/// week; otherwise (the default, including "today"/"tonight"/no time word at
+/// all) → today. This is what makes "what's the plan today" mean *today* and not
+/// a week-dump.
 pub fn detect_scope(message: &str, today: NaiveDate) -> AskScope {
     let norm = normalize(message);
-    if let Some(wd) = norm.split_whitespace().find_map(weekday_token) {
-        return AskScope::Day(next_on_or_after(today, wd));
-    }
-    if norm.contains("day after tomorrow") {
-        let mut d = today;
-        for _ in 0..2 {
-            d = d.succ_opt().unwrap_or(d);
-        }
-        return AskScope::Day(d);
-    }
-    if norm.contains("tomorrow") || norm.contains("tmrw") || norm.contains("tmw") {
-        return AskScope::Day(today.succ_opt().unwrap_or(today));
-    }
-    if norm.contains("week")
-        || norm.contains("weekend")
-        || norm.contains("coming days")
-        || norm.contains("next few days")
-        || norm.contains("days ahead")
-        || norm.contains("rest of")
+    let says = |words: &[&str]| words.iter().any(|w| norm.contains(w));
+    if let Some(day) = norm
+        .split_whitespace()
+        .find_map(|w| day_meant(&norm, w, today))
     {
-        return AskScope::Week;
+        return AskScope::Day(day);
+    }
+    if says(&["day after tomorrow"]) {
+        return AskScope::Day(today + Days::new(2));
+    }
+    if says(&["tomorrow", "tmrw", "tmw"]) {
+        return AskScope::Day(today + Days::new(1));
+    }
+    if looks_at_yesterday(&norm) {
+        return AskScope::Day(today - Days::new(1));
+    }
+    let monday = today.week(Weekday::Mon).first_day();
+    if says(&["next week"]) {
+        return AskScope::Week(monday + Days::new(7));
+    }
+    if says(&["last week"]) {
+        return AskScope::Week(monday - Days::new(7));
+    }
+    if says(&[
+        "week",
+        "coming days",
+        "next few days",
+        "days ahead",
+        "rest of",
+    ]) {
+        return AskScope::Week(today);
     }
     AskScope::Day(today)
 }
@@ -1698,28 +1755,6 @@ pub fn event_has_passed(time_cell: &str, event_day: NaiveDate, now: NaiveDateTim
 // Scoped, clock-aware grounding block (assembles rules 1-4 for the composer)
 // ---------------------------------------------------------------------------
 
-/// Does calendar/workout row `row_weekday` (a 3-letter code) fall on `day`?
-fn weekday_matches(row_weekday: &str, day: NaiveDate) -> bool {
-    family_plan::expand_weekday(row_weekday).eq_ignore_ascii_case(family_plan::long_weekday(day))
-}
-
-/// Calendar events for `day`, matched by concrete date when present else by
-/// weekday name, in document order.
-fn calendar_on<'a>(doc: &'a PlanDoc, day: NaiveDate) -> Vec<&'a family_plan::CalendarEvent> {
-    doc.calendar
-        .iter()
-        .filter(|e| e.date == Some(day) || (e.date.is_none() && weekday_matches(&e.weekday, day)))
-        .collect()
-}
-
-/// Workout sessions scheduled on `day`, in document order.
-fn workouts_on<'a>(doc: &'a PlanDoc, day: NaiveDate) -> Vec<&'a family_plan::WorkoutDay> {
-    doc.workouts
-        .iter()
-        .filter(|w| weekday_matches(&w.weekday, day))
-        .collect()
-}
-
 /// The single-line "coming up" description of a calendar event.
 fn event_line(e: &family_plan::CalendarEvent) -> String {
     if e.time.trim().is_empty() {
@@ -1758,10 +1793,8 @@ pub fn grounded_block(doc: &PlanDoc, now: NaiveDateTime, message: &str) -> Strin
     let mut out = answer_shape_header(now);
 
     match scope {
-        AskScope::Week => {
-            // Whole-week ask: the full model (unchanged rule-1 behaviour), but
-            // still drop days/events already behind us so "the week" means the
-            // rest of it, not Monday's done lunch.
+        AskScope::Week(_) => {
+            // Whole-week ask: the full model (unchanged rule-1 behaviour).
             out.push_str(&plan_digest(doc, today));
             return out;
         }
@@ -1783,8 +1816,8 @@ pub fn grounded_block(doc: &PlanDoc, now: NaiveDateTime, message: &str) -> Strin
                 }
             }
 
-            let upcoming: Vec<&family_plan::CalendarEvent> = calendar_on(doc, day)
-                .into_iter()
+            let upcoming: Vec<&family_plan::CalendarEvent> = doc
+                .calendar_on(day)
                 .filter(|e| !(is_today && event_has_passed(&e.time, day, now)))
                 .collect();
             if !upcoming.is_empty() {
@@ -1798,7 +1831,7 @@ pub fn grounded_block(doc: &PlanDoc, now: NaiveDateTime, message: &str) -> Strin
                 }
             }
 
-            let workouts = workouts_on(doc, day);
+            let workouts: Vec<_> = doc.workouts_on(day).collect();
             if !workouts.is_empty() {
                 lines.push("Workouts:".to_string());
                 for w in workouts {
@@ -1838,8 +1871,7 @@ fn next_item_after(doc: &PlanDoc, today: NaiveDate) -> Option<String> {
     let mut day = today.succ_opt()?;
     for _ in 0..7 {
         let label = family_plan::long_weekday(day);
-        let cal = calendar_on(doc, day);
-        if let Some(e) = cal.first() {
+        if let Some(e) = doc.calendar_on(day).next() {
             let when = if e.time.trim().is_empty() {
                 label.to_string()
             } else {
@@ -1858,15 +1890,52 @@ fn next_item_after(doc: &PlanDoc, today: NaiveDate) -> Option<String> {
     None
 }
 
-/// Load the current week model under `root` and render it as a scoped,
-/// clock-aware grounding block for `message` as of `now`. The conversation
-/// path's replacement for [`fetch`]: same best-effort filesystem read, but the
-/// block is filtered to the asked scope and to what is still upcoming. `None`
-/// when there is no plan to read.
+/// What the family's plan says about the days `message` asks about, for the prompt.
+///
+/// When nobody has made a plan for that week the prompt says so, whatever the message is. A
+/// house that is left without a word about it takes tonight's dinner from the newest plan it
+/// finds, or promises to change a dinner that does not exist.
 pub fn fetch_scoped(root: &Path, now: NaiveDateTime, message: &str) -> Option<String> {
     let plans = family_plan::load_plans(root);
-    let doc = family_plan::current_plan(&plans, now.date())?;
-    Some(grounded_block(doc, now, message))
+    let day = detect_scope(message, now.date()).start();
+    match family_plan::plan_for(&plans, day) {
+        None => Some(unplanned_week(day, now.date())),
+        Some(doc) => is_read_shaped(message).then(|| grounded_block(doc, now, message)),
+    }
+}
+
+fn unplanned_week(day: NaiveDate, today: NaiveDate) -> String {
+    let week = day.week(Weekday::Mon);
+    let weeks_ahead = (week.first_day() - today.week(Weekday::Mon).first_day()).num_weeks();
+    let name = match weeks_ahead {
+        0 => "this week",
+        1 => "next week",
+        -1 => "last week",
+        _ => "that week",
+    };
+    let span = format!(
+        "{name}, {} to {}",
+        week.first_day().format("%a %b %-d"),
+        week.last_day().format("%a %b %-d")
+    );
+    if weeks_ahead < 0 {
+        return format!(
+            "NO PLAN ({span}) — nobody made a plan for {name}, so you do not know what was eaten or \
+             done on any day of it. If they ask, say so in one short line, and never answer from \
+             the plan of another week.\n"
+        );
+    }
+    format!(
+        "NO PLAN ({span}) — nobody has made a plan for {name} yet. No dinner, lunch, training or \
+         shopping is decided for any day of it. The plans of other weeks say NOTHING about it: \
+         never take a dish, a trip or a training from them. If they ask what is planned, say in \
+         one short line that there is no plan for {name} yet. If they want something changed or \
+         put into it, say that there is no plan for {name} to put it in, and ask whether to make \
+         one with that in it. Do NOT promise the change, and emit a TASK_CREATE only after they \
+         said yes to making the plan: that task is to make the plan for {name} ({}), with what \
+         they asked for. If their message is about something else, do not bring any of this up.\n",
+        week.first_day().format("%Y-%m-%d"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2046,128 +2115,129 @@ pub fn grounding_fallback_line() -> String {
         .to_string()
 }
 
-/// Build the anti-fabrication [`ScheduleGrounding`] for a composed reply: the
-/// REAL calendar events in the window the reply is about, as of `now`. Scope is
-/// resolved from `message` the same way [`grounded_block`] scopes the injected
-/// context (so the guard checks against exactly what the model was shown): a
-/// day-ask grounds on that day's still-upcoming events; a week-ask grounds on
-/// every still-upcoming event in the week; a greeting (default scope) grounds on
-/// today. Pure — `now` is injected for fixed-clock tests.
-pub fn schedule_grounding_for(
-    doc: &PlanDoc,
-    now: NaiveDateTime,
-    message: &str,
-) -> ScheduleGrounding {
-    let today = now.date();
-    let titles = match detect_scope(message, today) {
-        AskScope::Day(day) => upcoming_titles_on(doc, day, now),
-        AskScope::Week => {
-            let mut all: Vec<String> = Vec::new();
-            let mut day = today;
-            for _ in 0..7 {
-                all.extend(upcoming_titles_on(doc, day, now));
-                match day.succ_opt() {
-                    Some(d) => day = d,
-                    None => break,
-                }
-            }
-            all
-        }
-    };
-    build_schedule_grounding(&titles)
+/// What is still to come on one day.
+#[derive(Debug, Default)]
+struct DayEvents {
+    /// The plan's rows and those of the household's calendar, each once.
+    titles: Vec<String>,
+    /// Whether that is all there is. Without it an empty list does not mean a free day.
+    complete: bool,
 }
 
-/// Real event titles on `day` that are still upcoming as of `now` (today's
-/// already-passed events are dropped; future days keep everything).
-fn upcoming_titles_on(doc: &PlanDoc, day: NaiveDate, now: NaiveDateTime) -> Vec<String> {
-    let is_today = day == now.date();
-    calendar_on(doc, day)
+fn events_on(root: &Path, plans: &[PlanDoc], now: NaiveDateTime, day: NaiveDate) -> DayEvents {
+    let passed =
+        |e: &&family_plan::CalendarEvent| day == now.date() && event_has_passed(&e.time, day, now);
+    let mut titles: Vec<String> = family_plan::plan_for(plans, day)
         .into_iter()
-        .filter(|e| !(is_today && event_has_passed(&e.time, day, now)))
+        .flat_map(|doc| doc.calendar_on(day))
+        .filter(|e| !passed(e))
         .map(|e| e.event.trim().to_string())
         .filter(|t| !t.is_empty())
-        .collect()
+        .collect();
+    let CalendarView::Visible {
+        titles: linked,
+        confirmed,
+    } = calendar_view_for(root, now, day)
+    else {
+        return DayEvents {
+            titles,
+            complete: !external_calendar_configured(root),
+        };
+    };
+    for t in linked {
+        // The plan and the calendar can carry the same commitment; say it once.
+        let already = titles.iter().any(|existing| {
+            let a = existing.to_lowercase();
+            let b = t.to_lowercase();
+            a.contains(&b) || b.contains(&a)
+        });
+        if !already {
+            titles.push(t);
+        }
+    }
+    DayEvents {
+        titles,
+        complete: confirmed,
+    }
 }
 
-/// Load the current week model under `root` and build the anti-fabrication
-/// [`ScheduleGrounding`] for `message` as of `now`. Best-effort filesystem read;
-/// when there is NO plan the grounding is EMPTY (strict): every schedule claim in
-/// the drafted reply is then treated as unsourced. This is the guard's data seam,
-/// the twin of [`fetch_scoped`] for the prompt-injection seam.
+/// The days whose calendar is in the prompt: today, tomorrow, and those the message is about.
+fn days_shown(message: &str, today: NaiveDate) -> Vec<NaiveDate> {
+    let mut days = vec![today, today + Days::new(1)];
+    days.extend(detect_scope(message, today).days());
+    days.sort_unstable();
+    days.dedup();
+    days
+}
+
+/// What the anti-fabrication guard checks a reply to `message` against: the events the model was
+/// shown ([`fetch_schedule_context_line`]), counted over the days the message is about. With an
+/// empty calendar it is strict: every schedule claim in the reply is then treated as unsourced.
 pub fn fetch_schedule_grounding(
     root: &Path,
     now: NaiveDateTime,
     message: &str,
 ) -> ScheduleGrounding {
     let plans = family_plan::load_plans(root);
-    match family_plan::current_plan(&plans, now.date()) {
-        Some(doc) => schedule_grounding_for(doc, now, message),
-        None => ScheduleGrounding::default(),
-    }
-}
-
-/// The ALWAYS-ON calendar-truth line injected into every compose prompt so the
-/// model has the real, clock-scoped calendar in front of it BEFORE it drafts —
-/// the root cause of the fabrication was that the calendar was simply not in the
-/// context for non-read-shaped chatter. Names today's real upcoming events (or
-/// states plainly that the day is clear) and forbids inventing any other
-/// meeting/appointment/birthday or calling the day packed/back-to-back. Pure.
-pub fn schedule_context_line(doc: Option<&PlanDoc>, now: NaiveDateTime) -> String {
-    // Callers that cannot know about an external feed keep the historical behaviour.
-    schedule_context_line_scoped(doc, now, false)
-}
-
-/// [`schedule_context_line`], told whether an EXTERNAL calendar feed exists whose events never
-/// reach the plan document. When one does, an empty plan is not evidence of a free day.
-pub fn schedule_context_line_scoped(
-    doc: Option<&PlanDoc>,
-    now: NaiveDateTime,
-    external_feed_configured: bool,
-) -> String {
     let today = now.date();
-    let label = format!(
-        "{} {}",
-        family_plan::long_weekday(today),
-        today.format("%b %-d")
-    );
-    let titles = doc
-        .map(|d| upcoming_titles_on(d, today, now))
-        .unwrap_or_default();
-    if titles.is_empty() && !external_feed_configured {
-        format!(
-            "CALENDAR ({label}) — there is NOTHING on the calendar today. Do NOT invent a \
-             meeting, appointment, birthday, or any event, and do NOT say the day is \
-             busy/packed/back-to-back. If asked about TODAY, say today is clear. This line \
-             tells you NOTHING about any other day: if asked about tomorrow, or any other date, \
-             say you would need to take a proper look — never call another day clear, empty or \
-             free.\n"
-        )
-    } else if titles.is_empty() {
-        // The plan carries no rows for today AND this house syncs an external calendar whose
-        // events never reach the plan document. "Clear" would then be a confident claim about
-        // something we cannot see — which is exactly the failure this house already fixed once on
-        // the gateway (task safety-critical-fast, 2026-07-20) and shipped again here: on
-        // 2026-08-18 the family was told "Calendar's clear — nothing on the books" while a real
-        // school pickup sat in the linked Google calendar.
-        //
-        // The recorded principle: an empty result from a source that is not authoritative is
-        // answered by a HEDGE, never by "you are free".
-        format!(
-            "CALENDAR ({label}) — the week plan lists no events for today, but this household \
-             syncs an EXTERNAL calendar that is NOT visible to you here. You therefore do NOT \
-             know whether the day is free. Never describe the day as clear, empty or free, and do \
-             NOT invent an event either. If asked what is on, say plainly that you can see \
-             nothing on the plan for today and that anything in the linked calendar would not \
-             show up here.\n"
-        )
-    } else {
-        format!(
-            "CALENDAR ({label}) — the ONLY real events today are: {}. Mention ONLY these; do \
-             NOT invent any other meeting, appointment, or birthday, and only call the day \
-             busy/packed if there are genuinely several.\n",
-            titles.join("; ")
-        )
+    let titles = |days: Vec<NaiveDate>| -> Vec<String> {
+        let events = days.into_iter().map(|d| events_on(root, &plans, now, d));
+        events.flat_map(|e| e.titles).collect()
+    };
+    ScheduleGrounding {
+        count: titles(detect_scope(message, today).days()).len(),
+        ..build_schedule_grounding(&titles(days_shown(message, today)))
     }
+}
+
+/// The ALWAYS-ON calendar truth, put into every compose prompt so the model has the real,
+/// clock-scoped calendar in front of it BEFORE it drafts — the root cause of the fabrication was
+/// that the calendar was simply not in the context for non-read-shaped chatter.
+///
+/// It names what is on today, tomorrow and the days that are asked about. A day is only called
+/// clear when the house has seen everything there is, and no other day ever is: the house once
+/// answered "tomorrow's clear" from an empty TODAY (2026-10-05), and "nothing on the books" while
+/// a school pickup sat in the linked calendar it could not see (2026-08-18).
+pub fn fetch_schedule_context_line(root: &Path, now: NaiveDateTime, message: &str) -> String {
+    let plans = family_plan::load_plans(root);
+    let today = now.date();
+    let mut out = String::from(
+        "CALENDAR — the ONLY real events the household has on these days. Mention ONLY these; do \
+         NOT invent any other meeting, appointment or birthday, and call a day busy or packed only \
+         if it genuinely has several:\n",
+    );
+    for day in days_shown(message, today) {
+        let events = events_on(root, &plans, now, day);
+        let name = match (day - today).num_days() {
+            0 => "today, ",
+            1 => "tomorrow, ",
+            _ => "",
+        };
+        let what = match (events.titles.is_empty(), events.complete) {
+            (false, true) => events.titles.join("; "),
+            (false, false) => format!(
+                "{}. There may be more: the linked calendar could not be checked just now",
+                events.titles.join("; ")
+            ),
+            (true, true) => "NOTHING. If asked, you may say this day is clear".to_string(),
+            (true, false) => {
+                "nothing on the week plan, but the household's linked calendar is NOT \
+                 visible to you here: never call this day clear, empty or free, and say that \
+                 something in the linked calendar would not show up here"
+                    .to_string()
+            }
+        };
+        out.push_str(&format!(
+            "- {name}{} {}: {what}.\n",
+            family_plan::long_weekday(day),
+            day.format("%b %-d"),
+        ));
+    }
+    out.push_str(
+        "This tells you NOTHING about any other day: if asked about one, say you would need to take \
+         a proper look, and never call it clear, empty or free.\n",
+    );
+    out
 }
 
 /// Does this household sync an EXTERNAL calendar (a Google/iCal feed) whose events do not land in
@@ -2230,7 +2300,7 @@ pub enum CalendarView {
 }
 
 /// Read the gateway's merged calendar snapshot (`.casa/calendar/synced-events.json`) and
-/// return what it says about `now`'s day.
+/// return what it says about `day`.
 ///
 /// WHY A FILE AND NOT A FETCH. The Google feed is fetched by the GATEWAY and kept in memory;
 /// this process never saw it, which is why Otto could only ever answer "anything in the
@@ -2246,22 +2316,10 @@ pub enum CalendarView {
 /// the write time would make an unreachable calendar look live. `feed: "none"` needs no
 /// freshness at all — with no external feed the family's own entries ARE the whole calendar,
 /// and they are complete the moment they are written.
-pub fn calendar_snapshot_view(root: &Path, now: NaiveDateTime) -> CalendarView {
-    calendar_view_for(root, now, now.date())
-}
-
-/// The same snapshot, read for ANY `day` rather than only `now`'s.
-///
-/// WHY THIS EXISTS. `calendar_snapshot_view` could only ever answer about today, and the line
-/// built from it ended "say the calendar is clear" — so a question about TOMORROW collected an
-/// answer computed for today. On 2026-10-05 at 22:09, when every one of today's timed events had
-/// passed and the view was legitimately empty, the family was told tomorrow was clear while it
-/// held jury service, an early school release, a pickup and soccer.
 ///
 /// The "already passed" filter applies ONLY to today: on any other day nothing has passed yet,
-/// and dropping a 9am event because it is now 10pm the night before is the same class of silent
-/// wrongness this function exists to end.
-pub fn calendar_view_for(root: &Path, now: NaiveDateTime, day: chrono::NaiveDate) -> CalendarView {
+/// and dropping a 9am event because it is now 10pm the night before would be wrong, silently.
+pub fn calendar_view_for(root: &Path, now: NaiveDateTime, day: NaiveDate) -> CalendarView {
     let path = root
         .join(".casa")
         .join("calendar")
@@ -2301,7 +2359,10 @@ pub fn calendar_view_for(root: &Path, now: NaiveDateTime, day: chrono::NaiveDate
             age.abs() <= CALENDAR_SNAPSHOT_MAX_AGE_SECS
         });
     }
-    let today = day;
+    // The gateway writes down the coming days only. Of any other it says nothing.
+    let window = json.get("windowDays").and_then(|v| v.as_i64());
+    confirmed &= (0..window.unwrap_or(14)).contains(&(day - now.date()).num_days());
+
     let mut titles = Vec::new();
     for e in json
         .get("events")
@@ -2322,7 +2383,7 @@ pub fn calendar_view_for(root: &Path, now: NaiveDateTime, day: chrono::NaiveDate
         // a UTC-4 house would read as 9pm — the "has it passed?" test and the day boundary
         // would both be wrong by the offset, silently.
         let local = when.with_timezone(&chrono::Local).naive_local();
-        if local.date() != today {
+        if local.date() != day {
             continue;
         }
         // An all-day entry has no clock to have passed; a timed one that is over is not
@@ -2350,125 +2411,6 @@ pub fn calendar_view_for(root: &Path, now: NaiveDateTime, day: chrono::NaiveDate
         }
     }
     CalendarView::Visible { titles, confirmed }
-}
-
-/// Load the current week model under `root` and render [`schedule_context_line`]
-/// for it as of `now`. Best-effort; a missing plan yields the empty-calendar
-/// (strict) truth line so the model is still told the day is clear.
-///
-/// The household's REAL calendar is folded in here (see [`calendar_snapshot_view`]): when the
-/// gateway's snapshot is fresh, its events are named alongside the plan's and the hedge is
-/// dropped, because there is no longer anything this process cannot see. When it is missing or
-/// stale the hedge stands, which is the same honest answer as before.
-pub fn fetch_schedule_context_line(root: &Path, now: NaiveDateTime) -> String {
-    let today_line = fetch_schedule_context_line_today(root, now);
-    format!("{today_line}{}", tomorrow_calendar_line(root, now))
-}
-
-/// What the house knows about TOMORROW's calendar, as its own line.
-///
-/// The week context has carried today AND tomorrow markers for a long time; the calendar context
-/// carried today only. That asymmetry is why one reply could name tomorrow's dinner correctly and
-/// call tomorrow's calendar clear in the same breath (2026-10-05) — the model had one and not the
-/// other. Scoping the directive stopped the false claim; this is what lets the house actually
-/// answer, which is what the family asked for.
-///
-/// Silence when the snapshot is unreadable or the feed is unconfirmed: an empty answer from a
-/// source that has stopped reporting is not evidence, and saying nothing leaves the scoped "I
-/// would need to take a proper look" line standing, which is the honest one.
-fn tomorrow_calendar_line(root: &Path, now: NaiveDateTime) -> String {
-    let Some(tomorrow) = now.date().succ_opt() else {
-        return String::new();
-    };
-    let label = format!(
-        "tomorrow, {} {}",
-        family_plan::long_weekday(tomorrow),
-        tomorrow.format("%b %-d")
-    );
-    match calendar_view_for(root, now, tomorrow) {
-        CalendarView::Visible { titles, .. } if !titles.is_empty() => format!(
-            "CALENDAR ({label}) — the real events tomorrow are: {}. This list includes the \
-             household's linked calendar, so it is COMPLETE for that day: mention ONLY these and \
-             do NOT invent any other.\n",
-            titles.join("; ")
-        ),
-        CalendarView::Visible {
-            confirmed: true, ..
-        } => format!(
-            "CALENDAR ({label}) — there is NOTHING on the calendar tomorrow, and this includes \
-             the household's linked calendar. If asked about tomorrow you may say it is clear, \
-             and must not invent an event.\n"
-        ),
-        _ => String::new(),
-    }
-}
-
-fn fetch_schedule_context_line_today(root: &Path, now: NaiveDateTime) -> String {
-    let plans = family_plan::load_plans(root);
-    let doc = family_plan::current_plan(&plans, now.date());
-    match calendar_snapshot_view(root, now) {
-        // Events in hand: say them, whether or not the feed answered its last poll.
-        CalendarView::Visible { titles, .. } if !titles.is_empty() => {
-            schedule_context_line_with_calendar(doc, now, &titles)
-        }
-        // Nothing today, from a calendar we just confirmed: the day really is clear.
-        CalendarView::Visible {
-            confirmed: true, ..
-        } => schedule_context_line_with_calendar(doc, now, &[]),
-        // Nothing today from a source that has stopped reporting — or no snapshot at all. An
-        // empty answer is then not evidence, and the hedge is the honest one.
-        _ => schedule_context_line_scoped(doc, now, external_calendar_configured(root)),
-    }
-}
-
-/// [`schedule_context_line`] for a house whose real calendar IS readable here: the plan's rows
-/// and the calendar's are one list, and an empty list means the day is genuinely clear rather
-/// than merely unseen. No hedge — hedging while holding the answer is its own small dishonesty.
-pub fn schedule_context_line_with_calendar(
-    doc: Option<&PlanDoc>,
-    now: NaiveDateTime,
-    calendar_titles: &[String],
-) -> String {
-    let today = now.date();
-    let label = format!(
-        "{} {}",
-        family_plan::long_weekday(today),
-        today.format("%b %-d")
-    );
-    let mut titles = doc
-        .map(|d| upcoming_titles_on(d, today, now))
-        .unwrap_or_default();
-    for t in calendar_titles {
-        // The plan and the calendar can carry the same commitment; say it once.
-        let already = titles.iter().any(|existing| {
-            let a = existing.to_lowercase();
-            let b = t.to_lowercase();
-            a.contains(&b) || b.contains(&a)
-        });
-        if !already {
-            titles.push(t.clone());
-        }
-    }
-    if titles.is_empty() {
-        format!(
-            "CALENDAR ({label}) — there is NOTHING on the calendar today, and this includes \
-             the household's linked calendar, which IS visible to you here. Do NOT invent a \
-             meeting, appointment, birthday, or any event, and do NOT say the day is \
-             busy/packed/back-to-back. If asked about TODAY, say today is clear. This line \
-             tells you NOTHING about any other day: if asked about tomorrow, or any other date, \
-             say you would need to take a proper look — never call another day clear, empty or \
-             free.\n"
-        )
-    } else {
-        format!(
-            "CALENDAR ({label}) — the ONLY real events today are: {}. This list already \
-             includes the household's linked calendar, so it is COMPLETE: mention ONLY these, \
-             do NOT invent any other meeting, appointment, or birthday, do NOT tell the family \
-             you cannot see their calendar, and only call the day busy/packed if there are \
-             genuinely several.\n",
-            titles.join("; ")
-        )
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4508,18 +4450,112 @@ mod tests {
         assert!(digest.contains("2026-W29"));
     }
 
-    #[test]
-    fn ground_fetch_reads_current_plan_from_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let plans = dir.path().join("plans");
-        std::fs::create_dir_all(&plans).unwrap();
-        std::fs::write(plans.join("2026-W29-family-plan.md"), PLAN).unwrap();
+    /// A house with plans, given as (week code, text).
+    fn house_with_plans(plans: &[(&str, &str)]) -> tempfile::TempDir {
+        let house = tempfile::tempdir().unwrap();
+        let dir = house.path().join("plans");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (week, text) in plans {
+            std::fs::write(dir.join(format!("{week}-family-plan.md")), text).unwrap();
+        }
+        house
+    }
 
-        let digest = fetch(dir.path(), date(2026, 7, 15)).expect("plan should be found");
-        assert!(digest.contains("Baked salmon"));
-        // No plans dir → None, never a panic.
-        let empty = tempfile::tempdir().unwrap();
-        assert!(fetch(empty.path(), date(2026, 7, 15)).is_none());
+    /// A plan that has one dinner a day, all week, and a trip on Friday. The days carry no date,
+    /// which is how many plans are written.
+    fn week_plan(monday: NaiveDate, dish: &str) -> String {
+        let mut text = format!(
+            "# Family plan\n\n**Week of Monday {monday} to Sunday {}**\n\n## 1. Dinners\n\n\
+             | Day | Slot type | Dinner | Prep |\n|-----|-----------|--------|------|\n",
+            monday + Days::new(6)
+        );
+        for day in monday.iter_days().take(7) {
+            let day = family_plan::long_weekday(day);
+            text += &format!("| {day} | Fish | {dish} on {day} | ~25 min |\n");
+        }
+        text + "\n## 2. Workouts\n\n### Dana\n\n| Day | Session |\n|-----|---------|\n\
+                | Friday | Long run |\n\n## 3. Calendar\n\n| Day | Time | Event | Source |\n\
+                |-----|------|-------|--------|\n| Friday | 10:00 | Flight to Lisbon | Otto |\n"
+    }
+
+    #[test]
+    fn a_week_without_a_plan_has_no_dinner_from_an_older_one() {
+        // The last plan is three weeks old. It has a Wednesday, and so has this week.
+        let house = house_with_plans(&[("2026-W48", &week_plan(date(2026, 11, 23), "Salmon"))]);
+        let now = at(2026, 12, 16, 9, 0); // a Wednesday
+        for question in [
+            "what's for dinner tonight?",
+            "what's for dinner on Friday?",
+            "how does the week look?",
+            // Not only questions: otherwise the house promises to change a dinner there is none of.
+            "let's have pizza on Friday",
+            "good morning!",
+        ] {
+            let said = fetch_scoped(house.path(), now, question).expect(question);
+            assert!(
+                said.contains("NO PLAN (this week, Mon Dec 14 to Sun Dec 20)"),
+                "{question}: {said}"
+            );
+            for old in ["Salmon", "Long run", "Lisbon"] {
+                assert!(!said.contains(old), "{question}: {said}");
+            }
+        }
+        // Nor does its flight count as something on the calendar of this Friday.
+        let calendar = fetch_schedule_context_line(house.path(), now, "anything on Friday?");
+        assert!(calendar.contains("- Friday Dec 18: NOTHING"), "{calendar}");
+        let known = fetch_schedule_grounding(house.path(), now, "anything on Friday?");
+        assert_eq!(known.count, 0);
+        assert!(!known.text.contains("flight"), "{known:?}");
+    }
+
+    #[test]
+    fn a_house_without_any_plan_says_so_too() {
+        let house = tempfile::tempdir().unwrap();
+        let now = at(2026, 12, 16, 9, 0);
+        let said = fetch_scoped(house.path(), now, "what's for dinner?").unwrap();
+        assert!(said.contains("no plan for this week"), "{said}");
+    }
+
+    #[test]
+    fn the_plan_of_the_week_that_is_asked_about_answers() {
+        let house = house_with_plans(&[
+            ("2026-W50", &week_plan(date(2026, 12, 7), "Trout")),
+            ("2026-W51", &week_plan(date(2026, 12, 14), "Curry")),
+            ("2026-W52", &week_plan(date(2026, 12, 21), "Ramen")),
+        ]);
+        let ask = |now, question: &str| fetch_scoped(house.path(), now, question).unwrap();
+        let wednesday = at(2026, 12, 16, 9, 0);
+        let saturday = at(2026, 12, 19, 9, 0);
+
+        assert!(ask(wednesday, "what's for dinner?").contains("Curry on Wednesday"));
+        assert!(ask(wednesday, "what's for dinner on Friday?").contains("Curry on Friday"));
+        // This Monday is over. Its dinner is not what they will eat next Monday.
+        assert!(ask(saturday, "what's for dinner on Monday?").contains("Ramen on Monday"));
+        assert!(ask(saturday, "and tomorrow?").contains("Curry on Sunday"));
+        let next = ask(wednesday, "what are we eating next week?");
+        assert!(
+            next.contains("Ramen on Monday") && !next.contains("Curry"),
+            "{next}"
+        );
+        // Looking back.
+        assert!(
+            ask(wednesday, "what did we have for dinner on Monday?").contains("Curry on Monday")
+        );
+        assert!(ask(wednesday, "what was for dinner last Friday?").contains("Trout on Friday"));
+        assert!(
+            ask(wednesday, "what did we eat last night for dinner?").contains("Curry on Tuesday")
+        );
+        assert!(ask(wednesday, "what was the plan last week?").contains("Trout on Monday"));
+        // A week with a plan needs no word about plans in small talk.
+        assert_eq!(fetch_scoped(house.path(), wednesday, "good morning!"), None);
+
+        // Nobody has planned the week after the last plan yet, and the one after that neither.
+        let sunday = at(2026, 12, 27, 18, 0);
+        let said = ask(sunday, "what's for dinner tomorrow?");
+        assert!(
+            said.contains("NO PLAN (next week, Mon Dec 28 to Sun Jan 3)"),
+            "{said}"
+        );
     }
 
     // -- Rule 2: repetition guard -------------------------------------------
@@ -4719,12 +4755,27 @@ mod tests {
         );
         assert_eq!(
             detect_scope("how's the week looking?", today),
-            AskScope::Week
+            AskScope::Week(today)
         );
         assert_eq!(
             detect_scope("anything this weekend?", today),
-            AskScope::Week
+            AskScope::Week(today)
         );
+        let next_week = AskScope::Week(date(2026, 7, 20));
+        assert_eq!(detect_scope("what's on next week?", today), next_week);
+        let last_week = AskScope::Week(date(2026, 7, 6));
+        assert_eq!(detect_scope("how was last week?", today), last_week);
+        for (question, day) in [
+            ("what did we have on wednesday?", date(2026, 7, 8)),
+            ("what did we have on tuesday?", date(2026, 7, 14)),
+            ("how was last friday?", date(2026, 7, 10)),
+            ("and next wednesday?", date(2026, 7, 22)),
+            ("what did we eat yesterday?", date(2026, 7, 14)),
+            ("was dinner good last night?", date(2026, 7, 14)),
+        ] {
+            let scope = detect_scope(question, today);
+            assert_eq!(scope, AskScope::Day(day), "{question}");
+        }
     }
 
     #[test]
@@ -4953,9 +5004,10 @@ mod tests {
     // The guard's grounding is built from the REAL plan, scoped like the prompt.
     #[test]
     fn ground_schedule_grounding_scopes_from_the_plan() {
-        let doc = PlanDoc::parse("2026-W29", PLAN);
+        let house = house_with_plans(&[("2026-W29", PLAN)]);
+        let known = |now, message: &str| fetch_schedule_grounding(house.path(), now, message);
         // Greeting on Tue at 15:00 → today's still-upcoming event = PT check-in.
-        let g = schedule_grounding_for(&doc, at(2026, 7, 14, 15, 0), "how's your day going?");
+        let g = known(at(2026, 7, 14, 15, 0), "how's your day going?");
         assert_eq!(g.count, 1, "Tue has one upcoming event: text={:?}", g.text);
         assert!(
             g.text.contains("pt check in") || g.text.contains("check in"),
@@ -4969,12 +5021,42 @@ mod tests {
         ));
         assert!(fabricates_schedule("You've got a meeting at noon.", &g));
         // After 19:30 the check-in has passed → empty grounding → strict again.
-        let spent = schedule_grounding_for(&doc, at(2026, 7, 14, 20, 0), "how's your day going?");
+        let spent = known(at(2026, 7, 14, 20, 0), "how's your day going?");
         assert_eq!(spent.count, 0);
         assert!(fabricates_schedule(
             "You've still got your check-in and a meeting.",
             &spent
         ));
+    }
+
+    /// What the prompt names, the reply may name. The check knew the plan only: it replaced
+    /// "you have a dentist appointment at 3", which was true and in the prompt, with "I'm not
+    /// seeing anything on the calendar for that".
+    #[test]
+    fn an_appointment_of_the_linked_calendar_may_be_said() {
+        let now = at(2026, 12, 16, 9, 0);
+        let house = house_with_calendar(
+            now,
+            now,
+            &[
+                ("Dentist appointment, Dana", at(2026, 12, 16, 15, 0)),
+                ("Parents meeting at school", at(2026, 12, 18, 17, 0)),
+            ],
+        );
+        let may_say = |message: &str, reply: &str| {
+            let known = fetch_schedule_grounding(house.path(), now, message);
+            !fabricates_schedule(reply, &known)
+        };
+        let today = "You have a dentist appointment at 3:00pm.";
+        assert!(may_say("what's on today?", today));
+        // Today is always in the prompt, also when they ask about something else.
+        assert!(may_say("what's for dinner on Saturday?", today));
+        let friday = "There's the parents meeting at school at 5:00pm.";
+        assert!(may_say("do we have anything on Friday?", friday));
+        assert!(may_say("how does the week look?", friday));
+        // It was not shown Friday, so it cannot know.
+        assert!(!may_say("what's on today?", friday));
+        assert!(!may_say("what's on today?", "Don't forget the birthday!"));
     }
 
     // The fallback is honest and volunteers no invented specifics.
@@ -4989,401 +5071,229 @@ mod tests {
         assert!(fallback.to_lowercase().contains("calendar"));
     }
 
-    // The ALWAYS-ON context line names real events, or states the day is clear —
-    // and always forbids inventing. This is the root-cause fix: the calendar is
-    // now in the compose context even for non-read-shaped chatter.
-    /// THE LIVE FAILURE (2026-08-18). Asked "What's in for today?", the house answered
-    /// "Calendar's clear — nothing on the books" while a school pickup sat in the family's linked
-    /// Google calendar. The grounding line is where that came from: it reads the PLAN document,
-    /// and on an empty plan it instructed the model to "say the calendar is clear".
-    ///
-    /// The plan is not the whole calendar when an external feed is configured — its events reach
-    /// /calendar.json and the Week view, never a PlanDoc. This is the same class of bug the
-    /// gateway fixed on 2026-07-20 (task safety-critical-fast), whose recorded principle is that
-    /// an empty result from a non-authoritative source must HEDGE, never say "you are free".
-    /// THE SECOND OCCURRENCE (live, 2026-10-05 22:09). Theo asked "Plan for tomorrow." and Otto
-    /// answered "Tomorrow's all set — ... Calendar's clear otherwise." Tomorrow held jury service
-    /// 7-7, a 1:40 early school release, a 5pm pickup and soccer at 6:30, all of them in the
-    /// household's own synced calendar.
-    ///
-    /// Nothing hallucinated. `calendar_snapshot_view` is scoped to TODAY-and-not-yet-passed, so
-    /// at 22:09 it was legitimately empty — and the line then said, unconditionally, "If asked,
-    /// say the calendar is clear". The model was INSTRUCTED to say it. The premise named today;
-    /// the directive did not, and a question about another day collected the directive.
-    ///
-    /// The 2026-08-18 fix above guards the STALENESS axis (an empty answer from a source that
-    /// stopped reporting). This guards the DAY axis, which sat in its blind spot.
-    #[test]
-    fn a_clear_today_never_licenses_a_claim_about_another_day() {
-        let now = at(2026, 7, 14, 22, 9); // late evening: today's timed events have all passed
-        for line in [
-            schedule_context_line_scoped(None, now, false),
-            schedule_context_line_with_calendar(None, now, &[]),
-        ] {
-            assert!(
-                line.contains("say today is clear"),
-                "today's own emptiness must still be sayable: {line}"
-            );
-            assert!(
-                line.contains("tomorrow"),
-                "the line must name the other-day case explicitly: {line}"
-            );
-            assert!(
-                line.contains("never call another day clear"),
-                "the model is still licensed to call another day clear: {line}"
-            );
-        }
-    }
+    // -- The calendar in the prompt -----------------------------------------
 
-    /// THE OTHER HALF OF THE 2026-10-05 MISS. Scoping the directive stopped the house calling
-    /// tomorrow clear; it still could not SAY what was on it, because the calendar context
-    /// carried today only while the week context had carried today AND tomorrow for months. The
-    /// family asked "Plan for tomorrow." — naming the day is the answer they wanted.
-    #[test]
-    fn the_context_names_tomorrows_real_events() {
-        let dir = tempfile::tempdir().unwrap();
-        let cal = dir.path().join(".casa").join("calendar");
-        std::fs::create_dir_all(&cal).unwrap();
+    /// A house with a linked calendar, as the gateway leaves it: the feed was last confirmed at
+    /// `confirmed`. A time of 00:00 stands for an entry of the whole day.
+    fn house_with_calendar(
+        now: NaiveDateTime,
+        confirmed: NaiveDateTime,
+        events: &[(&str, NaiveDateTime)],
+    ) -> tempfile::TempDir {
+        // A TRUE local->absolute conversion, which is what the gateway's `Date.now()` and
+        // `toISOString()` are. Taking `now` for UTC instead would repeat the mistake this reader
+        // once had, and cancel it out: the test would pass while a real house was blinded by its
+        // own zone offset.
+        let absolute = |t: NaiveDateTime| {
+            let local = Local.from_local_datetime(&t).earliest();
+            local.expect("unambiguous local instant").to_utc()
+        };
+        let events: Vec<_> = events
+            .iter()
+            .map(|(title, start)| {
+                serde_json::json!({
+                    "title": title,
+                    "start": absolute(*start).to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    "allDay": start.time() == NaiveTime::MIN,
+                    "source": "google",
+                })
+            })
+            .collect();
+        let house = tempfile::tempdir().unwrap();
+        write_calendar(
+            house.path(),
+            serde_json::json!({
+                "version": 1,
+                "writtenAt": absolute(now).timestamp_millis(),
+                "feed": "configured",
+                "fetchedAt": absolute(confirmed).timestamp_millis(),
+                "status": "ok",
+                "windowDays": 14,
+                "events": events,
+            }),
+        );
         std::fs::write(
-            dir.path().join(".casa").join("calendar.toml"),
+            house.path().join(".casa/calendar.toml"),
             "[calendar]\nics_url = \"https://example.invalid/private-feed.ics\"\n",
         )
         .unwrap();
-        // Late evening, exactly as on the night this was found: today's timed events have passed.
-        let now = at(2026, 7, 14, 22, 9);
-        let abs = |t: NaiveDateTime| {
-            Local
-                .from_local_datetime(&t)
-                .single()
-                .expect("unambiguous local instant")
-                .to_utc()
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        };
-        let fresh = Local
-            .from_local_datetime(&now)
-            .earliest()
-            .unwrap()
-            .timestamp_millis();
-        let today_done = abs(at(2026, 7, 14, 17, 0)); // already passed
-        let tomorrow_pickup = abs(at(2026, 7, 15, 17, 0));
-        std::fs::write(
-            cal.join("synced-events.json"),
-            format!(
-                r#"{{"version":1,"feed":"configured","fetchedAt":{fresh},"events":[
-                   {{"title":"Old thing","start":"{today_done}","allDay":false,"source":"google"}},
-                   {{"title":"Jury service","start":"{tomorrow_pickup}","allDay":true,"source":"google"}},
-                   {{"title":"Pick up Elliot","start":"{tomorrow_pickup}","allDay":false,"source":"google"}}]}}"#
-            ),
-        )
-        .unwrap();
+        house
+    }
 
-        let line = fetch_schedule_context_line(dir.path(), now);
-        assert!(
-            line.contains("Jury service"),
-            "tomorrow's events are not named: {line}"
-        );
-        assert!(
-            line.contains("Pick up Elliot"),
-            "tomorrow's events are not named: {line}"
-        );
-        // And the day is never described as clear while those sit on it.
-        assert!(
-            !line.contains("NOTHING on the calendar tomorrow"),
-            "a day holding two events was reported as empty: {line}"
-        );
-        // Today's passed event is still not resurrected — the today filter is unchanged.
-        assert!(
-            !line.contains("Old thing"),
-            "a finished event came back: {line}"
-        );
+    fn write_calendar(house: &Path, snapshot: serde_json::Value) {
+        let dir = house.join(".casa").join("calendar");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("synced-events.json"), snapshot.to_string()).unwrap();
+    }
 
-        // CONTROL: an empty tomorrow, from a confirmed feed, may be called clear.
-        std::fs::write(
-            cal.join("synced-events.json"),
-            format!(r#"{{"version":1,"feed":"configured","fetchedAt":{fresh},"events":[]}}"#),
-        )
-        .unwrap();
-        assert!(
-            fetch_schedule_context_line(dir.path(), now)
-                .contains("NOTHING on the calendar tomorrow"),
-            "a genuinely empty tomorrow should be sayable"
-        );
+    /// The line about one day in what the prompt says about the calendar.
+    fn calendar_line(house: &Path, now: NaiveDateTime, message: &str, day: &str) -> String {
+        let said = fetch_schedule_context_line(house, now, message);
+        let line = said.lines().find(|l| l.contains(day));
+        line.unwrap_or_else(|| panic!("nothing about {day}: {said}"))
+            .to_string()
     }
 
     #[test]
-    fn an_external_feed_forbids_claiming_the_day_is_clear() {
-        let now = at(2026, 7, 14, 15, 0);
+    fn ground_schedule_context_line_states_the_truth() {
+        let house = house_with_plans(&[("2026-W29", PLAN)]);
+        let line = |now, day| calendar_line(house.path(), now, "hi!", day);
+        // Tue at 15:00 → names the real upcoming event.
+        let with = line(at(2026, 7, 14, 15, 0), "today, Tuesday Jul 14");
+        assert!(with.contains("PT check-in"), "{with}");
+        // The plan's appointment of tomorrow is there as well.
+        let tomorrow = line(at(2026, 7, 15, 15, 0), "tomorrow, Thursday Jul 16");
+        assert!(tomorrow.contains("Dentist"), "{tomorrow}");
+        // A spent day (asked Thu 20:00, after the 09:00 dentist) → clear.
+        let spent = line(at(2026, 7, 16, 20, 0), "today, Thursday Jul 16");
+        assert!(spent.contains("NOTHING"), "{spent}");
+        // Whatever is on, inventing more of it is forbidden.
+        let said = fetch_schedule_context_line(house.path(), at(2026, 7, 14, 15, 0), "hi!");
+        assert!(said.contains("NOT invent any other meeting"), "{said}");
+    }
 
-        // No feed: the plan IS the calendar, so "clear" is honest and stays.
-        let authoritative = schedule_context_line_scoped(None, now, false);
-        assert!(
-            authoritative.contains("NOTHING on the calendar"),
-            "without a feed the strict truth line must stay: {authoritative}"
+    /// On 2026-10-05 at 22:09 somebody asked "Plan for tomorrow." and heard "Calendar's clear
+    /// otherwise", while tomorrow held jury service, an early school release and a pickup. The
+    /// house had looked at what was left of TODAY, and had been told to call that clear.
+    #[test]
+    fn a_clear_today_says_nothing_about_another_day() {
+        let now = at(2026, 10, 5, 22, 9);
+        let house = house_with_calendar(
+            now,
+            now,
+            &[
+                ("Old thing", at(2026, 10, 5, 17, 0)),
+                ("Jury service", at(2026, 10, 6, 0, 0)),
+                ("Pick up Elliot", at(2026, 10, 6, 17, 0)),
+            ],
         );
-        assert!(authoritative.contains("say today is clear"));
-
-        // A feed exists and the plan is empty: we cannot see the family's day.
-        let hedged = schedule_context_line_scoped(None, now, true);
+        let line = |day| calendar_line(house.path(), now, "Plan for tomorrow.", day);
+        let today = line("today, Monday Oct 5");
+        assert!(today.contains("you may say this day is clear"), "{today}");
+        let tomorrow = line("tomorrow, Tuesday Oct 6");
         assert!(
-            !hedged.contains("say today is clear"),
-            "the model was still licensed to claim a clear day: {hedged}"
+            tomorrow.contains("Jury service; Pick up Elliot (5:00pm)"),
+            "{tomorrow}"
         );
+        let said = fetch_schedule_context_line(house.path(), now, "Plan for tomorrow.");
+        assert!(!said.contains("Old thing"), "{said}");
         assert!(
-            !hedged.contains("NOTHING on the calendar"),
-            "the absence was still asserted as fact: {hedged}"
-        );
-        assert!(
-            hedged.contains("NOT visible to you here"),
-            "the hedge must say WHY it cannot know: {hedged}"
-        );
-        assert!(
-            hedged.contains("do NOT invent") || hedged.contains("NOT invent an event"),
-            "hedging must not license invention either: {hedged}"
+            said.contains("NOTHING about any other day") && said.contains("never call it clear"),
+            "{said}"
         );
     }
 
-    /// THE FOLLOW-ON FAILURE (2026-08-20). With the hedge in place the house stopped lying —
-    /// and started saying "Can't see your linked calendar from here, so anything there will not
-    /// show up." Honest, and useless: the family linked a calendar precisely so the house would
-    /// know what is on it. The Google feed is fetched by the GATEWAY and kept in memory, so this
-    /// process genuinely could not see an event. It can now: the gateway writes the merged list
-    /// to `.casa/calendar/synced-events.json` and this reads it.
+    /// "Do we have anything on Friday?" was answered with "I don't have Friday's entries in front
+    /// of me", although the house had them.
     #[test]
-    fn a_fresh_snapshot_replaces_the_hedge_with_the_real_calendar() {
-        let dir = tempfile::tempdir().unwrap();
-        let cal = dir.path().join(".casa").join("calendar");
-        std::fs::create_dir_all(&cal).unwrap();
-        // The feed IS configured — this is the exact house that got the hedge.
-        std::fs::write(
-            dir.path().join(".casa").join("calendar.toml"),
-            "[calendar]\nics_url = \"https://example.invalid/private-feed.ics\"\n",
-        )
-        .unwrap();
+    fn the_days_they_ask_about_are_in_the_prompt() {
+        let now = at(2026, 12, 16, 9, 0);
+        let house = house_with_calendar(
+            now,
+            now,
+            &[
+                ("Parents meeting at school", at(2026, 12, 18, 17, 0)),
+                ("Concert", at(2026, 12, 23, 20, 0)),
+            ],
+        );
+        let line = |message: &str, day: &str| calendar_line(house.path(), now, message, day);
+        let friday = line("do we have anything on Friday?", "- Friday Dec 18");
+        assert!(friday.contains("Parents meeting at school (5:00pm)"));
+        let saturday = line("are we free on Saturday?", "- Saturday Dec 19");
+        assert!(saturday.contains("NOTHING"), "{saturday}");
+        assert!(line("how does the week look?", "Friday Dec 18").contains("Parents meeting"));
+        assert!(line("what's on next week?", "Wednesday Dec 23").contains("Concert"));
+        // The calendar that is written down ends after two weeks. Beyond, nothing is known.
+        let later = fetch_schedule_context_line(
+            house.path(),
+            at(2026, 12, 30, 9, 0),
+            "what's on next week?",
+        );
+        assert!(later.contains("NOT visible to you here"), "{later}");
+    }
+
+    /// On 2026-08-18 the house said "Calendar's clear — nothing on the books" while a school
+    /// pickup sat in the linked calendar, which it could not see. An empty list only means a free
+    /// day when it is the whole list.
+    #[test]
+    fn a_calendar_that_cannot_be_seen_is_never_called_clear() {
         let now = at(2026, 7, 14, 15, 0);
-        // A TRUE local->absolute conversion, which is what the gateway's `Date.now()` is.
-        // Writing `now.and_utc().timestamp_millis()` here instead would reproduce the exact
-        // confusion this file had in production and CANCEL IT OUT on both sides — the test
-        // would pass while a live house was blinded by its own zone offset. That is what
-        // happened, and only the live-house probe caught it.
-        let local_ms = |t: NaiveDateTime| {
-            Local
-                .from_local_datetime(&t)
-                .earliest()
-                .expect("unambiguous local instant")
-                .timestamp_millis()
+        let today = |house: &Path| calendar_line(house, now, "hi!", "today,");
+
+        // No calendar is linked: the plan is all there is, and an empty one means a free day.
+        let without = tempfile::tempdir().unwrap();
+        assert!(today(without.path()).contains("you may say this day is clear"));
+
+        // Seen, and confirmed just now.
+        let pickup = [("Pick up the kids", at(2026, 7, 14, 17, 0))];
+        let house = house_with_calendar(now, now, &pickup);
+        let line = today(house.path());
+        assert!(line.contains("Pick up the kids (5:00pm)."), "{line}");
+        let empty = house_with_calendar(now, now, &[]);
+        assert!(today(empty.path()).contains("you may say this day is clear"));
+
+        // Confirmed two hours ago. What it has is really on the calendar: the kitchen screen
+        // still shows it. But there may be more by now.
+        let earlier = now - chrono::Duration::hours(2);
+        let house = house_with_calendar(now, earlier, &pickup);
+        let line = today(house.path());
+        assert!(line.contains("Pick up the kids (5:00pm)"), "{line}");
+        assert!(line.contains("There may be more"), "{line}");
+        let hedges = |house: &Path, why: &str| {
+            let line = today(house);
+            assert!(
+                line.contains("NOT visible to you here") && line.contains("never call this day"),
+                "{why}: {line}"
+            );
         };
-        let confirmed = local_ms(now);
-        // Rendered exactly as the gateway renders them — `new Date(x).toISOString()`, i.e. UTC
-        // with a `Z` — from LOCAL instants, so this fixture cannot drift into a shape
-        // production never writes (and so it passes in any timezone the suite runs in).
-        let iso = |t: NaiveDateTime| {
-            Local
-                .from_local_datetime(&t)
-                .single()
-                .expect("unambiguous local instant")
-                .to_utc()
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        };
-        let later = iso(at(2026, 7, 14, 17, 0));
-        let earlier = iso(at(2026, 7, 14, 9, 0));
-        let tomorrow = iso(at(2026, 7, 15, 9, 0));
+        let empty = house_with_calendar(now, earlier, &[]);
+        hedges(empty.path(), "empty, and confirmed two hours ago");
 
-        // Nothing on disk yet → still blind, still hedging. This is the control: without it,
-        // the assertions below could pass on a reader that always claims to see.
-        assert_eq!(calendar_snapshot_view(dir.path(), now), CalendarView::Blind);
-        assert!(fetch_schedule_context_line(dir.path(), now).contains("NOT visible to you here"));
-
-        // The gateway's snapshot: a school pickup later today, one already past, one tomorrow.
-        std::fs::write(
-            cal.join("synced-events.json"),
-            format!(
-                r#"{{"version":1,"writtenAt":{confirmed},"feed":"configured","fetchedAt":{confirmed},
-                    "status":"ok","windowDays":14,"events":[
-                    {{"title":"Pick up the kids","start":"{later}","end":"{later}","allDay":false,"source":"google"}},
-                    {{"title":"Dentist","start":"{earlier}","end":"{earlier}","allDay":false,"source":"google"}},
-                    {{"title":"Sports day","start":"{tomorrow}","end":"{tomorrow}","allDay":true,"source":"family"}}]}}"#
-            ),
-        )
-        .unwrap();
-
-        let view = calendar_snapshot_view(dir.path(), now);
-        let CalendarView::Visible { titles, confirmed } = view else {
-            panic!("a fresh snapshot was not trusted: {view:?}");
-        };
-        assert!(
-            confirmed,
-            "a snapshot stamped just now did not read as confirmed"
+        let house = house_with_calendar(now, now, &[]);
+        let file = house.path().join(".casa/calendar/synced-events.json");
+        write_calendar(
+            house.path(),
+            serde_json::json!({"feed": "configured", "fetchedAt": null, "events": []}),
         );
-        // Today's REMAINING event only: the 9am dentist has passed, sports day is tomorrow.
-        assert_eq!(titles, vec!["Pick up the kids (5:00pm)".to_string()]);
-
-        let line = fetch_schedule_context_line(dir.path(), now);
-        assert!(line.contains("Pick up the kids"), "{line}");
-        assert!(
-            !line.contains("NOT visible to you here"),
-            "still hedging while holding the answer: {line}"
-        );
-        assert!(
-            line.contains("COMPLETE"),
-            "the model was not told the list is the whole calendar: {line}"
-        );
-        assert!(
-            line.contains("do NOT tell the family you cannot see their calendar"),
-            "nothing stops the old sentence being said anyway: {line}"
-        );
+        hedges(house.path(), "never confirmed");
+        std::fs::write(&file, "{ not json").unwrap();
+        hedges(house.path(), "unreadable");
+        std::fs::remove_file(&file).unwrap();
+        hedges(house.path(), "not written yet");
     }
 
     #[test]
-    fn a_stale_or_unreadable_snapshot_goes_back_to_hedging() {
-        let dir = tempfile::tempdir().unwrap();
-        let cal = dir.path().join(".casa").join("calendar");
-        std::fs::create_dir_all(&cal).unwrap();
-        std::fs::write(
-            dir.path().join(".casa").join("calendar.toml"),
-            "[calendar]\nics_url = \"https://example.invalid/private-feed.ics\"\n",
-        )
-        .unwrap();
+    fn the_familys_own_entries_are_complete_when_no_calendar_is_linked() {
         let now = at(2026, 7, 14, 15, 0);
-
-        // Confirmed two hours ago: the gateway has missed ~24 polls, so the family may well
-        // have added something since. Trusting it would be the same overconfidence in a new
-        // place — an empty list from a source that has stopped reporting is not evidence.
-        let local_ms = |t: NaiveDateTime| {
-            Local
-                .from_local_datetime(&t)
-                .earliest()
-                .expect("unambiguous local instant")
-                .timestamp_millis()
-        };
-        let stale = local_ms(now - chrono::Duration::hours(2));
-        let pickup = {
-            Local
-                .from_local_datetime(&at(2026, 7, 14, 17, 0))
-                .single()
-                .expect("unambiguous local instant")
-                .to_utc()
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        };
-        let write = |fetched: String| {
-            std::fs::write(
-                cal.join("synced-events.json"),
-                format!(
-                    r#"{{"version":1,"feed":"configured","fetchedAt":{fetched},"events":[
-                       {{"title":"Pick up the kids","start":"{pickup}","allDay":false,"source":"google"}}]}}"#
-                ),
-            )
-            .unwrap();
-        };
-        // STALE BUT HOLDING AN EVENT. The kiosk keeps showing a last-good calendar of any age
-        // ("a blip never empties"), so an engine that went silent here would have the Week view
-        // naming this pickup while Otto said he could not see the calendar. An event that was on
-        // the calendar an hour ago was really on it: say it, and mark the feed unconfirmed.
-        write(stale.to_string());
-        let view = calendar_snapshot_view(dir.path(), now);
-        assert!(
-            matches!(&view, CalendarView::Visible { titles, confirmed: false } if titles.len() == 1),
-            "a stale snapshot dropped an event the kiosk is still showing: {view:?}"
+        let swim = Local.from_local_datetime(&at(2026, 7, 14, 18, 0)).unwrap();
+        let house = tempfile::tempdir().unwrap();
+        let swim = serde_json::json!({"title": "Swimming", "start": swim.to_rfc3339()});
+        write_calendar(
+            house.path(),
+            serde_json::json!({"feed": "none", "fetchedAt": null, "events": [swim]}),
         );
-        let line = fetch_schedule_context_line(dir.path(), now);
-        assert!(line.contains("Pick up the kids"), "{line}");
-        assert!(!line.contains("NOT visible to you here"), "{line}");
-
-        // STALE AND EMPTY is the case that must still hedge: an empty answer from a source that
-        // has stopped reporting is not evidence of a free day. That is the original bug.
-        std::fs::write(
-            cal.join("synced-events.json"),
-            format!(r#"{{"version":1,"feed":"configured","fetchedAt":{stale},"events":[]}}"#),
-        )
-        .unwrap();
-        assert!(
-            fetch_schedule_context_line(dir.path(), now).contains("NOT visible to you here"),
-            "an empty stale calendar was reported as a clear day"
-        );
-
-        // No stamp at all, and a corrupt file: unconfirmed and blind respectively, no panic.
-        write("null".to_string());
-        assert!(matches!(
-            calendar_snapshot_view(dir.path(), now),
-            CalendarView::Visible {
-                confirmed: false,
-                ..
-            }
-        ));
-        std::fs::write(cal.join("synced-events.json"), "{ not json").unwrap();
-        assert_eq!(calendar_snapshot_view(dir.path(), now), CalendarView::Blind);
-
-        // FRESH is the control — same file, current stamp, and the feed reads as confirmed.
-        write(local_ms(now).to_string());
-        assert!(matches!(
-            calendar_snapshot_view(dir.path(), now),
-            CalendarView::Visible { ref titles, confirmed: true } if titles.len() == 1
-        ));
-    }
-
-    #[test]
-    fn with_no_feed_the_family_own_entries_need_no_freshness() {
-        // The other half of the invisibility: with no Google feed, the family's quick-adds ARE
-        // the whole calendar — and were equally unreadable here. They are complete when written,
-        // so an old stamp must not blind us to them.
-        let dir = tempfile::tempdir().unwrap();
-        let cal = dir.path().join(".casa").join("calendar");
-        std::fs::create_dir_all(&cal).unwrap();
-        let now = at(2026, 7, 14, 15, 0);
-        let swim = {
-            Local
-                .from_local_datetime(&at(2026, 7, 14, 18, 0))
-                .single()
-                .expect("unambiguous local instant")
-                .to_utc()
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        };
-        std::fs::write(
-            cal.join("synced-events.json"),
-            format!(
-                r#"{{"version":1,"feed":"none","fetchedAt":null,"events":[
-                   {{"title":"Swimming","start":"{swim}","allDay":false,"source":"family"}}]}}"#
-            ),
-        )
-        .unwrap();
-        let CalendarView::Visible { titles, confirmed } = calendar_snapshot_view(dir.path(), now)
-        else {
-            panic!("a feed-less snapshot was treated as blind");
-        };
-        assert!(
-            confirmed,
-            "with no feed there is nothing to have gone stale"
-        );
-        assert_eq!(titles, vec!["Swimming (6:00pm)".to_string()]);
-        let line = fetch_schedule_context_line(dir.path(), now);
-        assert!(line.contains("Swimming"), "{line}");
-        assert!(!line.contains("NOT visible to you here"), "{line}");
+        let line = |day| calendar_line(house.path(), now, "hi!", day);
+        assert!(line("today,").contains("Swimming (6:00pm)."));
+        assert!(line("tomorrow,").contains("you may say this day is clear"));
     }
 
     #[test]
     fn a_commitment_in_both_the_plan_and_the_calendar_is_said_once() {
-        const PLAN_PICKUP: &str = "\
-# 2026-W29 Family Plan
-
-**Week of Monday 2026-07-13 to Sunday 2026-07-19**
-
-## 3. Calendar
-
-| Day | Time | Event | Source |
-|-----|------|-------|--------|
-| Tue 07-14 | 17:00 | Pick up the kids | Otto |
-";
         let now = at(2026, 7, 14, 15, 0);
-        let doc = PlanDoc::parse("2026-W29", PLAN_PICKUP);
-        let line = schedule_context_line_with_calendar(
-            Some(&doc),
-            now,
-            &["Pick up the kids (5:00pm)".to_string()],
-        );
-        assert_eq!(
-            line.matches("Pick up the kids").count(),
-            1,
-            "the same commitment was listed twice: {line}"
-        );
+        let pickup = [("Pick up the kids", at(2026, 7, 14, 17, 0))];
+        let house = house_with_calendar(now, now, &pickup);
+        std::fs::create_dir_all(house.path().join("plans")).unwrap();
+        std::fs::write(
+            house.path().join("plans/2026-W29-family-plan.md"),
+            "# Plan\n\n**Week of Monday 2026-07-13 to Sunday 2026-07-19**\n\n## 3. Calendar\n\n\
+             | Day | Time | Event | Source |\n|-----|------|-------|--------|\n\
+             | Tue 07-14 | 17:00 | Pick up the kids | Otto |\n\
+             | Tue 07-14 | 19:30 | PT check-in | Otto |\n",
+        )
+        .unwrap();
+        let line = calendar_line(house.path(), now, "hi!", "today,");
+        assert_eq!(line.matches("Pick up the kids").count(), 1, "{line}");
+        assert!(line.contains("PT check-in"), "{line}");
     }
 
     #[test]
@@ -5426,34 +5336,6 @@ mod tests {
         )
         .unwrap();
         assert!(external_calendar_configured(dir.path()));
-    }
-
-    #[test]
-    fn ground_schedule_context_line_states_the_truth() {
-        let doc = PlanDoc::parse("2026-W29", PLAN);
-        // Tue at 15:00 → names the real upcoming event, forbids invention.
-        let with = schedule_context_line(Some(&doc), at(2026, 7, 14, 15, 0));
-        assert!(
-            with.contains("PT check-in"),
-            "should name the real event:\n{with}"
-        );
-        assert!(
-            with.to_lowercase().contains("do not invent") || with.to_lowercase().contains("do not"),
-            "{with}"
-        );
-        // No plan at all → explicit empty-calendar truth.
-        let none = schedule_context_line(None, at(2026, 7, 14, 15, 0));
-        assert!(
-            none.to_lowercase().contains("nothing on the calendar"),
-            "{none}"
-        );
-        assert!(none.to_lowercase().contains("do not invent"), "{none}");
-        // A spent day (asked Thu 20:00, after the 09:00 dentist) → clear.
-        let spent = schedule_context_line(Some(&doc), at(2026, 7, 16, 20, 0));
-        assert!(
-            spent.to_lowercase().contains("nothing on the calendar"),
-            "{spent}"
-        );
     }
 
     // --- Rule 6: no dangling-promise deferral tail (task owner-pin-engine) ---
@@ -7265,52 +7147,4 @@ label = "Fallback Member"
     }
 
     // -----------------------------------------------------------------------
-}
-
-#[cfg(test)]
-mod live_house_probe {
-    /// Does the probe recognise THIS household's real configuration? Skips loudly rather than
-    /// passing vacuously when the live tree is not present (CI, a fresh clone, another machine).
-    #[test]
-    fn the_live_house_is_recognised_as_having_an_external_feed() {
-        let root = std::path::Path::new("/Users/lp698/Projects/weekly_planner");
-        if !root.join(".casa/calendar.toml").exists() {
-            eprintln!("SKIP: no live .casa/calendar.toml here — nothing to recognise");
-            return;
-        }
-        assert!(
-            super::external_calendar_configured(root),
-            "the live house syncs a Google calendar but the probe did not see it — the hedge would \
-             not engage and 'the calendar is clear' would ship again"
-        );
-    }
-
-    /// The other half of the same live check: this house's calendar must be READABLE from here,
-    /// not merely known to exist. Same skip rule, so it is inert anywhere but this box.
-    ///
-    /// Recognising the feed is what turned the lie into a hedge; reading it is what turns the
-    /// hedge into an answer. On 2026-08-20 the family asked "tell me what's in for today" and got
-    /// "Can't see your linked calendar from here" while `Theo pickup Oliver/Elliot` sat in that
-    /// calendar for 5pm the same day.
-    #[test]
-    fn the_live_house_can_actually_read_its_calendar() {
-        let root = std::path::Path::new("/Users/lp698/Projects/weekly_planner");
-        if !root.join(".casa/calendar/synced-events.json").exists() {
-            eprintln!("SKIP: no live calendar snapshot here — the gateway writes it on sync");
-            return;
-        }
-        let now = chrono::Local::now().naive_local();
-        let view = super::calendar_snapshot_view(root, now);
-        assert!(
-            matches!(view, super::CalendarView::Visible { .. }),
-            "the live snapshot exists but is not trusted ({view:?}) — the family would still be \
-             told the calendar cannot be seen from here"
-        );
-        // And the always-on context line must NOT carry the sentence the family read.
-        let line = super::fetch_schedule_context_line(root, now);
-        assert!(
-            !line.contains("NOT visible to you here"),
-            "the compose prompt still tells the model it cannot see the calendar: {line}"
-        );
-    }
 }

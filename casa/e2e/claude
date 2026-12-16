@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stands in for Claude. It keeps what it was told, runs every line of its task that begins with
-# "RUN:", and finishes the task the way the house asks its helpers to. In a chat it says what the test
-# wrote down for it.
+# "RUN:", and finishes the task the way the house asks its helpers to, after as many seconds as the
+# test wants it to take. In a chat it says what the test wrote down for it.
 case "$*" in *--version*) echo "0.0.0 (a stand-in)"; exit ;; esac
 told="$E2E/told/${WG_TASK_ID:-chat}.$$"
 cat > "$told"
@@ -16,6 +16,7 @@ if [ -f "$E2E/no-claude" ]; then # holds what Claude says when nobody gets throu
 fi
 {
   sed -n 's/^RUN: *//p' "$told" | while read -r line; do bash -c "$line" "$E2E" < /dev/null; done
+  if [ -f "$E2E/takes" ]; then sleep "$(cat "$E2E/takes")"; fi
   mkdir -p plans && echo "made by $WG_TASK_ID" > "plans/$WG_TASK_ID.md"
   wg artifact "$WG_TASK_ID" "plans/$WG_TASK_ID.md"
   wg log "$WG_TASK_ID" "wrote plans/$WG_TASK_ID.md"

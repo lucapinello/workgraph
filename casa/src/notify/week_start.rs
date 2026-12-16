@@ -561,8 +561,7 @@ fn shape_of(content: &str) -> PlanShape {
 // `.draft` half-file, a persona's review / scratch notes — used to live here as
 // `is_aux_role_stem`. THIS lane learned the rule first (task week-start-engine)
 // while every OTHER engine lane read through a glob that had never heard of it
-// (task sidecar-is-not): `current_plan()` would hand back a `-nora-review.md` as
-// the plan of record. The rule now has ONE definition, in
+// (task sidecar-is-not), and a `-nora-review.md` came back as the plan of record. The rule now has ONE definition, in
 // `family_plan::{is_aux_role_stem, is_week_plan_candidate_stem}`, pinned to the
 // gateway's by tests/fixtures/plan_file_candidates.json. A second copy here is
 // precisely the drift that opened the gap, so there is no twin.

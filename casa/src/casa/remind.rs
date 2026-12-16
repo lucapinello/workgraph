@@ -244,7 +244,7 @@ pub fn run_remind(
     now_override: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    use crate::notify::reminder::{self, AdHocStore, FirePolicy, FiredLog, Reminder};
+    use crate::notify::reminder::{self, AdHocStore, FirePolicy, FiredLog};
     use worksgood::agency::TelegramBindingMap;
 
     let root = project_root(workgraph_dir);
@@ -374,12 +374,10 @@ pub fn run_remind(
         return Ok(());
     }
 
-    // Gather the reminder set: current-week plan rows + ad-hoc store.
+    // Gather the reminder set: the plans' rows + ad-hoc store.
     let plans = family_plan::load_plans(&root);
-    let current = family_plan::current_plan(&plans, now.date());
-    let mut reminders: Vec<Reminder> = current
-        .map(|p| reminder::reminders_from_plan(p, &members, &owner_map))
-        .unwrap_or_default();
+    let this_week = family_plan::plan_for(&plans, now.date());
+    let mut reminders = reminder::reminders_from_plans(&plans, &members, &owner_map, now);
     let store = AdHocStore::load(&AdHocStore::path(&root));
     reminders.extend(store.reminders.iter().cloned());
     reminders.sort_by_key(|r| r.due);
@@ -407,7 +405,7 @@ pub fn run_remind(
                 .collect();
             println!("{}", serde_json::to_string_pretty(&rows)?);
         } else if reminders.is_empty() {
-            println!("No reminders in the current plan or ad-hoc store.");
+            println!("No reminders in the plans or ad-hoc store.");
         } else {
             println!("Reminders ({} total):", reminders.len());
             for r in &reminders {
@@ -488,7 +486,7 @@ pub fn run_remind(
                 workgraph_dir,
                 &root,
                 now,
-                current,
+                this_week,
                 &members,
                 &owner_map,
                 &bindings,
@@ -560,7 +558,7 @@ pub fn run_remind(
         workgraph_dir,
         &root,
         now,
-        current,
+        this_week,
         &members,
         &owner_map,
         &bindings,

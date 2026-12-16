@@ -1,0 +1,39 @@
+"""What somebody hears who writes to a helper."""
+import datetime
+import json
+
+from house import ADA, BEN, GROUP, SAM, HouseTest
+
+
+class Chat(HouseTest):
+    def setUp(self):
+        super().setUp()
+        self.plan(datetime.datetime.now() - datetime.timedelta(days=7), "Trip to Rome")
+        self.open_the_house("listen")
+
+    def claude_will_say(self, text):
+        (self.dir / "claude-says").write_text(json.dumps(text))
+
+    def test_a_week_without_a_plan(self):
+        self.claude_will_say("Nobody has made a plan for this week yet.")
+        self.telegram.writes(SAM, ADA, "are we free tonight, and what's for dinner?")
+        self.until("Ada answers", lambda: self.telegram.to(SAM))
+        [told] = self.told("chat")
+        self.assertIn("NO PLAN", told)
+        self.assertNotIn("Rome", told, "that was last week")
+
+        self.telegram.writes(SAM, ADA, "add lemons to the shopping list")
+        this_week = self.root / f".casa/shopping/{datetime.date.today():%G-W%V}.json"
+        self.until("this week has a list", this_week.exists)
+        self.assertIn("lemons", this_week.read_text())
+
+    def test_a_piece_of_work(self):
+        self.claude_will_say("Let me see.\nTASK_CREATE: find a cake for Saturday")
+        (self.dir / "takes").write_text("25")
+        self.telegram.writes(SAM, BEN, "can you find us a cake for Saturday?")
+        heard = lambda: [m.text for m in self.telegram.to(SAM)]
+        self.until("it is done", lambda: "Done!" in heard()[-1] if heard() else False, 120)
+        _, started, done = heard()
+        self.assertIn("on it 🍳", started)
+        self.assertEqual(done, "Done! Find a cake for Saturday ✅")
+        self.assertEqual(self.telegram.to(GROUP), [])

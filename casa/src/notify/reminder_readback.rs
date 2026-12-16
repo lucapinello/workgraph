@@ -515,8 +515,8 @@ pub fn grounding_block(
 // The one impure entry point: merge what is on disk, answer, write nothing
 // ---------------------------------------------------------------------------
 
-/// Every reminder the engine knows about under `root`, as of `now`: the current
-/// weekly plan's reminder rows plus the persisted ad-hoc list — exactly the two
+/// Every reminder the engine knows about under `root`, as of `now`: the weekly
+/// plans' reminder rows plus the persisted ad-hoc list — exactly the two
 /// sources `wg telegram remind --list` merges, so the lane and the operator view
 /// can never disagree. Best-effort; a missing plan or store simply contributes
 /// nothing. Reads only.
@@ -530,9 +530,7 @@ pub fn load_all(
     use super::reminder::{self, AdHocStore};
 
     let plans = family_plan::load_plans(root);
-    let mut reminders: Vec<Reminder> = family_plan::current_plan(&plans, now.date())
-        .map(|p| reminder::reminders_from_plan(p, members, owners))
-        .unwrap_or_default();
+    let mut reminders = reminder::reminders_from_plans(&plans, members, owners, now);
     reminders.extend(AdHocStore::load(&AdHocStore::path(root)).reminders);
     reminders.sort_by_key(|r| r.due);
     reminders

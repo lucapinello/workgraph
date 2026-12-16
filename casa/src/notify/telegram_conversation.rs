@@ -42,7 +42,7 @@
 //!   send channel.
 
 use crate::graph::HouseholdTask;
-use crate::house::{House, questions};
+use crate::house::{House, again, questions};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -2087,18 +2087,20 @@ fn build_compose_prompt_at(
     // corrections blocks below — #26 date-anchor and #28 anti-fabrication
     // both landed, one binding.)
     let root = project_root_of(workgraph_dir);
-    prompt.push_str(&grounding::fetch_schedule_context_line(&root, now));
+    prompt.push_str(&grounding::fetch_schedule_context_line(
+        &root,
+        now,
+        human_message,
+    ));
     prompt.push('\n');
 
     // GROUNDING (rule 1): a question/read-shaped ask about plans/calendar/meals
     // /schedule gets the REAL week model injected, so the answer is grounded on
     // turn one instead of a stall. This is the read-side twin of the fast lane's
-    // edit-shaped classifier. Best-effort — a missing plan just omits the block.
-    if grounding::is_read_shaped(human_message) {
-        if let Some(block) = grounding::fetch_scoped(&root, now, human_message) {
-            prompt.push_str(&block);
-            prompt.push('\n');
-        }
+    // edit-shaped classifier. Every message hears it when there is no plan.
+    if let Some(block) = grounding::fetch_scoped(&root, now, human_message) {
+        prompt.push_str(&block);
+        prompt.push('\n');
     }
 
     // WEEK CONTEXT (task week-grounding-engine): the gateway's parsed Dinners
@@ -2586,7 +2588,9 @@ async fn deliver_reply(
 /// a family-voice status line ([`lifecycle::answer_status`]). `None` when they
 /// have no such tasks — the caller then falls back to an ordinary chat turn.
 fn answer_status_from_graph(workgraph_dir: &Path, requester: &str) -> Option<String> {
-    let graph = crate::parser::load_graph(workgraph_dir.join("graph.jsonl")).ok()?;
+    let house = House::new(workgraph_dir).ok()?;
+    let graph = house.graph().ok()?;
+    let given_up = again::given_up(&house).unwrap_or_default();
     let states: Vec<lifecycle::TaskState> = graph
         .tasks()
         .filter(|t| {
@@ -2594,7 +2598,7 @@ fn answer_status_from_graph(workgraph_dir: &Path, requester: &str) -> Option<Str
                 .map(|o| o.requester.eq_ignore_ascii_case(requester))
                 .unwrap_or(false)
         })
-        .map(lifecycle::TaskState::from_task)
+        .map(|t| lifecycle::TaskState::from_task(t, given_up.contains(&t.id)))
         .collect();
     lifecycle::answer_status(&states)
 }
@@ -7972,7 +7976,7 @@ domains = ["calendar", "coordination", "shopping"]
         // told the day is clear and forbidden from inventing one. This is the
         // root-cause fix: the calendar is in the context for EVERY message shape.
         assert!(
-            plain.to_lowercase().contains("nothing on the calendar")
+            plain.contains("today, Wednesday Jul 15: NOTHING")
                 && plain.to_lowercase().contains("do not invent"),
             "small talk missing the anti-fabrication calendar-truth line:\n{plain}"
         );
