@@ -1,4 +1,6 @@
 """The program that keeps a house running."""
+import json
+
 from house import HouseTest
 
 
@@ -43,6 +45,27 @@ class Keeper(HouseTest):
             self.kill(pid)
         self.assertFalse(self.is_up())
         self.until("it is back after a crash", self.is_up)
+
+    def test_what_ended_long_ago_leaves_the_task_list(self):
+        keeper = self.open_the_house()
+        old, new = self.add("Say hello"), self.add("Say goodbye")
+        self.until_done(old, new)
+        keeper.terminate()
+        keeper.wait()
+        self.casa("engine", "stop")
+
+        list = self.root / ".wg/graph.jsonl"
+        rows = [json.loads(row) for row in list.read_text().splitlines()]
+        for row in rows:
+            if row.get("id") == old:
+                row["completed_at"] = "2026-01-01T09:00:00Z"
+        list.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        yesterday = {**self.state("keeper"), "tidied": "2026-01-08"}
+        (self.root / ".wg/casa/keeper.json").write_text(json.dumps(yesterday))
+
+        self.open_the_house()
+        self.until("it is gone", lambda: not self.task(old))
+        self.assertEqual(self.status(new), "done")
 
     def test_a_mistake_in_the_jobs_is_said_right_away(self):
         (self.root / "jobs.toml").write_text("job = [{ id = 'x' }]\n")

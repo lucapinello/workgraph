@@ -34,6 +34,12 @@ They have not seen your work, so the details must stand on their own. With `--af
 
 Leave `--choice` out when the answer is in their own words. The answer goes to whichever task waits for the question with `--after`. Ask only what you can neither find out nor decide yourself.
 
+**To remind somebody** at some later time, in private:
+
+    casa-wg telegram remind --add "remind me on Monday 2027-01-04 at 20:00 to <do what>" --recipient <person>
+
+That is one reminder. For one that repeats, add each of them, and say until when they reach.
+
 **Do not write to the family in any other way** unless your work says so.
 
 **What somebody said to you in a chat of their own** is in your memory so that you can act on it. Don't pass it on to anybody else: that is theirs to tell.

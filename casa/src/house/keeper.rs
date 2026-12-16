@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Result, anyhow, bail, ensure};
-use chrono::{DateTime, Duration, Local, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use worksgood::graph::Status;
 
@@ -36,6 +36,9 @@ pub struct Heartbeat {
     /// Messages the owner has not received yet.
     #[serde(default)]
     pub unsent: Vec<String>,
+    /// The day on which the task list was last cleared.
+    #[serde(default)]
+    pub tidied: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +225,8 @@ pub fn tick(
         tasks::adopt(house).and(tasks::carry_on(house)),
         now,
     );
+    let tidied = tidy(house, &mut beat, local.date_naive());
+    beat.note("clearing the task list", tidied, now);
     let broken = again::tick(house, now).map(|news| beat.unsent.extend(news));
     beat.note("trying again", broken, now);
     let jobs = jobs.and_then(|jobs| jobs::tick(house, &jobs, &local, &mut beat.unsent));
@@ -265,6 +270,16 @@ fn remind(house: &House) -> Result<()> {
         print!("{said}");
     }
     eprint!("{errors}");
+    Ok(())
+}
+
+/// Once a day, take what ended a week ago off the task list. Not sooner: people still ask about it, and
+/// what went wrong may be waiting for its next attempt. WG lets no task do this, so it is no regular job.
+fn tidy(house: &House, beat: &mut Heartbeat, today: NaiveDate) -> Result<()> {
+    if beat.tidied != Some(today) {
+        house.wg(&["gc", "--include-done", "--older", "7d"])?;
+        beat.tidied = Some(today);
+    }
     Ok(())
 }
 
