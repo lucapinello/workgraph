@@ -3799,9 +3799,9 @@ struct SpannedSentence {
     end: usize,
 }
 
-/// Split `draft` into sentences carrying their byte spans. Terminators (`.!?;` and
-/// newlines) stay INSIDE the span they close, so replacing a span yields clean
-/// prose. Leading whitespace is excluded from the span. Em dashes are NOT
+/// Split `draft` into sentences carrying their byte spans. Terminators (`.!?;`) stay
+/// INSIDE the span they close, so replacing a span yields clean prose. White space around
+/// a sentence, line breaks too, is not part of its span. Em dashes are NOT
 /// terminators: "enjoy that frittata tomorrow — perfect for lunch" is ONE claim,
 /// and splitting it would hide the slot half from the day half.
 fn split_sentences_with_spans(draft: &str) -> Vec<SpannedSentence> {
@@ -3831,14 +3831,14 @@ fn split_sentences_with_spans(draft: &str) -> Vec<SpannedSentence> {
                 end = chars[j].0 + chars[j].1.len_utf8();
                 j += 1;
             }
-            let raw = &draft[start..end];
+            let raw = draft[start..end].trim_end();
             let norm = normalize(raw);
             if !norm.is_empty() {
                 out.push(SpannedSentence {
                     norm,
                     asks: raw.contains('?'),
                     start,
-                    end,
+                    end: start + raw.len(),
                 });
             }
             seg_start = None;
@@ -3881,13 +3881,20 @@ fn weekday_full_name(wd: Weekday) -> &'static str {
 
 /// The dish's identifying words: normalised tokens of ≥4 chars that are not
 /// generic prep/filler. ONE of these in a sentence identifies the dish, because
-/// families use shorthand ("that frittata") and never the table's full phrase.
+/// families use shorthand ("that frittata") and never the table's full phrase. What
+/// comes with the dish doesn't name it: the garlic of "Pasta e ceci with rosemary and
+/// garlic" is in half of all cooking advice.
 fn dish_content_tokens(dish: &str) -> Vec<String> {
-    normalize(dish)
-        .split(' ')
-        .filter(|w| w.len() >= 4 && !DISH_FILLER_WORDS.contains(w))
-        .map(|w| w.to_string())
-        .collect()
+    let words = |part: &str| -> Vec<String> {
+        let norm = normalize(part);
+        let words = norm.split(' ');
+        let telling = words.filter(|w| w.len() >= 4 && !DISH_FILLER_WORDS.contains(w));
+        telling.map(str::to_string).collect()
+    };
+    let comes_with = [",", " with ", " over ", " on "];
+    let name = comes_with.iter().filter_map(|cut| dish.find(cut)).min();
+    let own = words(&dish[..name.unwrap_or(dish.len())]);
+    if own.is_empty() { words(dish) } else { own }
 }
 
 /// Does the normalised `sentence` name this dish (by any identifying word)? The
@@ -6693,6 +6700,23 @@ label = "Fallback Member"
     /// frittata tomorrow … for lunch" while the plan holds it SUNDAY at DINNER.
     /// The claim moved BOTH day and slot; the guard names the truthful placement
     /// and leaves the rest of the reply — greeting, sign-off emoji — untouched.
+    /// Bruno's advice on chickpeas, "in a rocket salad for lunch tomorrow", became "Saturday's dinner
+    /// is …", because the dinner has such a salad beside it.
+    #[test]
+    fn what_comes_with_a_dish_does_not_name_it() {
+        let dish = "Wild mushroom risotto, with a pear, rocket and parmesan salad";
+        let mut wc = parse_week_context(&c004_week_context());
+        wc.by_day.insert("saturday".to_string(), dish.to_string());
+        let advice = "Toss them into a rocket and parmesan salad for lunch tomorrow.";
+        assert_eq!(misplaced_week_claims(advice, &wc), vec![]);
+        let draft = "Roast them.\n\nThat risotto tomorrow will be great!\n\nOr mash them.";
+        let fixed = week_placement_rewrite(draft, &misplaced_week_claims(draft, &wc));
+        assert_eq!(
+            fixed,
+            format!("Roast them.\n\nSaturday's dinner is {dish}.\n\nOr mash them.")
+        );
+    }
+
     #[test]
     fn misplaced_claim_moving_day_and_slot_is_rewritten_to_the_truth() {
         let wc = parse_week_context(&c004_week_context());
