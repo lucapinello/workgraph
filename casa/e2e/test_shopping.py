@@ -52,6 +52,11 @@ class Shopping(HouseTest):
         [told] = self.told("chat")
         self.assertIn("Lemons", told)
 
+        self.website.crossed_off["Lemons"] = False
+        self.website.refuses = True
+        self.telegram.sends(SAM, BEN, photo=b"another one")
+        self.until("Ben admits it", lambda: self.heard("couldn't change the shopping list"))
+
     def test_a_voice_message(self):
         self.website.hears = "add oat milk to the shopping list"
         self.open_the_house("listen")

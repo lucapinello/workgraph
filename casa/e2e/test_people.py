@@ -1,5 +1,5 @@
 """Questions to somebody in the family, and what happens with the answers."""
-from house import GROUP, KIM, SAM, HouseTest
+from house import BEN, GROUP, KIM, SAM, HouseTest
 
 
 class Questions(HouseTest):
@@ -74,3 +74,15 @@ class Questions(HouseTest):
         says = lambda: self.casa("keeper", "status").stdout
         self.until("the keeper says so", lambda: "has not joined the house on Telegram" in says())
         self.assertEqual(self.telegram.to(KIM) + self.telegram.to(GROUP), [])
+
+    def test_somebody_known_only_by_their_at_name(self):
+        known = self.root / ".wg/agency/bindings/telegram.yaml"
+        people = known.read_text().replace(f"'{KIM}'", "kim_l")
+        known.write_text(people.replace("confirmed: false", "confirmed: true"))
+        (self.dir / "claude-says").write_text('"Hello Kim!"')
+        self.add("Kim, are you in?", "--assign", "Kim")
+        self.a_round_later()
+        self.assertEqual(self.telegram.sent, [], "a bot can't write to a name")
+        self.telegram.writes(KIM, BEN, "good morning", at_name="Kim_L")
+        asked = lambda: [m for m in self.telegram.to(KIM) if "are you in" in m.text]
+        self.until("Kim gets the question", asked)

@@ -63,9 +63,11 @@ class Telegram:
         """What was sent to this person or group, oldest first."""
         return [m for m in self.sent if m.chat == chat]
 
-    def writes(self, person, bot, text):
+    def writes(self, person, bot, text, at_name=None):
         """Somebody writes to one of the helpers."""
-        self._deliver(bot, message={"message_id": self._next(), "text": text, **self._from(person)})
+        said = {"message_id": self._next(), "text": text, **self._from(person)}
+        said["from"]["username"] = at_name
+        self._deliver(bot, message=said)
 
     def sends(self, person, bot, **what):
         """Somebody sends a picture (photo=b"...") or a voice message (voice=b"...")."""

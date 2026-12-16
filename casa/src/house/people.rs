@@ -4,10 +4,14 @@
 //! question that only they can answer. Those go to that person's own chat, never to the family
 //! group.
 
+use std::path::Path;
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use worksgood::agency::{Agent, TelegramBinding, TelegramBindingMap};
+use worksgood::agency::{
+    Agent, TelegramBinding, TelegramBindingMap, is_numeric_id, normalize_identity,
+};
 
 use super::House;
 use super::household::Household;
@@ -66,6 +70,23 @@ pub fn assigned(house: &House, agent: &str) -> Result<Option<TelegramBinding>> {
     Ok(people
         .into_iter()
         .find(|p| p.agent_id == agent && p.confirmed))
+}
+
+/// Somebody whom the house knows only by their @name has written, so now it knows their number.
+///
+/// Telegram lets a bot write first only to a number. A name can also change hands, a number cannot.
+pub fn learn_number(wg: &Path, number: &str, name: &str) -> Result<()> {
+    let agency = wg.join("agency");
+    let mut people = TelegramBindingMap::load(&agency)?;
+    let name = normalize_identity(name);
+    if is_numeric_id(&name) || people.find_by_user(number).is_some() {
+        return Ok(());
+    }
+    if let Some(person) = people.bindings.iter_mut().find(|p| p.telegram_user == name) {
+        person.telegram_user = number.into();
+        people.save(&agency)?;
+    }
+    Ok(())
 }
 
 /// How the person can respond.

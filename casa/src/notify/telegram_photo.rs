@@ -520,6 +520,10 @@ pub fn plan_shopping_actions(
 // I/O seams: gateway, downloader, composer
 // ---------------------------------------------------------------------------
 
+/// What the family hears when the list did not take everything that the reply says about it.
+const NOT_ALL_DONE: &str =
+    "\n\nI couldn't change the shopping list just now, though. Please have a look at it.";
+
 /// The shopping surface the kiosk uses, abstracted so the turn handler applies
 /// list changes through the SAME endpoints (never a direct file write). The
 /// production impl is [`HttpShoppingGateway`]; tests supply a fake.
@@ -812,6 +816,7 @@ pub async fn run_photo_shopping_turn(
     let verdict = parse_vision_verdict(&raw);
     let list = gateway.list().await.unwrap_or(list);
     let actions = plan_shopping_actions(&verdict, &list);
+    let mut all_done = true;
     for action in &actions {
         let res = match action {
             ShoppingAction::CrossOff { key, .. } => gateway.toggle(key, true).await,
@@ -819,8 +824,9 @@ pub async fn run_photo_shopping_turn(
             ShoppingAction::Add { text } => gateway.add(text).await,
         };
         // A single mutation failing should not abort the others or the reply —
-        // the family still gets the answer; log-free bail is avoided.
+        // the family still gets the answer, and hears that the list is not as it says.
         if let Err(e) = res {
+            all_done = false;
             eprintln!(
                 "photo-to-shopping: a list update did not apply: {}",
                 super::telegram::redact_bot_token(&format!("{e:#}"))
@@ -828,11 +834,14 @@ pub async fn run_photo_shopping_turn(
         }
     }
 
-    let reply_text = if verdict.reply_text.is_empty() {
+    let mut reply_text = if verdict.reply_text.is_empty() {
         raw.trim().to_string()
     } else {
         verdict.reply_text
     };
+    if !all_done {
+        reply_text.push_str(NOT_ALL_DONE);
+    }
     // Photo replies bypass telegram_conversation's finalizer and go straight to
     // BotReplySink. Guard the model copy here so every caller receives exactly
     // the family-safe text that may be delivered.

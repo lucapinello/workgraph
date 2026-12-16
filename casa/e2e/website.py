@@ -10,6 +10,7 @@ class Website:
     def __init__(self, root):
         self.crossed_off = {"Lemons": False, "Milk": True}  # each thing on the list
         self.hears = ""  # what it makes of a voice message
+        self.refuses = False  # any change of the list
         self._changes = 0
         (root / ".casa").mkdir(exist_ok=True)
         (root / ".casa/auth-confirm.secret").write_text("only this house knows")
@@ -45,7 +46,7 @@ class Website:
             return 200, {"ok": True, "text": self.hears}
         if path != "/shopping.json":
             change = json.loads(body)
-            if change["weekToken"] != self._changes:
+            if self.refuses or change["weekToken"] != self._changes:
                 return 400, {"ok": False, "error": "That list changed."}
             self._changes += 1
             if path == "/shopping/add":

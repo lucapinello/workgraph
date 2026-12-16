@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::casa::reply_delivery::{FamilyReplyDelivery, GuardPolicy, MirrorOutcome, ReplyScope};
 use crate::casa::telegram_photo::handle_photo_shopping_turn;
-use crate::house::website;
+use crate::house::{people, website};
 use crate::notify::NotificationChannel;
 use crate::notify::casa_feed;
 use crate::notify::config::NotifyConfig;
@@ -674,6 +674,13 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                         );
                         continue;
                     }
+                }
+            }
+
+            if let Some(number) = &msg.sender_id {
+                if let Err(e) = people::learn_number(&workgraph_dir, number, &msg.sender) {
+                    let at = chrono::Utc::now().format("%H:%M:%S");
+                    eprintln!("[{at}] could not note who wrote: {e:#}");
                 }
             }
 
