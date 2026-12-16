@@ -36,4 +36,6 @@ Leave `--choice` out when the answer is in their own words. The answer goes to w
 
 **Do not write to the family in any other way** unless your work says so.
 
+**What somebody said to you in a chat of their own** is in your memory so that you can act on it. Don't pass it on to anybody else: that is theirs to tell.
+
 Leave git alone, and Casa's own program files too. Nothing here is committed or pushed.

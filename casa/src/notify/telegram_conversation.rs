@@ -1986,6 +1986,7 @@ fn build_compose_prompt_at(
         shopping,
     } = forwarded;
     let summary = read_session_summary(workgraph_dir, session_ref);
+    let on_the_website = said_on_the_website(workgraph_dir, session_ref, writer, human_message);
     let said = said_before(workgraph_dir, session_ref, human_message, now);
 
     let mut prompt = String::new();
@@ -2000,6 +2001,12 @@ fn build_compose_prompt_at(
                 "You are '{agent_id}', a warm, helpful member of the family team.\n\n"
             ));
         }
+    }
+    if !on_the_website.is_empty() {
+        let lines = on_the_website.join("\n");
+        prompt.push_str(&format!(
+            "What {writer} and you said on the home's website:\n{lines}\n\n"
+        ));
     }
     if !said.is_empty() {
         prompt.push_str("Recent conversation:\n");
@@ -2201,13 +2208,7 @@ fn said_before(
     const LINES: usize = 8;
     let inbox = chat::read_inbox_ref(workgraph_dir, session_ref).unwrap_or_default();
     let outbox = chat::read_outbox_since_ref(workgraph_dir, session_ref, 0).unwrap_or_default();
-    // The message is written down before it is answered. A second attempt adds something to it
-    // (`parity::retry_message`).
-    let is_this = |m: &&chat::ChatMessage| {
-        let text = m.content.trim();
-        !text.is_empty() && human_message.trim().starts_with(text)
-    };
-    let this = inbox.iter().rfind(is_this).map(|m| m.request_id.as_str());
+    let this = turn_of(&inbox, human_message);
     let here = this.and_then(private_chat);
     let line = |m: &chat::ChatMessage, by_us: bool| {
         let when = chrono::DateTime::parse_from_rfc3339(&m.timestamp).ok()?;
@@ -2229,6 +2230,19 @@ fn said_before(
     said.split_off(said.len().saturating_sub(LINES))
 }
 
+/// The turn with which `human_message` came in. It is written down before it is answered, and a second
+/// attempt adds something to it (`parity::retry_message`).
+fn turn_of<'a>(inbox: &'a [chat::ChatMessage], human_message: &str) -> Option<&'a str> {
+    let is_this = |m: &&chat::ChatMessage| {
+        let text = m.content.trim();
+        !text.is_empty() && human_message.trim().starts_with(text)
+    };
+    inbox
+        .iter()
+        .rfind(is_this)
+        .map(|turn| turn.request_id.as_str())
+}
+
 /// The Telegram chat of one person with a helper in which a turn took place, if it did in one. Its id is
 /// `tg-<chat>-<message>-<sender>`, and the id of a group starts with a minus.
 fn private_chat(request_id: &str) -> Option<&str> {
@@ -2239,12 +2253,49 @@ fn private_chat(request_id: &str) -> Option<&str> {
 /// Read a bound persona's `session-summary.md` (its voice + role), trimmed;
 /// `None` when absent or empty. Public so the photo-to-shopping vision turn can
 /// ground its reply in the same persona summary the text composer uses.
+///
+/// Without what single persons said to it on the website ([`said_on_the_website`]).
 pub fn read_session_summary(workgraph_dir: &Path, session_ref: &str) -> Option<String> {
+    let (summary, _) = summary_and_chats(workgraph_dir, session_ref)?;
+    Some(summary.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn summary_and_chats(workgraph_dir: &Path, session_ref: &str) -> Option<(String, String)> {
+    const CHATS: [&str; 2] = [
+        "<!-- household:recent-chats -->",
+        "<!-- /household:recent-chats -->",
+    ];
     let chat_dir = chat::chat_dir_for_ref(workgraph_dir, session_ref);
-    std::fs::read_to_string(chat_dir.join("session-summary.md"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let whole = std::fs::read_to_string(chat_dir.join("session-summary.md")).ok()?;
+    let Some((before, rest)) = whole.split_once(CHATS[0]) else {
+        return Some((whole, String::new()));
+    };
+    let (chats, after) = rest.split_once(CHATS[1]).unwrap_or((rest, ""));
+    Some((format!("{}{after}", before.trim_end()), chats.to_string()))
+}
+
+/// What `writer` and this helper last said to each other on the website, if `human_message` is from
+/// their own chat with it on Telegram: nobody else is to see it. The website writes it into the helper's
+/// summary (`sessionMemory.mjs`): `- <day> — <name>: "<what they wrote>" → "<the answer>"`.
+fn said_on_the_website(
+    workgraph_dir: &Path,
+    session_ref: &str,
+    writer: &str,
+    human_message: &str,
+) -> Vec<String> {
+    let inbox = chat::read_inbox_ref(workgraph_dir, session_ref).unwrap_or_default();
+    let private = turn_of(&inbox, human_message).and_then(private_chat);
+    let chats = summary_and_chats(workgraph_dir, session_ref).map(|(_, chats)| chats);
+    let (Some(_), Some(chats)) = (private, chats) else {
+        return vec![];
+    };
+    let theirs = format!("{writer}: \"");
+    let is_theirs = |line: &&str| {
+        let said = line.strip_prefix("- ").and_then(|l| l.split_once(" — "));
+        said.is_some_and(|(_, said)| said.starts_with(&theirs))
+    };
+    let lines = chats.lines().filter(is_theirs);
+    lines.map(str::to_string).collect()
 }
 
 #[async_trait]
@@ -3452,10 +3503,14 @@ async fn finalize_composed_reply(
     {
         let now = chrono::Local::now().naive_local();
         let root = project_root_of(workgraph_dir);
-        let told = said_before(workgraph_dir, session_ref, human_message, now);
-        let known = told.iter().filter(|line| !line.by_us).fold(
+        let here = said_before(workgraph_dir, session_ref, human_message, now);
+        let here = here.iter().filter(|line| !line.by_us);
+        let writer = &origin.requester;
+        let there = said_on_the_website(workgraph_dir, session_ref, writer, human_message);
+        let there = there.iter().filter_map(|line| line.split(" → ").next());
+        let known = here.map(|line| line.text.as_str()).chain(there).fold(
             grounding::fetch_schedule_grounding(&root, now, human_message),
-            |known, line| known.and_told(&line.text),
+            |known, told| known.and_told(told),
         );
         let unsourced = grounding::find_unsourced_schedule_claims(&reply_text, &known);
         if !unsourced.is_empty() {
@@ -8649,6 +8704,41 @@ domains = ["calendar", "coordination", "shopping"]
         }
         // Who cannot be placed is told nothing private.
         assert!(!prompt("never written down").contains("surprise"));
+    }
+
+    /// The website writes what it hears in its chats into the helper's summary, and all of that used to
+    /// be part of every answer.
+    #[test]
+    fn what_somebody_wrote_on_the_website_is_for_their_own_chat() {
+        let dir = tempdir().unwrap();
+        let wg = dir.path().join(".wg");
+        let uuid = create_session(&wg, SessionKind::Interactive, &[], None).unwrap();
+        let summary = "# Otto\n\nCalm and kind.\n\n<!-- household:recent-chats -->\n## Recent\n\n\
+            - 2026-12-15 — Theo: \"the film is at nine\" → \"Noted\"\n\
+            - 2026-12-16 — Clara: \"a surprise — Theo: \"none\"\" → \"My lips are sealed\"\n\
+            <!-- /household:recent-chats -->\n\nOwns the shopping.\n";
+        let file = chat::chat_dir_for_ref(&wg, &uuid).join("session-summary.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, summary).unwrap();
+        let prompt = |id: &str, writer: &str| {
+            chat::append_inbox_ref(&wg, &uuid, "what's new?", id).unwrap();
+            build_compose_prompt(&wg, &uuid, "otto", writer, "what's new?")
+        };
+
+        let theo = prompt("tg-111-1-111", "Theo");
+        let his = "What Theo and you said on the home's website:\n\
+            - 2026-12-15 — Theo: \"the film is at nine\" → \"Noted\"\n\n";
+        assert!(theo.contains(his), "{theo}");
+        assert!(!theo.contains("surprise"), "{theo}");
+        assert!(prompt("tg-222-1-222", "Clara").contains("My lips are sealed"));
+        for family in ["tg--100222-5-111", "web-request-b3-v1-bb"] {
+            let said = prompt(family, "Theo");
+            assert!(said.contains("Calm and kind."), "{said}");
+            assert!(said.contains("Owns the shopping."), "{said}");
+            for private in ["film", "surprise", "recent-chats"] {
+                assert!(!said.contains(private), "{family}: {said}");
+            }
+        }
     }
 
     #[test]
