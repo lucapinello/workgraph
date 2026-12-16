@@ -15,8 +15,6 @@
 //! moved, and it gets cheaper once `run_listen` goes, taking `run_group_collective` and
 //! `run_group_discussion` with it.
 //!
-//! `run_ask` sits next to these three in that file and is NOT a candidate: it is upstream's.
-//!
 //! This module borrows NOTHING from `commands::telegram` — the compiler said so, by warning
 //! that the two helpers I imported on the strength of a regex match were both unused. So
 //! this slice is fully self-contained: no import back into upstream's file, in either

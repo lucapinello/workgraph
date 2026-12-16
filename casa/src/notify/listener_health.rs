@@ -93,9 +93,10 @@ pub enum PollFailureKind {
     /// Telegram answered and rejected us: a revoked/wrong bot token, or the bot
     /// was removed from the chat. Not a network problem.
     Unauthorized,
-    /// Telegram answered 429 — we are polling too hard, or another listener is
-    /// polling the same bot (a duplicate-listener smell).
+    /// Telegram answered 429: we are polling too hard.
     RateLimited,
+    /// Telegram answered 409: something else is listening with the same bot.
+    SecondListener,
     /// Anything unrecognised. Kept distinct so a new failure mode is visible as
     /// "unclassified" rather than silently mislabelled as a network block.
     Other,
@@ -111,6 +112,13 @@ impl PollFailureKind {
         let e = err.to_lowercase();
 
         // Telegram answered — an application-level rejection, not a network fault.
+        // It says 404 for a token that cannot be one, and 401 for one it does not know.
+        if e.contains("telegram refused: 404") {
+            return Self::Unauthorized;
+        }
+        if e.contains("telegram refused: 409") {
+            return Self::SecondListener;
+        }
         if e.contains("401") || e.contains("unauthorized") || e.contains("bot token") {
             return Self::Unauthorized;
         }
@@ -155,6 +163,7 @@ impl PollFailureKind {
             Self::Timeout => "timeout",
             Self::Unauthorized => "unauthorized",
             Self::RateLimited => "rate-limited",
+            Self::SecondListener => "second-listener",
             Self::Other => "unclassified",
         }
     }
@@ -177,8 +186,9 @@ impl PollFailureKind {
             Self::Unauthorized => {
                 "Telegram rejected the bot token — it was revoked/rotated, or the bot was removed from the chat; re-check notify.toml"
             }
-            Self::RateLimited => {
-                "Telegram is rate-limiting these polls — most often a SECOND listener polling the same bot (check for duplicate `wg telegram listen` processes)"
+            Self::RateLimited => "Telegram is rate-limiting these polls",
+            Self::SecondListener => {
+                "another program is listening with the same bot, and each message reaches only one of the two — check for a second `telegram listen`, here or on another computer"
             }
             Self::Other => "unrecognised poll failure — read the raw error in the listener log",
         }
@@ -250,6 +260,7 @@ impl BotPollHealth {
             Some("timeout") => Some(PollFailureKind::Timeout),
             Some("unauthorized") => Some(PollFailureKind::Unauthorized),
             Some("rate-limited") => Some(PollFailureKind::RateLimited),
+            Some("second-listener") => Some(PollFailureKind::SecondListener),
             Some("unclassified") => Some(PollFailureKind::Other),
             _ => None,
         }

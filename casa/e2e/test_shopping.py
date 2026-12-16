@@ -1,0 +1,59 @@
+"""What the helpers do with the shopping list, which is on the website of the house."""
+import datetime
+import json
+
+from house import ADA, BEN, GROUP, SAM, HouseTest
+from website import Website
+
+
+class Shopping(HouseTest):
+    def setUp(self):
+        super().setUp()
+        self.website = Website(self.root)
+        self.addCleanup(self.website.close)
+        self.env["CASA_GATEWAY_URL"] = self.website.url
+
+    def heard(self, word, chat=SAM):
+        return [m for m in self.telegram.to(chat) if word in m.text.lower()]
+
+    def test_the_note_before_a_market_run(self):
+        there = self.env.pop("CASA_GATEWAY_URL")
+        self.env["CASA_GATEWAY_URL"] = "http://127.0.0.1:1"
+        self.plan(datetime.datetime.now() + datetime.timedelta(minutes=14), "🛒 Market run (Sam)")
+        missing = self.casa("telegram", "remind")
+        self.assertIn("the shopping list could not be read", missing.stderr)
+
+        self.env["CASA_GATEWAY_URL"] = there
+        self.telegram.refuses = (502, "Bad Gateway")
+        self.assertIn("Market run", self.casa("telegram", "remind").stderr)
+        self.telegram.refuses = None
+
+        self.open_the_house()
+        [note] = self.until("Sam gets the note", lambda: self.heard("lemons"), 90)
+        self.assertNotIn("Milk", note.text, "that one is crossed off")
+        self.assertEqual(note.bot, ADA)
+        self.assertEqual(self.casa("telegram", "remind").returncode, 0)
+        self.assertEqual(len(self.telegram.sent), 1, "once")
+
+    def test_a_market_run_for_whoever_has_time(self):
+        self.plan(datetime.datetime.now() + datetime.timedelta(minutes=14), "🛒 Market run")
+        done = self.casa("telegram", "remind")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(self.heard("lemons", GROUP)), 1)
+
+    def test_a_photo(self):
+        says = "The lemons are there. I put eggs on the list.\nSHOPPING_UPDATE: have=[lemons]; need=[eggs]"
+        (self.dir / "claude-says").write_text(json.dumps(says))
+        self.open_the_house("listen")
+        self.telegram.sends(SAM, BEN, photo=b"a picture of the fridge")
+        [answer] = self.until("Ben answers", lambda: self.heard("eggs"))
+        self.assertNotIn("SHOPPING_UPDATE", answer.text)
+        self.assertEqual(self.website.crossed_off, {"Lemons": True, "Milk": True, "eggs": False})
+        [told] = self.told("chat")
+        self.assertIn("Lemons", told)
+
+    def test_a_voice_message(self):
+        self.website.hears = "add oat milk to the shopping list"
+        self.open_the_house("listen")
+        self.telegram.sends(SAM, BEN, voice=b"somebody talking")
+        self.until("Ben answers", lambda: self.heard("oat milk"))

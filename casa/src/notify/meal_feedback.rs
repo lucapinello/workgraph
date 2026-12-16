@@ -27,6 +27,9 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// How the family felt about a dinner, strongest-positive to strongest-negative.
 ///
@@ -164,6 +167,25 @@ pub fn compose_ask(dish: &str) -> String {
         "How was the {dish} tonight? 👍 👎 or just tell me — I'll remember it for next week.",
         dish = speakable_dish(dish)
     )
+}
+
+static NOBODY_COOKS: LazyLock<Regex> = LazyLock::new(|| {
+    let ways = [
+        r"\b(?:dining|eating|eat|going|go|night|dinner)\s+out\b|\brestaurant\b",
+        r"\bout\s+for\s+(?:dinner|supper|food)\b",
+        r"\btake[\s-]?(?:away|out)\b|\border(?:ing)?\s+(?:in|out|food|pizza)\b|\bdelivery\b",
+        r"\bnot?\s+cook(?:ing)?\b|\bnight\s+off\b",
+        // Somebody is out. Not "chicken is out of the freezer".
+        r"(?:\b(?:is|are)|['’](?:s|re))\s+out\s*(?:$|[—–\-,.;:!?)]|\b(?:this|tonight|all|late|until|till|for|at)\b)",
+        r"^\W*(?:out|away)\b",
+    ];
+    Regex::new(&format!("(?i){}", ways.join("|"))).expect("a valid expression")
+});
+
+/// Whether the plan says that nobody cooks that evening. The week page has the same rule in
+/// `isNonCookDish`, where leftovers count too; here they do not, because somebody ate them.
+pub fn nobody_cooks(dish: &str) -> bool {
+    NOBODY_COOKS.is_match(dish)
 }
 
 /// Fold a plan dish name into something that reads inside a sentence: trim, and
@@ -915,6 +937,31 @@ mod tests {
         assert!(!line.to_lowercase().contains("task"));
         assert!(!line.contains("W29"));
         assert!(!line.contains("plans/"));
+    }
+
+    #[test]
+    fn an_evening_without_cooking_is_told_from_one_with() {
+        for out in [
+            "Out — the kitchen gets the night off tonight",
+            "No cooking — Sam's out this evening",
+            "Dining out",
+            "Pizza delivery",
+            "Take-away",
+            "Away until Sunday",
+            "We’re out",
+        ] {
+            assert!(nobody_cooks(out), "{out}");
+        }
+        for dinner in [
+            "Baked trout, potatoes",
+            "Chicken is out of the freezer: curry",
+            "Leftover risotto",
+            "No-cook summer rolls",
+            "Outdoor grill: sausages",
+            "",
+        ] {
+            assert!(!nobody_cooks(dinner), "{dinner}");
+        }
     }
 
     #[test]

@@ -1,0 +1,124 @@
+"""A pretend Telegram on this computer."""
+import json
+import threading
+import time
+from collections import defaultdict, namedtuple
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+Message = namedtuple("Message", "bot chat text markup id")
+
+
+class Telegram:
+    """Remembers what was sent, and delivers what a person types or taps."""
+
+    def __init__(self):
+        self.sent = []
+        self.refuses = None  # (code, reason) while it refuses everything
+        self.refused = 0
+        self._updates = defaultdict(list)
+        self._files = {}
+        self._number = 0
+        self._lock = threading.Lock()
+        telegram = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                if self.path.startswith("/file/"):
+                    return self.answer(telegram._files[self.path.rsplit("/", 1)[1]])
+                size = int(self.headers.get("content-length") or 0)
+                asked = json.loads(self.rfile.read(size) or "{}")
+                _, bot, method = self.path.split("/")
+                if telegram.refuses:
+                    telegram.refused += 1
+                    code, reason = telegram.refuses
+                    answer = {"ok": False, "error_code": code, "description": reason}
+                else:
+                    answer = telegram._answer(bot[len("bot"):].split(":")[0], method, asked)
+                    answer = {"ok": True, "result": answer}
+                self.answer(json.dumps(answer).encode())
+
+            do_GET = do_POST
+
+            def answer(self, answer):
+                try:
+                    self.send_response(200)
+                    self.send_header("content-length", str(len(answer)))
+                    self.end_headers()
+                    self.wfile.write(answer)
+                except BrokenPipeError:
+                    pass  # whoever asked has gone
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_port}"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+    def to(self, chat):
+        """What was sent to this person or group, oldest first."""
+        return [m for m in self.sent if m.chat == chat]
+
+    def writes(self, person, bot, text):
+        """Somebody writes to one of the helpers."""
+        self._deliver(bot, message={"message_id": self._next(), "text": text, **self._from(person)})
+
+    def sends(self, person, bot, **what):
+        """Somebody sends a picture (photo=b"...") or a voice message (voice=b"...")."""
+        [(kind, data)] = what.items()
+        number = self._next()
+        self._files[str(number)] = data
+        file = {"file_id": str(number), "file_size": len(data)}
+        file = [{**file, "width": 90, "height": 90}] if kind == "photo" else {**file, "duration": 2}
+        self._deliver(bot, message={"message_id": number, kind: file, **self._from(person)})
+
+    def types(self, message, text):
+        """The person who got `message` answers it."""
+        said = {"message_id": self._next(), "text": text, **self._from(message.chat)}
+        said["reply_to_message"] = {"message_id": message.id, "chat": said["chat"]}
+        self._deliver(message.bot, message=said)
+
+    def taps(self, message, label):
+        """The person who got `message` taps the button with this label."""
+        buttons = [b for row in message.markup["inline_keyboard"] for b in row]
+        [choice] = [b["callback_data"] for b in buttons if b["text"] == label]
+        tapped = {"id": str(self._next()), "data": choice, **self._from(message.chat)}
+        tapped["message"] = {"message_id": message.id, "date": 0, "chat": tapped.pop("chat")}
+        self._deliver(message.bot, callback_query=tapped)
+
+    @staticmethod
+    def _from(person):
+        sender = {"id": int(person), "is_bot": False, "first_name": "Somebody"}
+        chat = {"id": int(person), "type": "private"}
+        return {"date": int(time.time()), "from": sender, "chat": chat}
+
+    def _next(self):
+        with self._lock:
+            self._number += 1
+            return self._number
+
+    def _deliver(self, bot, **update):
+        self._updates[bot].append({"update_id": self._next(), **update})
+
+    def _answer(self, bot, method, asked):
+        if method == "getUpdates":
+            for _ in range(20):
+                new = [u for u in self._updates[bot] if u["update_id"] >= asked.get("offset", 0)]
+                if new:
+                    return new
+                time.sleep(0.1)
+            return []
+        if method in ("sendMessage", "editMessageText"):
+            number = self._next()
+            chat = str(asked["chat_id"])
+            self.sent.append(Message(bot, chat, asked["text"], asked.get("reply_markup"), number))
+            return {"message_id": number}
+        if method == "getFile":
+            return {"file_path": asked["file_id"]}
+        if method == "getMe":
+            return {"id": int(bot), "is_bot": True, "username": f"bot{bot}"}
+        return True

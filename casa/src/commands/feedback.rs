@@ -143,6 +143,21 @@ fn run_ask_with(
         _ => dish_for(&root, day),
     };
     let dish_str = dish.clone().unwrap_or_default();
+    let none = if dish_str.is_empty() {
+        Some("the plan has no dinner tonight")
+    } else if meal_feedback::nobody_cooks(&dish_str) {
+        Some("nobody cooks tonight")
+    } else {
+        None
+    };
+    if let Some(reason) = none.filter(|_| !force) {
+        if json {
+            println!("{}", serde_json::json!({ "sent": false, "reason": reason }));
+        } else {
+            println!("(no ask — {reason})");
+        }
+        return Ok(());
+    }
 
     // The nag gate — unless the operator forces it.
     let ask_log = meal_feedback::ask_log_path_for(&root);

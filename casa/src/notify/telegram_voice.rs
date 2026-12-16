@@ -31,6 +31,8 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
+use crate::house::website;
+
 // ---------------------------------------------------------------------------
 // Voice parsing
 // ---------------------------------------------------------------------------
@@ -250,12 +252,6 @@ pub trait TranscribeGateway: Send + Sync {
     ) -> Result<serde_json::Value>;
 }
 
-/// The gateway base URL (`CASA_GATEWAY_URL`, default the fixed kiosk port),
-/// shared with the photo pipeline. No trailing slash.
-pub fn gateway_base_url() -> String {
-    super::telegram_photo::gateway_base_url()
-}
-
 /// The recognition language to pass to the gateway. Read from `CASA_VOICE_LANG`
 /// (the listener's configurable seam — the household's `kiosk.voiceLang` isn't
 /// parsed listener-side); empty when unset, in which case the gateway applies
@@ -282,9 +278,9 @@ impl HttpTranscribeGateway {
         }
     }
 
-    /// Build from the `CASA_GATEWAY_URL` env (or the default port).
+    /// The gateway of this house.
     pub fn from_env() -> Self {
-        Self::new(gateway_base_url())
+        Self::new(website::url())
     }
 }
 
@@ -300,15 +296,17 @@ impl TranscribeGateway for HttpTranscribeGateway {
         if !lang.is_empty() {
             url.push_str(&format!("?lang={}", urlencode(lang)));
         }
-        let resp = self
-            .client
-            .post(&url)
+        let resp = website::signed(self.client.post(&url))
             .header(reqwest::header::CONTENT_TYPE, mime_type)
             .body(audio.to_vec())
             .send()
             .await
             .context("POST /conversation/transcribe failed")?;
-        // The endpoint answers a JSON body on every status (200 ok, 200/4xx for
+        // Not let in is no verdict about the recording.
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            anyhow::bail!("the website of this house did not let the engine in");
+        }
+        // The endpoint answers a JSON body on every other status (200 ok, 200/4xx for
         // honest reasons, 502 for a configured-but-failed engine); parse it
         // regardless of code and let `classify_transcribe_response` decide.
         let json: serde_json::Value = resp

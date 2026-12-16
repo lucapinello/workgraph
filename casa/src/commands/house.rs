@@ -108,8 +108,10 @@ fn parse_choice(text: &str) -> TaskChoice {
 }
 
 fn print_jobs(house: &House, jobs: &Jobs, as_json: bool) -> Result<()> {
-    let list = jobs::list(house, jobs, &Local::now())?;
+    let mut list = jobs::list(house, jobs, &Local::now())?;
     if as_json {
+        // For Casa's screens, which report every job that does not run as a fault.
+        list.retain(|job| job["off"] != true);
         println!("{}", serde_json::to_string_pretty(&list)?);
         return Ok(());
     }
@@ -122,7 +124,9 @@ fn print_jobs(house: &House, jobs: &Jobs, as_json: bool) -> Result<()> {
         } else {
             days.join(", ")
         };
-        let state = if job["paused"] == true {
+        let state = if job["off"] == true {
+            "switched off in household.toml".into()
+        } else if job["paused"] == true {
             "on hold".into()
         } else {
             text("last_run")

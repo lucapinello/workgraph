@@ -72,22 +72,6 @@ fn main() -> Result<()> {
                     Err(e) => Err(e),
                 }
             }
-            TelegramCommands::Poll { timeout, chat_id } => {
-                commands::telegram::run_poll(chat_id.as_deref(), timeout)
-            }
-            TelegramCommands::Ask {
-                message,
-                timeout,
-                interval,
-                chat_id,
-                task_id,
-            } => commands::telegram::run_ask(
-                &message,
-                chat_id.as_deref(),
-                timeout,
-                interval,
-                task_id.as_deref(),
-            ),
             TelegramCommands::ListBots => commands::telegram::run_list_bots(cli.json),
             TelegramCommands::Standup { chat_id, dry_run } => {
                 commands::telegram::run_standup(&workgraph_dir, chat_id.as_deref(), dry_run)

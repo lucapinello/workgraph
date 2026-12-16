@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Stands in for Claude. It keeps what it was told, runs every line of its task that begins with
+# "RUN:", and finishes the task the way the house asks its helpers to. In a chat it says what the test
+# wrote down for it.
+case "$*" in *--version*) echo "0.0.0 (a stand-in)"; exit ;; esac
+told="$E2E/told/${WG_TASK_ID:-chat}.$$"
+cat > "$told"
+if [ -z "$WG_TASK_ID" ]; then echo "{\"result\":$(cat "$E2E/claude-says")}"; exit; fi
+{ echo "arguments: $*"; echo "folder: $PWD"; env | grep -E '^(CASA|CLAUDE|WG)_' | sort; } > "$told.how"
+
+say() { echo "{\"type\":\"$1\",\"session_id\":\"made-up-$$\",$2}"; }
+say system '"subtype":"init","model":"made-up","tools":["Bash"]'
+if [ -f "$E2E/no-claude" ]; then # holds what Claude says when nobody gets through to it
+  say result "\"subtype\":\"success\",\"is_error\":true,\"num_turns\":1,\"result\":\"$(cat "$E2E/no-claude")\""
+  exit 1
+fi
+{
+  sed -n 's/^RUN: *//p' "$told" | while read -r line; do bash -c "$line" "$E2E" < /dev/null; done
+  mkdir -p plans && echo "made by $WG_TASK_ID" > "plans/$WG_TASK_ID.md"
+  wg artifact "$WG_TASK_ID" "plans/$WG_TASK_ID.md"
+  wg log "$WG_TASK_ID" "wrote plans/$WG_TASK_ID.md"
+  wg done "$WG_TASK_ID"
+} >> "$told.how" 2>&1
+say result '"subtype":"success","is_error":false,"num_turns":2,"result":"done"'

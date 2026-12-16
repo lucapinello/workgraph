@@ -16,6 +16,7 @@ pub mod keeper;
 pub mod people;
 pub mod questions;
 pub mod tasks;
+pub mod website;
 pub mod wording;
 
 use std::collections::HashSet;
@@ -118,6 +119,9 @@ pub fn settings(wg: &Path) -> Result<Config> {
 /// somebody's home. A sign-in stored in `.wg/config.toml` has to be handed on too, because WG does
 /// not read that file any more (see [`engine`]).
 ///
+/// Claude runs in its safe mode. Otherwise every helper gets what the owner set up for themselves,
+/// such as their mail and their files, and reads the notes for developers in the code folder.
+///
 /// # Safety
 /// It changes the environment, so it must run before the process starts a second thread.
 pub unsafe fn settle_in(wg: &Path) {
@@ -154,6 +158,7 @@ pub unsafe fn settle_in(wg: &Path) {
     // SAFETY: the caller promises that no other thread is running.
     unsafe {
         std::env::set_var("PATH", path);
+        std::env::set_var("CLAUDE_CODE_SAFE_MODE", "1");
         if let Some(sign_in) = sign_in {
             std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", sign_in);
         }
@@ -351,6 +356,7 @@ mod tests {
         assert!(held.is_some());
         assert!(lock(&path, false).unwrap().is_none());
         drop(held);
-        assert!(lock(&path, false).unwrap().is_some());
+        // It may take a moment: a program that another test is just starting has a copy of it.
+        assert!(lock(&path, true).unwrap().is_some());
     }
 }

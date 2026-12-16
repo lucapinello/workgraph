@@ -35,12 +35,14 @@
 //! caller. The `file_id` itself is opaque and safe to log.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
 use super::IncomingMessage;
 use super::grounding::{self, FamilyVoiceRoster};
+use crate::house::website;
 
 // ---------------------------------------------------------------------------
 // Photo parsing
@@ -546,22 +548,15 @@ pub trait VisionComposer: Send + Sync {
     async fn compose_vision(&self, prompt: &str, image_paths: &[PathBuf]) -> Result<String>;
 }
 
-/// The gateway base URL (`CASA_GATEWAY_URL`, default the fixed kiosk port). No
-/// trailing slash.
-pub fn gateway_base_url() -> String {
-    std::env::var("CASA_GATEWAY_URL")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:7788".to_string())
-}
-
 /// Production [`ShoppingGateway`] over HTTP against the casa gateway.
 pub struct HttpShoppingGateway {
     client: reqwest::Client,
     base_url: String,
     /// `back` window (0 = current week) — matches the kiosk's default.
     back: i64,
+    /// Which state of the list we know. The gateway takes a change only from somebody who knows the list
+    /// as it is, and says with every answer what it is now.
+    week_token: Mutex<serde_json::Value>,
 }
 
 impl HttpShoppingGateway {
@@ -570,70 +565,64 @@ impl HttpShoppingGateway {
             client: reqwest::Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             back: 0,
+            week_token: Mutex::default(),
         }
     }
 
-    /// Build from the `CASA_GATEWAY_URL` env (or the default port).
+    /// The gateway of this house.
     pub fn from_env() -> Self {
-        Self::new(gateway_base_url())
+        Self::new(website::url())
+    }
+
+    /// The list as the gateway tells it, with its stores.
+    pub async fn whole_list(&self) -> Result<serde_json::Value> {
+        let url = format!("{}/shopping.json?back={}", self.base_url, self.back);
+        let resp = website::signed(self.client.get(&url))
+            .send()
+            .await
+            .context("GET /shopping.json failed")?;
+        self.answer(resp).await
+    }
+
+    async fn change(&self, how: &str, mut change: serde_json::Value) -> Result<()> {
+        change["back"] = self.back.into();
+        change["weekToken"] = self.week_token.lock().unwrap().clone();
+        let url = format!("{}/shopping/{how}", self.base_url);
+        let resp = website::signed(self.client.post(&url))
+            .json(&change)
+            .send()
+            .await
+            .with_context(|| format!("POST /shopping/{how} failed"))?;
+        self.answer(resp).await.map(drop)
+    }
+
+    async fn answer(&self, resp: reqwest::Response) -> Result<serde_json::Value> {
+        let status = resp.status();
+        let json: serde_json::Value = resp.json().await.unwrap_or_default();
+        if !status.is_success() || json["ok"] == false {
+            let why = json["error"].as_str().unwrap_or("unknown");
+            anyhow::bail!("shopping endpoint returned not-ok ({status}): {why}");
+        }
+        *self.week_token.lock().unwrap() = json["weekToken"].clone();
+        Ok(json)
     }
 }
 
 #[async_trait]
 impl ShoppingGateway for HttpShoppingGateway {
     async fn list(&self) -> Result<Vec<ShoppingItem>> {
-        let url = format!("{}/shopping.json?back={}", self.base_url, self.back);
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("GET /shopping.json failed")?;
-        let json: serde_json::Value = resp
-            .json()
-            .await
-            .context("failed to parse /shopping.json")?;
-        Ok(parse_shopping_json(&json))
+        Ok(parse_shopping_json(&self.whole_list().await?))
     }
 
     async fn toggle(&self, key: &str, checked: bool) -> Result<()> {
-        let url = format!("{}/shopping/toggle", self.base_url);
-        let body = serde_json::json!({ "back": self.back, "key": key, "checked": checked });
-        let resp = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .context("POST /shopping/toggle failed")?;
-        ensure_ok(resp).await
+        let change = serde_json::json!({ "key": key, "checked": checked });
+        self.change("toggle", change).await
     }
 
     async fn add(&self, text: &str) -> Result<()> {
-        let url = format!("{}/shopping/add", self.base_url);
-        let body = serde_json::json!({ "back": self.back, "text": text });
-        let resp = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
+        self.change("add", serde_json::json!({ "text": text }))
             .await
-            .context("POST /shopping/add failed")?;
-        ensure_ok(resp).await
     }
-}
-
-async fn ensure_ok(resp: reqwest::Response) -> Result<()> {
-    let status = resp.status();
-    let json: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-    if !status.is_success() || json.get("ok") == Some(&serde_json::Value::Bool(false)) {
-        let err = json
-            .get("error")
-            .and_then(|e| e.as_str())
-            .unwrap_or("unknown");
-        anyhow::bail!("shopping endpoint returned not-ok ({status}): {err}");
-    }
-    Ok(())
 }
 
 /// Parse `GET /shopping.json`'s `{ ok, groups:[{ items:[{key,text,checked}] }] }`
@@ -819,8 +808,9 @@ pub async fn run_photo_shopping_turn(
     }
     let raw = raw?;
 
-    // 4. Parse + plan + apply.
+    // 4. Parse + plan + apply, on the list as it is now: looking at the photo took a while.
     let verdict = parse_vision_verdict(&raw);
+    let list = gateway.list().await.unwrap_or(list);
     let actions = plan_shopping_actions(&verdict, &list);
     for action in &actions {
         let res = match action {

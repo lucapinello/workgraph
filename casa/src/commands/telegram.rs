@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::casa::reply_delivery::{FamilyReplyDelivery, GuardPolicy, MirrorOutcome, ReplyScope};
 use crate::casa::telegram_photo::handle_photo_shopping_turn;
+use crate::house::website;
 use crate::notify::NotificationChannel;
 use crate::notify::casa_feed;
 use crate::notify::config::NotifyConfig;
@@ -28,69 +29,14 @@ use crate::notify::telegram_group::{
 use crate::notify::telegram_voice;
 
 /// Loopback gateway endpoint the web-identity `/start login_<nonce>` gate POSTs
-/// the verified telegram id to. One-directional, token-free, loopback-only — the
-/// gateway enforces the loopback guard (`403` for a non-loopback caller) and
-/// resolves the telegram id against the live binding roster itself. Overridable
-/// via `CASA_AUTH_CONFIRM_URL` ONLY so the live/scripted test can point the
-/// listener at a stub gateway; production always uses the loopback default. See
-/// docs/16-web-identity.md §The listener side.
-const AUTH_CONFIRM_URL_DEFAULT: &str = "http://127.0.0.1:7788/auth/confirm";
-
+/// the verified telegram id to. One-directional and token-free: the gateway takes
+/// it only with the house's secret ([`website::signed`]) and resolves the telegram
+/// id against the live binding roster itself. Overridable via
+/// `CASA_AUTH_CONFIRM_URL` ONLY so the live/scripted test can point the listener at
+/// a stub gateway. See docs/16-web-identity.md §The listener side.
 fn auth_confirm_url() -> String {
-    std::env::var("CASA_AUTH_CONFIRM_URL").unwrap_or_else(|_| AUTH_CONFIRM_URL_DEFAULT.to_string())
-}
-
-/// The request header carrying the listener→gateway SHARED SECRET (task
-/// urgent-auth-phantom). The old "loopback-only" guard on the gateway's WRITE path
-/// (`/auth/confirm`, `/auth/found`, `/invite/redeem`) is meaningless on the kiosk
-/// deployment — every kitchen-tablet browser IS loopback, so an `/auth` page open
-/// on an already-signed-in browser could self-confirm each auto-refreshed nonce
-/// and mint a PHANTOM device (found live 2026-07-12). The real trust boundary is a
-/// secret only the LISTENER can read: the gateway mints it into a mode-600
-/// gitignored file at boot (`.casa/auth-confirm.secret`) and the listener attaches
-/// it here on every write; the gateway rejects (`403`) any write without it. A
-/// browser can never read that file, so a page can never forge the header.
-const CONFIRM_SECRET_HEADER: &str = "x-casa-auth-secret";
-
-/// Default location of the gateway-minted confirm secret, relative to the casa
-/// project root (the listener's CWD) — mirrors the gateway's
-/// `resolve(project.root, ".casa/auth-confirm.secret")`.
-const CONFIRM_SECRET_FILE_DEFAULT: &str = ".casa/auth-confirm.secret";
-
-/// Read the listener→gateway confirm secret. Prefers `CASA_AUTH_CONFIRM_SECRET`
-/// (a literal, for the live/scripted test stub) then the mode-600 secret file
-/// (`CASA_AUTH_CONFIRM_SECRET_FILE` or the `.casa/auth-confirm.secret` default).
-/// Read fresh on each write so a gateway that re-mints the secret on restart is
-/// picked up without a listener restart. Returns `None` when neither is present —
-/// the listener then posts WITHOUT the header, exactly as before, so an OLD
-/// gateway that predates the secret gate still works. The value is a bearer
-/// secret and is NEVER logged.
-fn confirm_secret() -> Option<String> {
-    if let Ok(v) = std::env::var("CASA_AUTH_CONFIRM_SECRET") {
-        let v = v.trim().to_string();
-        if !v.is_empty() {
-            return Some(v);
-        }
-    }
-    let path = std::env::var("CASA_AUTH_CONFIRM_SECRET_FILE")
-        .unwrap_or_else(|_| CONFIRM_SECRET_FILE_DEFAULT.to_string());
-    match std::fs::read_to_string(&path) {
-        Ok(s) => {
-            let s = s.trim().to_string();
-            if s.is_empty() { None } else { Some(s) }
-        }
-        Err(_) => None,
-    }
-}
-
-/// Attach the confirm secret header to a listener→gateway WRITE request when a
-/// secret is configured (see [`confirm_secret`]). A no-op when none is present, so
-/// the listener stays compatible with a gateway that predates the secret gate.
-fn with_confirm_secret(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    match confirm_secret() {
-        Some(secret) => req.header(CONFIRM_SECRET_HEADER, secret),
-        None => req,
-    }
+    std::env::var("CASA_AUTH_CONFIRM_URL")
+        .unwrap_or_else(|_| format!("{}/auth/confirm", website::url()))
 }
 
 /// Loopback gateway endpoints for the onboarding-bootstrap flows (task
@@ -296,7 +242,7 @@ async fn confirm_web_login_outcome(
     telegram_id: &str,
 ) -> WebLoginOutcome {
     let body = serde_json::json!({ "nonce": nonce, "telegram_id": telegram_id });
-    let resp = with_confirm_secret(client.post(auth_confirm_url()).json(&body))
+    let resp = website::signed(client.post(auth_confirm_url()).json(&body))
         .send()
         .await;
     let confirm = match resp {
@@ -362,7 +308,7 @@ fn parse_join_nonce(body: &str) -> Option<&str> {
 /// the family-voice welcome (or a friendly error). NEVER logs the nonce.
 async fn redeem_invite(client: &reqwest::Client, nonce: &str, telegram_id: &str) -> String {
     let body = serde_json::json!({ "nonce": nonce, "telegram_id": telegram_id });
-    let resp = with_confirm_secret(client.post(invite_redeem_url()).json(&body))
+    let resp = website::signed(client.post(invite_redeem_url()).json(&body))
         .send()
         .await;
     let redeemed = match resp {
@@ -402,7 +348,7 @@ async fn found_household(
     name: &str,
 ) -> String {
     let body = serde_json::json!({ "nonce": nonce, "telegram_id": telegram_id, "name": name });
-    let resp = with_confirm_secret(client.post(auth_found_url()).json(&body))
+    let resp = website::signed(client.post(auth_found_url()).json(&body))
         .send()
         .await;
     let founded = match resp {
@@ -589,7 +535,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         for ch in &channels {
             println!("polling {}", ch.bot_id());
-            ch.spawn_poll(tx.clone(), Some(bot_offset_state_path(ch.bot_id())?));
+            ch.spawn_poll(tx.clone(), Some(place_in_queue(dir, ch.bot_id())));
         }
         // Drop our own sender handle so the receiver closes if every poll task
         // exits (all senders dropped) rather than hanging forever.
@@ -2485,7 +2431,8 @@ pub(crate) fn send_family_line(workgraph_dir: &Path, message: &str) -> Result<()
     use crate::notify::telegram_conversation::BotReplySink;
 
     let config = load_telegram_config()?;
-    let (bot_id, _bot, effective_chat_id) = resolve_send_bot(&config, None, None)?;
+    let (bot_id, _bot, effective_chat_id) =
+        speak_for_the_house(workgraph_dir, &config, None, None)?;
     let delivery = FamilyReplyDelivery::load(workgraph_dir, &config);
 
     let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
@@ -2528,6 +2475,23 @@ where
     Ok(())
 }
 
+/// The bot and chat for a message. When nobody is named it comes from the one who speaks for the
+/// house, if they have a bot.
+fn speak_for_the_house(
+    workgraph_dir: &Path,
+    config: &TelegramConfig,
+    chat_id: Option<&str>,
+    persona: Option<&str>,
+) -> Result<(String, TelegramBotConfig, String)> {
+    let house = crate::house::House::new(workgraph_dir).ok();
+    let speaker = house.and_then(|h| crate::house::people::point_of_contact(&h));
+    let by_speaker = speaker.filter(|_| persona.is_none());
+    match by_speaker.and_then(|s| resolve_send_bot(config, chat_id, Some(&s)).ok()) {
+        Some(found) => Ok(found),
+        None => resolve_send_bot(config, chat_id, persona),
+    }
+}
+
 pub fn run_send(
     chat_id: Option<&str>,
     message: &str,
@@ -2535,15 +2499,8 @@ pub fn run_send(
     persona: Option<&str>,
 ) -> Result<()> {
     let config = load_telegram_config()?;
-    // When nobody is named it comes from the one who speaks for the house, if they have a bot.
-    let house = crate::house::House::new(Path::new(".wg")).ok();
-    let speaker = house.and_then(|h| crate::house::people::point_of_contact(&h));
-    let by_speaker = speaker.filter(|_| persona.is_none());
-    let by_speaker = by_speaker.and_then(|s| resolve_send_bot(&config, chat_id, Some(&s)).ok());
-    let (bot_id, bot, effective_chat_id) = match by_speaker {
-        Some(found) => found,
-        None => resolve_send_bot(&config, chat_id, persona)?,
-    };
+    let (bot_id, bot, effective_chat_id) =
+        speak_for_the_house(Path::new(".wg"), &config, chat_id, persona)?;
 
     if dry_run {
         // Resolution-only path: prove which bot + chat + URL a real send would
@@ -2601,7 +2558,7 @@ fn redacted_send_url(bot_token: &str) -> String {
 /// map is a HashMap, so the fallback pins the lexicographically-first id rather
 /// than a random one, keeping the default send stable. The effective chat id
 /// defaults to the resolved bot's own chat when the caller passes none.
-fn resolve_send_bot(
+pub(crate) fn resolve_send_bot(
     config: &TelegramConfig,
     chat_id: Option<&str>,
     persona: Option<&str>,
@@ -4645,360 +4602,20 @@ fn handle_action(workgraph_dir: &Path, action_id: &str, sender: &str) -> String 
     }
 }
 
-/// Poll for replies from the configured Telegram chat.
+/// Where this house keeps its place in a bot's queue, so that a restart neither repeats nor loses
+/// what people wrote.
 ///
-/// Calls the Telegram Bot API getUpdates endpoint and waits for replies
-/// from the configured chat_id within the timeout period.
-pub fn run_poll(chat_id: Option<&str>, timeout_seconds: u64) -> Result<()> {
-    let config = load_telegram_config()?;
-    let effective_chat_id = chat_id
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| config.chat_id.clone());
-
-    println!("Polling for messages from chat {}...", effective_chat_id);
-    println!("Timeout: {} seconds", timeout_seconds);
-
-    let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
-
-    rt.block_on(async {
-        let channel = TelegramChannel::new(config);
-
-        // Load last seen update_id
-        let offset = load_last_update_id().unwrap_or(0);
-
-        let start_time = std::time::Instant::now();
-        let timeout_duration = std::time::Duration::from_secs(timeout_seconds);
-
-        loop {
-            if start_time.elapsed() >= timeout_duration {
-                println!("Timeout reached - no new messages");
-                return Ok(());
-            }
-
-            match poll_once(&channel, offset, &effective_chat_id, 10).await {
-                Ok(Some((message, new_offset))) => {
-                    // Save the new offset
-                    if let Err(e) = save_last_update_id(new_offset) {
-                        eprintln!("Warning: failed to save update_id: {}", e);
-                    }
-
-                    println!("Message from {}: {}", message.sender, message.body);
-                    return Ok(());
-                }
-                Ok(None) => {
-                    // No new messages, wait a bit before trying again
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
-                Err(e) => {
-                    eprintln!("Poll error: {}", e);
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                }
-            }
+/// In the house itself: two houses on one computer may well both have a helper called "nora".
+fn place_in_queue(workgraph_dir: &Path, bot_id: &str) -> PathBuf {
+    let safe = |c: char| {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            c
+        } else {
+            '_'
         }
-    })
-}
-
-/// Send a message and wait for reply.
-///
-/// Sends the message and polls for reply at intervals. Times out after
-/// configurable max wait. Includes task ID context if provided.
-pub fn run_ask(
-    message: &str,
-    chat_id: Option<&str>,
-    timeout_seconds: u64,
-    interval_seconds: u64,
-    task_id: Option<&str>,
-) -> Result<()> {
-    let config = load_telegram_config()?;
-    let effective_chat_id = chat_id
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| config.chat_id.clone());
-
-    // Format message with task context if provided
-    let formatted_message = if let Some(task) = task_id {
-        format!("[{}] Agent question: {}", task, message)
-    } else {
-        format!("Agent question: {}", message)
     };
-
-    println!("Sending message and waiting for reply...");
-    println!("Message: {}", formatted_message);
-    println!(
-        "Timeout: {} seconds, polling every {} seconds",
-        timeout_seconds, interval_seconds
-    );
-
-    let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
-
-    rt.block_on(async {
-        let channel = TelegramChannel::new(config);
-
-        // Send the message first
-        match channel
-            .send_text(&effective_chat_id, &formatted_message)
-            .await
-        {
-            Ok(msg_id) => {
-                println!("Message sent (ID: {})", msg_id.0);
-            }
-            Err(e) => {
-                return Err(anyhow::anyhow!("Failed to send message: {}", e));
-            }
-        }
-
-        // Load last seen update_id
-        let offset = load_last_update_id().unwrap_or(0);
-
-        let start_time = std::time::Instant::now();
-        let timeout_duration = std::time::Duration::from_secs(timeout_seconds);
-        let interval_duration = std::time::Duration::from_secs(interval_seconds);
-
-        loop {
-            if start_time.elapsed() >= timeout_duration {
-                println!("Timeout reached - no reply received");
-                return Ok(());
-            }
-
-            match poll_once(&channel, offset, &effective_chat_id, 10).await {
-                Ok(Some((message, new_offset))) => {
-                    // Save the new offset
-                    if let Err(e) = save_last_update_id(new_offset) {
-                        eprintln!("Warning: failed to save update_id: {}", e);
-                    }
-
-                    println!("Reply from {}: {}", message.sender, message.body);
-                    return Ok(());
-                }
-                Ok(None) => {
-                    // No new messages, wait for the next polling interval
-                    tokio::time::sleep(interval_duration).await;
-                }
-                Err(e) => {
-                    eprintln!("Poll error: {}", e);
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                }
-            }
-        }
-    })
-}
-
-/// Poll Telegram once for new messages from a specific chat.
-/// Returns the first message and the new offset, or None if no messages.
-async fn poll_once(
-    channel: &TelegramChannel,
-    offset: i64,
-    target_chat_id: &str,
-    timeout: u32,
-) -> Result<Option<(crate::notify::IncomingMessage, i64)>> {
-    let body = serde_json::json!({
-        "offset": offset,
-        "timeout": timeout,
-        "allowed_updates": ["message", "callback_query", "message_reaction"],
-    });
-
-    let resp = channel.api_call("getUpdates", &body).await?;
-
-    let updates = resp
-        .get("result")
-        .and_then(|r| r.as_array())
-        .context("Invalid response format")?;
-
-    let mut new_offset = offset;
-
-    for update in updates {
-        if let Some(uid) = update.get("update_id").and_then(|u| u.as_i64()) {
-            new_offset = uid + 1;
-        }
-
-        // Handle callback queries (button presses)
-        if let Some(cb) = update.get("callback_query") {
-            let chat_id = cb
-                .get("message")
-                .and_then(|m| m.get("chat"))
-                .and_then(|c| c.get("id"))
-                .and_then(|id| id.as_i64())
-                .map(|id| id.to_string());
-
-            if chat_id.as_deref() == Some(target_chat_id) {
-                let identity = crate::notify::telegram_sender::extract_sender(update);
-                let sender = identity.display();
-
-                let action_id = cb
-                    .get("data")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let reply_to = cb
-                    .get("message")
-                    .and_then(|m| m.get("message_id"))
-                    .and_then(|m| m.as_i64())
-                    .map(|mid| crate::notify::MessageId(mid.to_string()));
-
-                let msg = crate::notify::IncomingMessage {
-                    channel: "telegram".to_string(),
-                    sender,
-                    sender_id: identity.user_id,
-                    sender_is_bot: identity.is_bot,
-                    sent_at: cb
-                        .get("message")
-                        .and_then(|m| m.get("date"))
-                        .and_then(|d| d.as_i64()),
-                    body: action_id.clone(),
-                    action_id: Some(action_id),
-                    reply_to,
-                    message_id: None,
-                    chat_id,
-                    chat_type: None,
-                    mention_usernames: Vec::new(),
-                    reply_to_bot: None,
-                    has_bot_command: false,
-                    photo_file_id: None,
-                    media_group_id: None,
-                    voice_file_id: None,
-                    voice_mime: None,
-                };
-
-                return Ok(Some((msg, new_offset)));
-            }
-        }
-
-        // Handle regular messages
-        if let Some(message) = update.get("message") {
-            let chat_id = message
-                .get("chat")
-                .and_then(|c| c.get("id"))
-                .and_then(|id| id.as_i64())
-                .map(|id| id.to_string());
-
-            if chat_id.as_deref() == Some(target_chat_id) {
-                let identity = crate::notify::telegram_sender::identity_from_message(message);
-                let sender = identity.display();
-
-                let body = message
-                    .get("text")
-                    .and_then(|t| t.as_str())
-                    .or_else(|| message.get("caption").and_then(|c| c.as_str()))
-                    .unwrap_or("")
-                    .to_string();
-
-                let reply_to = message
-                    .get("reply_to_message")
-                    .and_then(|r| r.get("message_id"))
-                    .and_then(|m| m.as_i64())
-                    .map(|mid| crate::notify::MessageId(mid.to_string()));
-
-                let message_id = message
-                    .get("message_id")
-                    .and_then(|m| m.as_i64())
-                    .map(|m| m.to_string());
-
-                let chat_type = message
-                    .get("chat")
-                    .and_then(|c| c.get("type"))
-                    .and_then(|t| t.as_str())
-                    .map(|s| s.to_string());
-                let mention_usernames = crate::notify::telegram_group::parse_mention_usernames(
-                    message.get("text").and_then(|t| t.as_str()).unwrap_or(""),
-                    message.get("entities").unwrap_or(&serde_json::Value::Null),
-                );
-                let reply_to_bot = crate::notify::telegram_group::reply_to_bot_username(message);
-                let has_bot_command = crate::notify::telegram_group::has_leading_bot_command(
-                    message.get("entities").unwrap_or(&serde_json::Value::Null),
-                );
-
-                let msg = crate::notify::IncomingMessage {
-                    channel: "telegram".to_string(),
-                    sender,
-                    sender_id: identity.user_id,
-                    sender_is_bot: identity.is_bot,
-                    sent_at: message.get("date").and_then(|d| d.as_i64()),
-                    body,
-                    action_id: None,
-                    reply_to,
-                    message_id,
-                    chat_id: chat_id.clone(),
-                    chat_type,
-                    mention_usernames,
-                    reply_to_bot,
-                    has_bot_command,
-                    photo_file_id: crate::notify::telegram_photo::largest_photo_file_id(message),
-                    media_group_id: message
-                        .get("media_group_id")
-                        .and_then(|m| m.as_str())
-                        .map(|s| s.to_string()),
-                    voice_file_id: crate::notify::telegram_voice::voice_meta(message)
-                        .as_ref()
-                        .map(|v| v.file_id.clone()),
-                    voice_mime: crate::notify::telegram_voice::voice_meta(message)
-                        .and_then(|v| v.mime_type),
-                };
-
-                return Ok(Some((msg, new_offset)));
-            }
-        }
-    }
-
-    Ok(None)
-}
-
-/// Load the last seen update_id from state file.
-fn load_last_update_id() -> Result<i64> {
-    let state_file = get_state_file_path()?;
-    let content = std::fs::read_to_string(state_file)?;
-    let id: i64 = content
-        .trim()
-        .parse()
-        .context("Invalid update_id format in state file")?;
-    Ok(id)
-}
-
-/// Save the last seen update_id to state file.
-fn save_last_update_id(update_id: i64) -> Result<()> {
-    let state_file = get_state_file_path()?;
-
-    // Ensure parent directory exists
-    if let Some(parent) = state_file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    std::fs::write(state_file, update_id.to_string())?;
-    Ok(())
-}
-
-/// Get the path to the update_id state file.
-fn get_state_file_path() -> Result<std::path::PathBuf> {
-    let home = dirs::home_dir().context("could not determine home directory")?;
-    Ok(home
-        .join(".config")
-        .join("workgraph")
-        .join("telegram_update_id"))
-}
-
-/// Per-bot `getUpdates` offset checkpoint file.
-///
-/// The multi-bot listener polls every bot concurrently, so each needs its own
-/// cursor file — a single shared `telegram_update_id` (as the legacy
-/// single-bot wait-reply path uses) would let one bot's offset clobber
-/// another's and replay/skip updates. Keyed by `bot_id` alongside the legacy
-/// file, e.g. `~/.config/workgraph/telegram_update_id_bruno`. The `bot_id`
-/// comes from the config key; any path separators are neutralised defensively.
-fn bot_offset_state_path(bot_id: &str) -> Result<std::path::PathBuf> {
-    let home = dirs::home_dir().context("could not determine home directory")?;
-    let safe: String = bot_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    Ok(home
-        .join(".config")
-        .join("workgraph")
-        .join(format!("telegram_update_id_{safe}")))
+    let name: String = bot_id.chars().map(safe).collect();
+    workgraph_dir.join("casa").join("telegram").join(name)
 }
 
 /// Render the startup banner line describing which bot(s) are configured.
@@ -5052,6 +4669,18 @@ pub(crate) fn load_telegram_config() -> Result<TelegramConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two houses on one computer may both have a "nora": each one keeps its own place.
+    #[test]
+    fn a_house_keeps_its_own_place_in_a_bots_queue() {
+        let (ours, theirs) = (Path::new("/ours/.wg"), Path::new("/theirs/.wg"));
+        assert_ne!(place_in_queue(ours, "nora"), place_in_queue(theirs, "nora"));
+        assert_ne!(place_in_queue(ours, "nora"), place_in_queue(ours, "otto"));
+        assert_eq!(
+            place_in_queue(ours, "../no ra"),
+            Path::new("/ours/.wg/casa/telegram/___no_ra")
+        );
+    }
     use crate::casa::remind::parse_naive_now;
     use crate::casa::reply_delivery::{RecordingSink, write_engine_receipt_at};
     use crate::notify::telegram::TelegramBotConfig;
@@ -5264,16 +4893,6 @@ mod tests {
         let empty: ConfirmResp = serde_json::from_str("{}").unwrap();
         assert!(!empty.ok);
         assert!(empty.reason.is_none());
-    }
-
-    #[test]
-    fn auth_confirm_url_defaults_to_loopback() {
-        // Default (no override) is the loopback gateway. We do not mutate the
-        // process env here (tests run concurrently); just assert the constant.
-        assert_eq!(
-            AUTH_CONFIRM_URL_DEFAULT,
-            "http://127.0.0.1:7788/auth/confirm"
-        );
     }
 
     /// Spin a one-shot loopback HTTP stub standing in for the gateway

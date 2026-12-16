@@ -347,11 +347,6 @@ pub struct ShoppingModel {
 }
 
 impl ShoppingModel {
-    /// Parse a `/shopping.json` body, tolerating anything unexpected as "no list".
-    pub fn from_json(body: &str) -> ShoppingModel {
-        serde_json::from_str(body).unwrap_or_default()
-    }
-
     /// The count of remaining (uncrossed) items across all sections.
     pub fn remaining_count(&self) -> usize {
         self.groups
@@ -912,7 +907,7 @@ domains = ["shopping", "coordination"]
                 ]}
             ]
         }"#;
-        let m = ShoppingModel::from_json(body);
+        let m: ShoppingModel = serde_json::from_str(body).unwrap();
         assert!(m.ok);
         assert_eq!(m.groups.len(), 2);
         assert_eq!(m.remaining_count(), 2, "one crossed of three");

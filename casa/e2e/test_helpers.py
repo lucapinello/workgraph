@@ -1,0 +1,56 @@
+"""What the helpers are told, and how they hand work on."""
+import json
+
+from house import SAM, HouseTest
+
+
+class Helpers(HouseTest):
+    def setUp(self):
+        super().setUp()
+        self.open_the_house()
+
+    def test_each_one_knows_what_came_before(self):
+        dinners = self.add("Choose the dinners")
+        shopping = self.add("Write the list", "--after", dinners, "-d", "For Saturday.")
+        self.until_done(self.add("Tell the family", "--after", shopping))
+        [told] = self.told(shopping)
+        self.assertIn("You are one of the helpers in a family's home", told)
+        self.assertIn("For Saturday.", told)
+        self.assertIn("Done before this: Choose the dinners", told)
+        self.assertIn(f"- wrote plans/{dinners}.md", told)
+        self.assertNotIn("git push", told, "that is WG's own text for programmers")
+
+    def test_a_helper_knows_who_it_is_and_what_it_learned(self):
+        sessions = json.loads(self.casa("sessions").stdout)
+        [ada] = [s["uuid"] for s in sessions if "ada" in s["aliases"]]
+        summary = self.root / f".wg/chat/{ada}/session-summary.md"
+        summary.write_text("Thursday is always the long day.\n")
+        task = self.add("Look at the week", "--assign", "Ada")
+        self.until_done(task)
+        self.assertEqual(self.task(task)["agent"], self.helper("ada"))
+        [told] = self.told(task)
+        self.assertIn("Ada looks after the coordination of this family.", told)
+        self.assertIn("Thursday is always the long day.", told)
+
+    def test_handing_on_to_a_person_and_to_another_helper(self):
+        cake = 'casa-wg add "Order the cake" --id cake --assign Sam --confirm'
+        # Not how they are asked to do it, but how they know it from elsewhere.
+        balloons = 'wg add "Blow up balloons" --id balloons && wg publish balloons --only'
+        self.add("Plan the birthday", "-d", f"RUN: {cake}\nRUN: {balloons}")
+        self.until_done("balloons", seconds=120)
+        self.assertEqual(len(self.told("balloons")), 1, "it was started once")
+        self.until("Sam is asked", lambda: "Order the cake" in str(self.telegram.to(SAM)))
+
+    def test_how_claude_is_started(self):
+        task = self.add("Say hello")
+        self.until_done(task)
+        [how] = self.told(task, how=True)
+        self.assertIn(f"folder: {self.root}\n", how)
+        self.assertIn("--model opus", how, "the model of the house's settings")
+        self.assertIn("CLAUDE_CODE_SAFE_MODE=1", how)
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN=a made-up sign-in", how)
+        wgs_settings = self.root / "worksgood.toml"
+        self.assertNotIn("sign-in", wgs_settings.read_text())
+        self.wg("config", "set", "dispatcher.max_agents", "1")
+        self.assertEqual(self.casa("engine", "restart").returncode, 0)
+        self.assertIn("max_agents = 3", wgs_settings.read_text(), "Casa writes them anew")

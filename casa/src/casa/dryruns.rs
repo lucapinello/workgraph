@@ -352,7 +352,7 @@ pub fn run_voice_dryrun(
         } else {
             let base = gateway
                 .map(|g| g.to_string())
-                .unwrap_or_else(tv::gateway_base_url);
+                .unwrap_or_else(crate::house::website::url);
             let gw = tv::HttpTranscribeGateway::new(base);
             tv::transcribe_voice_note(&downloader, &gw, &meta, &limits, lang).await
         }

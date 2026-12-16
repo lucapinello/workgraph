@@ -23,7 +23,8 @@ use crate::casa::reply_delivery::{FamilyReplyDelivery, ReplyScope};
 use crate::commands::telegram::{load_telegram_config, project_root};
 use crate::notify::family_plan;
 use crate::notify::ownership;
-use crate::notify::telegram::{TelegramBotConfig, TelegramConfig};
+use crate::notify::telegram::TelegramConfig;
+use crate::notify::telegram_photo::HttpShoppingGateway;
 
 /// Parse a `YYYY-MM-DDTHH:MM` (or space-separated) local wall-clock instant.
 pub(crate) fn parse_naive_now(s: &str) -> Option<chrono::NaiveDateTime> {
@@ -34,18 +35,25 @@ pub(crate) fn parse_naive_now(s: &str) -> Option<chrono::NaiveDateTime> {
         .ok()
 }
 
-/// Resolve which bot fronts a reminder's recipient and the chat to DM.
+/// The chat for a reminder, and the bot that says it.
 ///
-/// A non-empty plan Source is already a roster-resolved stable persona id, so
-/// its matching bot must win. If that bot is not configured, fail closed rather
-/// than speaking in an unrelated voice. Only a reminder with no Source may use
-/// the recipient's explicitly bound bot.
-pub(crate) fn resolve_reminder_target(
+/// It goes to the person it is for, in private. One that names nobody is for everybody, so it goes to
+/// the family's group. `bot` is the helper whose line in the plan it is; if that one has no bot, nobody
+/// else speaks for them. Only a reminder without a helper comes from the person's own bot.
+fn where_to(
     config: &TelegramConfig,
     bindings: &worksgood::agency::TelegramBindingMap,
-    rem: &crate::notify::reminder::Reminder,
-) -> Option<(String, String, TelegramBotConfig)> {
-    resolve_dm_target(config, bindings, &rem.recipient, &rem.bot)
+    recipient: &str,
+    bot: &str,
+) -> Result<(ReplyScope, String, String)> {
+    if recipient.is_empty() {
+        let persona = Some(bot).filter(|bot| !bot.is_empty());
+        let (bot_id, _, chat) = crate::commands::telegram::resolve_send_bot(config, None, persona)?;
+        return Ok((ReplyScope::Group, chat, bot_id));
+    }
+    let (chat, bot_id, _) = resolve_dm_target(config, bindings, recipient, bot)
+        .with_context(|| format!("nobody can write to {recipient} on Telegram"))?;
+    Ok((ReplyScope::Private, chat, bot_id))
 }
 
 /// Fire due errand nudges as part of the `wg telegram remind` tick.
@@ -55,10 +63,10 @@ pub(crate) fn resolve_reminder_target(
 /// shopping state fetched *now* (`GET /shopping.json`), routes every firing through
 /// the daily-digest pacing layer — time-critical, so under the daily standalone cap
 /// it DMs the runner standalone (via the errand's owning bot, e.g. Otto), and over
-/// the cap it folds into the morning digest — and returns how many were DM'd.
+/// the cap it folds into the morning digest — and returns how many were sent.
 ///
-/// A live-shopping fetch failure **skips the whole tick without recording anything**
-/// (`Ok(0)`), so the one nudge is never burned on a stale or empty render.
+/// A note that could not be written or sent is not used up: the next tick tries
+/// again, until it is too late for it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fire_errands(
     workgraph_dir: &Path,
@@ -95,23 +103,11 @@ pub(crate) fn fire_errands(
 
     let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
 
-    // Live shopping state, fetched AT FIRE TIME. A failure skips the tick (no nudge
-    // burned) — the body must never render from stale/empty state.
-    let base = crate::notify::telegram_photo::gateway_base_url();
-    let url = format!("{base}/shopping.json?back=0");
-    let shopping: ShoppingModel = match rt.block_on(async {
-        let body = reqwest::get(&url).await?.text().await?;
-        Ok::<_, anyhow::Error>(ShoppingModel::from_json(&body))
-    }) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!(
-                "[{}] errand tick: live shopping fetch failed ({e:#}) — skipping, no nudge burned",
-                chrono::Utc::now().format("%H:%M:%S"),
-            );
-            return Ok(0);
-        }
-    };
+    // Live shopping state, fetched AT FIRE TIME: the body must never render from stale/empty state.
+    let list = rt
+        .block_on(HttpShoppingGateway::from_env().whole_list())
+        .context("the shopping list could not be read")?;
+    let shopping: ShoppingModel = serde_json::from_value(list)?;
 
     if dry_run {
         for f in &firings {
@@ -148,55 +144,43 @@ pub(crate) fn fire_errands(
     let policy = DigestPolicy::new();
 
     let mut sent = 0usize;
-    let family_delivery = FamilyReplyDelivery::load(workgraph_dir, config);
+    let mut unsent = vec![];
+    let delivery = FamilyReplyDelivery::load(workgraph_dir, config);
     rt.block_on(async {
         for f in &firings {
-            let (_, offer) = errand::route_errand_nudge(f, &shopping, &mut digest, now, &policy);
-            match offer {
-                Offer::SendNow(text) => {
-                    let (target, bot_id, _bot) = match resolve_dm_target(
-                        config,
-                        bindings,
-                        &f.errand.recipient,
-                        &f.errand.bot,
-                    ) {
-                        Some(t) => t,
-                        None => {
-                            eprintln!(
-                                "[{}] no bound bot/chat for errand recipient '{}' — skipping DM",
-                                chrono::Utc::now().format("%H:%M:%S"),
-                                f.errand.recipient,
-                            );
-                            continue;
-                        }
-                    };
-                    match family_delivery
-                        .send(ReplyScope::Private, &bot_id, &target, &text)
-                        .await
-                    {
-                        Ok(_) => {
-                            sent += 1;
-                            println!(
-                                "[{}] errand-nudged {} via {} ({} still needed)",
-                                chrono::Utc::now().format("%H:%M:%S"),
-                                f.errand.recipient,
-                                bot_id,
-                                shopping.remaining_count(),
-                            );
-                        }
-                        Err(e) => eprintln!(
-                            "[{}] failed to DM errand to {}: {e:#}",
-                            chrono::Utc::now().format("%H:%M:%S"),
-                            f.errand.recipient,
-                        ),
-                    }
+            let to = &f.errand.recipient;
+            let before = digest.clone();
+            // How often one person is written to on a day is limited. The group has no such count.
+            let offer = if to.is_empty() {
+                Offer::SendNow(f.errand.render(&shopping))
+            } else {
+                errand::route_errand_nudge(f, &shopping, &mut digest, now, &policy).1
+            };
+            let at = chrono::Utc::now().format("%H:%M:%S");
+            let text = match offer {
+                Offer::SendNow(text) => text,
+                Offer::Queued { overflow } => {
+                    println!(
+                        "[{at}] errand for {to} folded into the morning digest (overflow={overflow})"
+                    );
+                    continue;
                 }
-                Offer::Queued { overflow } => println!(
-                    "[{}] errand for {} folded into the morning digest (overflow={overflow})",
-                    chrono::Utc::now().format("%H:%M:%S"),
-                    f.errand.recipient,
-                ),
-                Offer::Pending | Offer::Duplicate => {}
+                Offer::Pending | Offer::Duplicate => continue,
+            };
+            match deliver(&delivery, config, bindings, to, &f.errand.bot, &text).await {
+                Ok(bot) => {
+                    sent += 1;
+                    let left = shopping.remaining_count();
+                    println!(
+                        "[{at}] errand-nudged {} via {bot} ({left} still needed)",
+                        named(to)
+                    );
+                }
+                Err(e) => {
+                    digest = before;
+                    work_log.rearm(&f.errand.id);
+                    unsent.push(format!("{:?}: {e:#}", f.errand.label));
+                }
             }
         }
     });
@@ -208,7 +192,36 @@ pub(crate) fn fire_errands(
             chrono::Utc::now().format("%H:%M:%S"),
         );
     }
+    if !unsent.is_empty() {
+        work_log
+            .save(&log_path)
+            .with_context(|| format!("failed to persist errand state to {}", log_path.display()))?;
+        anyhow::bail!("{}", unsent.join("; "));
+    }
     Ok(sent)
+}
+
+/// Send one line to whom it is for, and say which bot did.
+async fn deliver(
+    delivery: &FamilyReplyDelivery,
+    config: &TelegramConfig,
+    bindings: &worksgood::agency::TelegramBindingMap,
+    recipient: &str,
+    bot: &str,
+    text: &str,
+) -> Result<String> {
+    let (scope, chat, bot) = where_to(config, bindings, recipient, bot)?;
+    delivery.send(scope, &bot, &chat, text).await?;
+    Ok(bot)
+}
+
+/// How the log calls whoever got it.
+fn named(recipient: &str) -> &str {
+    if recipient.is_empty() {
+        "the family"
+    } else {
+        recipient
+    }
 }
 
 /// `wg telegram remind` — the reminder engine's CLI seam.
@@ -500,46 +513,44 @@ pub fn run_remind(
         );
     }
     let config = load_telegram_config().unwrap_or_default();
-    let family_delivery = FamilyReplyDelivery::load(workgraph_dir, &config);
+    let delivery = FamilyReplyDelivery::load(workgraph_dir, &config);
     let mut sent = 0usize;
+    let mut unsent = vec![];
     if !result.fired.is_empty() {
         let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
         rt.block_on(async {
             for f in &result.fired {
-                let (target, bot_id, _bot) =
-                    match resolve_reminder_target(&config, &bindings, &f.reminder) {
-                        Some(t) => t,
-                        None => {
-                            eprintln!(
-                                "[{}] no bound bot/chat for reminder recipient '{}' — skipping DM",
-                                chrono::Utc::now().format("%H:%M:%S"),
-                                f.reminder.recipient,
-                            );
-                            continue;
-                        }
-                    };
-                match family_delivery
-                    .send(ReplyScope::Private, &bot_id, &target, &f.message())
-                    .await
+                let (rem, text) = (&f.reminder, f.message());
+                let at = chrono::Utc::now().format("%H:%M:%S");
+                match deliver(
+                    &delivery,
+                    &config,
+                    &bindings,
+                    &rem.recipient,
+                    &rem.bot,
+                    &text,
+                )
+                .await
                 {
-                    Ok(_) => {
+                    Ok(bot) => {
                         sent += 1;
                         println!(
-                            "[{}] reminded {} via {}: {}",
-                            chrono::Utc::now().format("%H:%M:%S"),
-                            f.reminder.recipient,
-                            bot_id,
-                            f.message(),
+                            "[{at}] reminded {} via {bot}: {text}",
+                            named(&rem.recipient)
                         );
                     }
-                    Err(e) => eprintln!(
-                        "[{}] failed to DM reminder to {}: {e:#}",
-                        chrono::Utc::now().format("%H:%M:%S"),
-                        f.reminder.recipient,
-                    ),
+                    Err(e) => {
+                        // It is still to be done. The next tick tries again, until it is too late.
+                        work_log.rearm(&rem.id);
+                        unsent.push(format!("{:?}: {e:#}", rem.text));
+                    }
                 }
             }
-            Ok::<(), anyhow::Error>(())
+        });
+    }
+    if !unsent.is_empty() {
+        work_log.save(&log_path).with_context(|| {
+            format!("failed to persist reminder state to {}", log_path.display())
         })?;
     }
 
@@ -555,7 +566,14 @@ pub fn run_remind(
         &bindings,
         &config,
         false,
-    )?;
+    )
+    .unwrap_or_else(|e| {
+        unsent.push(format!("{e:#}"));
+        0
+    });
+    if !unsent.is_empty() {
+        anyhow::bail!("could not be sent: {}", unsent.join("; "));
+    }
 
     if result.fired.is_empty() && errand_sent == 0 && !json {
         println!("Nothing due at {}.", now.format("%Y-%m-%d %H:%M"));

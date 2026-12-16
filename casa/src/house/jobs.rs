@@ -606,6 +606,9 @@ pub fn list<Tz: TimeZone>(house: &House, jobs: &Jobs, now: &DateTime<Tz>) -> Res
                 "missed_fires": 0,
                 "overdue_secs": 0,
                 "paused": paused,
+                // The household does without it. Nothing is wrong with it, and nobody can resume it
+                // from a screen.
+                "off": job.off,
                 "quiet": job.quiet,
                 "will_not_fire": false,
                 "blocking_state": "",

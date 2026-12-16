@@ -1,0 +1,59 @@
+# The engine that Casa houses download, for the four kinds of computer we support: each archive is
+# made on its own kind (casa/release.sh) and all four come from one commit. Started by hand only, and
+# it publishes nothing unless asked to.
+name: casa-engine
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Put it where the houses download it from
+        type: boolean
+        default: false
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # release.sh compares with WG's own release
+      - run: cargo test --locked
+        working-directory: casa
+      - run: casa/release.sh ${{ matrix.target }} dist
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.target }}
+          path: dist
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - working-directory: dist
+        run: |
+          sha256sum casa-engine-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS RELEASE-INFO
+          [ "$(wc -l < SHA256SUMS)" -eq 4 ]
+      - if: ${{ !inputs.publish }}
+        run: echo "::warning::Nothing was published. Start it again with the box ticked."
+      - if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view casa-engine > /dev/null || gh release create casa-engine --target "$GITHUB_SHA" \
+            --title "Casa's engine" --notes "WG as released, with Casa's layer. \`casa install-wg\` installs it."
+          gh release upload casa-engine dist/* --clobber

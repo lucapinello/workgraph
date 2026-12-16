@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use chrono::{DateTime, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
 use worksgood::graph::Status;
@@ -69,23 +69,39 @@ impl Heartbeat {
             }
             return;
         };
+        let p = self.problem(part, &e, now);
+        if !p.told && now - p.since >= patience() {
+            p.told = true;
+            let news = format!(
+                "Something in the house needs a look: {part} hasn't worked since {}.\n\nIt says: {}",
+                p.since.with_timezone(&Local).format("%H:%M on %A"),
+                p.what
+            );
+            self.unsent.push(news);
+        }
+    }
+
+    fn problem(&mut self, part: &str, e: &anyhow::Error, now: DateTime<Utc>) -> &mut Problem {
         let what = format!("{e:#}");
         let p = self.problems.entry(part.into()).or_insert_with(|| {
             eprintln!("[casa] {part}: {what}");
             Problem {
-                what: what.clone(),
+                what: String::new(),
                 since: now,
                 told: false,
             }
         });
         p.what = what;
-        if !p.told && now - p.since >= patience() {
-            p.told = true;
-            self.unsent.push(format!(
-                "Something in the house needs a look: {part} hasn't worked since {}.\n\nIt says: {}",
-                p.since.with_timezone(&Local).format("%H:%M on %A"),
-                p.what
-            ));
+        p
+    }
+
+    /// The owner cannot be reached. A message about that would not arrive either, so only
+    /// `casa status` shows it.
+    fn note_unheard(&mut self, told: Result<()>, now: DateTime<Utc>) {
+        const PART: &str = "telling the owner";
+        match told {
+            Ok(()) => drop(self.problems.remove(PART)),
+            Err(e) => drop(self.problem(PART, &e, now)),
         }
     }
 }
@@ -210,21 +226,46 @@ pub fn tick(
     beat.note("trying again", broken, now);
     let jobs = jobs.and_then(|jobs| jobs::tick(house, &jobs, &local, &mut beat.unsent));
     beat.note("the regular jobs", jobs, now);
+    let minute = |t: DateTime<Utc>| t.timestamp() / 60;
+    if beat.at.map(minute) != Some(minute(now)) {
+        beat.note("sending reminders", remind(house), now);
+    }
 
-    if let Some(text) = Reach::read(house)?.news(now)
-        && tell(&text).is_ok()
-    {
-        Reach::update(house, |r| r.told_owner = r.trouble.map(|_| now))?;
+    let mut told = Ok(());
+    if let Some(text) = Reach::read(house)?.news(now) {
+        told = tell(&text);
+        if told.is_ok() {
+            Reach::update(house, |r| r.told_owner = r.trouble.map(|_| now))?;
+        }
     }
     // Kept until it arrives: what broke may be the very thing that carries the message.
-    while let Some(text) = beat.unsent.first()
-        && tell(text).is_ok()
+    while told.is_ok()
+        && let Some(text) = beat.unsent.first()
     {
-        beat.unsent.remove(0);
+        told = tell(text);
+        if told.is_ok() {
+            beat.unsent.remove(0);
+        }
     }
+    beat.note_unheard(told, now);
     beat.at = Some(now);
     beat.pid = std::process::id();
     update_state(&house.state(FILE), |b: &mut Heartbeat| *b = beat)
+}
+
+/// Send what is due, from the plan and from "remind me ...". A program of its own does it, so that
+/// a connection that hangs cannot hold up the house.
+fn remind(house: &House) -> Result<()> {
+    let mut remind = Command::new(std::env::current_exe()?);
+    remind.arg("--dir").arg(&house.wg);
+    remind.args(["telegram", "remind"]).current_dir(&house.root);
+    let (exit, said, errors) = super::run_within(&mut remind, super::ONE_COMMAND)?;
+    ensure!(exit == Some(0), "{}", errors.trim());
+    if !said.starts_with("Nothing due") {
+        print!("{said}");
+    }
+    eprint!("{errors}");
+    Ok(())
 }
 
 fn keep_engine(house: &House) -> Result<()> {
@@ -299,6 +340,20 @@ mod tests {
         beat.note("the engine", Ok(()), at(91));
         assert_eq!(beat.unsent.len(), 2);
         assert!(beat.problems.is_empty());
+    }
+
+    #[test]
+    fn an_owner_who_cannot_be_reached_is_a_problem_but_no_message() {
+        let mut beat = Heartbeat::default();
+        let now = Utc::now();
+        for minutes in [0, 60] {
+            let at = now + Duration::minutes(minutes);
+            beat.note_unheard(Err(anyhow!("no bot")), at);
+        }
+        assert_eq!(beat.problems["telling the owner"].what, "no bot");
+        assert_eq!(beat.problems["telling the owner"].since, now);
+        beat.note_unheard(Ok(()), now);
+        assert!(beat.problems.is_empty() && beat.unsent.is_empty());
     }
 
     #[test]

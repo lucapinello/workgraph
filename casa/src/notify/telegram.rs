@@ -1106,6 +1106,12 @@ async fn get_updates_once(
         .json()
         .await
         .map_err(|e| redacted_api_error("getUpdates response was not valid JSON", e))?;
+    // A refusal is no news about the family. Taken for an empty answer it would be asked again at
+    // once and for ever, while the house believes that it can hear.
+    if json["ok"] != true {
+        let why = json["description"].as_str().unwrap_or("no reason given");
+        anyhow::bail!("Telegram refused: {} {why}", json["error_code"]);
+    }
     Ok(json
         .get("result")
         .and_then(|r| r.as_array())
@@ -2588,6 +2594,31 @@ agent_id = "nora"
             err.is_err(),
             "a non-JSON body must surface as an error the loop can back off on"
         );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_an_error_and_says_what_is_wrong() {
+        use crate::notify::listener_health::PollFailureKind::*;
+        for (code, why, kind) in [
+            (401, "Unauthorized", Unauthorized),
+            (404, "Not Found", Unauthorized),
+            (
+                409,
+                "Conflict: terminated by other getUpdates request",
+                SecondListener,
+            ),
+            (429, "Too Many Requests: retry after 5", RateLimited),
+        ] {
+            let refusal = serde_json::json!({"ok": false, "error_code": code, "description": why});
+            let base = spawn_keepalive_json_server(refusal.to_string().leak());
+            let refused = get_updates_once(&build_poll_client(), &base, "TESTTOKEN", 0, 0).await;
+            let said = format!("{:#}", refused.unwrap_err());
+            assert_eq!(said, format!("Telegram refused: {code} {why}"));
+            assert_eq!(
+                crate::notify::listener_health::PollFailureKind::classify(&said),
+                kind
+            );
+        }
     }
 
     /// The core leak guard: many polls must reuse ONE pooled connection. A per-poll client (the
