@@ -1798,14 +1798,16 @@ impl ReplySink for BotReplySink {
 /// and the failure/timeout paths are provable without a live model.
 #[async_trait]
 pub trait ReplyComposer: Send + Sync {
-    /// Produce the reply text for `human_message`, grounded in the persona's
-    /// bound session (`session_ref`). Returns `Err` fast on any failure so the
-    /// caller can send the graceful "glitched" follow-up instead of hanging.
+    /// Produce the reply text for `human_message`, which `writer` wrote (a name, or
+    /// empty if nobody knows), grounded in the persona's bound session
+    /// (`session_ref`). Returns `Err` fast on any failure so the caller can send the
+    /// graceful "glitched" follow-up instead of hanging.
     async fn compose(
         &self,
         workgraph_dir: &Path,
         session_ref: &str,
         agent_id: &str,
+        writer: &str,
         human_message: &str,
     ) -> Result<String>;
 }
@@ -1860,6 +1862,8 @@ impl OneshotComposer {
 /// | `memory` | `WG_MEMORY_CONTEXT`  | `memoryInject.buildMemoryContext` (Tier 1)|
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ForwardedContext<'a> {
+    /// Who wrote the message, by name, or empty if nobody knows.
+    pub writer: &'a str,
     /// Recent turns of the originating conversation (task `nora-clarify-engine`).
     pub thread: Option<&'a str>,
     /// The parsed Dinners table + today/tomorrow markers (task
@@ -1881,6 +1885,7 @@ fn build_compose_prompt(
     workgraph_dir: &Path,
     session_ref: &str,
     agent_id: &str,
+    writer: &str,
     human_message: &str,
 ) -> String {
     // THREAD CONTEXT (task nora-clarify-engine, fix 2): the gateway forwards the
@@ -1937,6 +1942,7 @@ fn build_compose_prompt(
         human_message,
         chrono::Local::now().naive_local(),
         ForwardedContext {
+            writer,
             thread: thread.as_deref(),
             week: week.as_deref(),
             memory: memory.as_deref(),
@@ -1955,9 +1961,10 @@ pub fn compose_prompt_preview(
     workgraph_dir: &Path,
     session_ref: &str,
     agent_id: &str,
+    writer: &str,
     human_message: &str,
 ) -> String {
-    build_compose_prompt(workgraph_dir, session_ref, agent_id, human_message)
+    build_compose_prompt(workgraph_dir, session_ref, agent_id, writer, human_message)
 }
 
 /// [`build_compose_prompt`] with the household's local time injected, so the
@@ -1972,6 +1979,7 @@ fn build_compose_prompt_at(
     forwarded: ForwardedContext<'_>,
 ) -> String {
     let ForwardedContext {
+        writer,
         thread: thread_context,
         week: week_context,
         memory: memory_context,
@@ -1996,7 +2004,13 @@ fn build_compose_prompt_at(
     if !said.is_empty() {
         prompt.push_str("Recent conversation:\n");
         for line in &said {
-            let who = if line.by_us { "You" } else { "Human" };
+            let who = if line.by_us {
+                "You"
+            } else if line.private && !writer.is_empty() {
+                writer
+            } else {
+                "Human"
+            };
             let today = line.when.date() == now.date();
             let when = if today { "" } else { " (yesterday)" };
             prompt.push_str(&format!("{who}{when}: {}\n", line.text));
@@ -2067,7 +2081,7 @@ fn build_compose_prompt_at(
          questions, or things you can answer directly.\n\n",
     );
     if let Ok(house) = House::new(workgraph_dir) {
-        prompt.push_str(&questions::instructions(&questions::open(&house)));
+        prompt.push_str(&questions::instructions(&questions::open(&house, writer)));
     }
 
     // DATE ANCHOR (rule 1b): ALWAYS ground the persona in today's local date and
@@ -2158,6 +2172,11 @@ fn build_compose_prompt_at(
         }
     }
 
+    if !writer.is_empty() {
+        prompt.push_str(&format!(
+            "The message below is from {writer}, so \"I\", \"me\" and \"my\" in it mean {writer}.\n"
+        ));
+    }
     prompt.push_str(&format!("Message: {}\n\nYour reply:", human_message.trim()));
     prompt
 }
@@ -2165,6 +2184,8 @@ fn build_compose_prompt_at(
 /// One line of a conversation with a helper.
 struct Said {
     by_us: bool,
+    /// It is from the chat of one person with the helper.
+    private: bool,
     when: chrono::NaiveDateTime,
     text: String,
 }
@@ -2191,10 +2212,12 @@ fn said_before(
     let line = |m: &chat::ChatMessage, by_us: bool| {
         let when = chrono::DateTime::parse_from_rfc3339(&m.timestamp).ok()?;
         let when = when.with_timezone(&chrono::Local).naive_local();
-        let may_know = private_chat(&m.request_id).is_none_or(|chat| Some(chat) == here);
+        let chat = private_chat(&m.request_id);
+        let may_know = chat.is_none() || chat == here;
         let recent = now - when < chrono::Duration::hours(24);
         (Some(m.request_id.as_str()) != this && may_know && recent).then(|| Said {
             by_us,
+            private: chat.is_some(),
             when,
             text: m.content.trim().to_string(),
         })
@@ -2231,18 +2254,20 @@ impl ReplyComposer for OneshotComposer {
         workgraph_dir: &Path,
         session_ref: &str,
         agent_id: &str,
+        writer: &str,
         human_message: &str,
     ) -> Result<String> {
         let config = self.config.clone();
         let model = self.model_spec.clone();
         let timeout = self.timeout_secs;
         let dir = workgraph_dir.to_path_buf();
-        let [session, agent, message] = [session_ref, agent_id, human_message].map(str::to_string);
+        let [session, agent, writer, message] =
+            [session_ref, agent_id, writer, human_message].map(str::to_string);
         // `run_model_oneshot` is synchronous and spawns+waits a child CLI, so it
         // must run on a blocking thread rather than stalling the async runtime.
         // The prompt may wait as well, for the shopping list.
         let result = tokio::task::spawn_blocking(move || {
-            let prompt = build_compose_prompt(&dir, &session, &agent, &message);
+            let prompt = build_compose_prompt(&dir, &session, &agent, &writer, &message);
             crate::service::llm::run_model_oneshot(&config, &model, &prompt, timeout)
         })
         .await
@@ -2956,7 +2981,8 @@ async fn run_composed_turn(
         local_date,
     );
 
-    let compose = composer.compose(workgraph_dir, session_ref, agent_id, human_message);
+    let writer = &origin.requester;
+    let compose = composer.compose(workgraph_dir, session_ref, agent_id, writer, human_message);
     tokio::pin!(compose);
 
     let start = Instant::now();
@@ -3284,7 +3310,13 @@ async fn finalize_composed_reply(
                 // directive this time.
                 let retry_msg = parity::retry_message(human_message, &reply_text);
                 match composer
-                    .compose(workgraph_dir, session_ref, agent_id, &retry_msg)
+                    .compose(
+                        workgraph_dir,
+                        session_ref,
+                        agent_id,
+                        &origin.requester,
+                        &retry_msg,
+                    )
                     .await
                 {
                     Ok(retry_raw) => {
@@ -4467,6 +4499,7 @@ mod tests {
             _workgraph_dir: &Path,
             _session_ref: &str,
             _agent_id: &str,
+            _writer: &str,
             _human_message: &str,
         ) -> Result<String> {
             if !self.delay.is_zero() {
@@ -4505,6 +4538,7 @@ mod tests {
             _workgraph_dir: &Path,
             _session_ref: &str,
             _agent_id: &str,
+            _writer: &str,
             _human_message: &str,
         ) -> Result<String> {
             let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -5527,6 +5561,7 @@ domains = ["calendar", "coordination"]
                 _workgraph_dir: &Path,
                 _session_ref: &str,
                 _agent_id: &str,
+                _writer: &str,
                 _human_message: &str,
             ) -> Result<String> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
@@ -8518,7 +8553,7 @@ domains = ["calendar", "coordination", "shopping"]
         );
 
         // Replayed into the next turn's prompt so the claim is honoured.
-        let next = build_compose_prompt(&wg, &uuid, "otto", "what's for dinner?");
+        let next = build_compose_prompt(&wg, &uuid, "otto", "", "what's for dinner?");
         assert!(next.to_lowercase().contains("correction"), "prompt: {next}");
         assert!(next.contains("Clara is not logged"));
     }
@@ -8568,7 +8603,7 @@ domains = ["calendar", "coordination", "shopping"]
                 chat::append_outbox_ref(&wg, &uuid, reply, id).unwrap();
             }
         };
-        let prompt = |message: &str| build_compose_prompt(&wg, &uuid, "otto", message);
+        let prompt = |message: &str| build_compose_prompt(&wg, &uuid, "otto", "Theo", message);
         turn(
             "tg-111-1-111",
             "a surprise for Clara",
@@ -8593,9 +8628,10 @@ domains = ["calendar", "coordination", "shopping"]
             parity::retry_message("what did I ask you?", "I'll look"),
         ] {
             let said = prompt(&message);
-            let before = "Human: a surprise for Clara\nYou: My lips are sealed";
+            let before = "Theo: a surprise for Clara\nYou: My lips are sealed";
             assert!(said.contains(before), "{said}");
-            assert!(!said.contains("Human: what did I ask you?"), "{said}");
+            assert!(!said.contains("Theo: what did I ask you?"), "{said}");
+            assert!(said.contains("The message below is from Theo"), "{said}");
         }
         // In the family group, on the website and in Clara's chat nobody hears of it.
         for asks in [

@@ -1,4 +1,6 @@
 """Questions to somebody in the family, and what happens with the answers."""
+import json
+
 from house import BEN, GROUP, KIM, SAM, HouseTest
 
 
@@ -45,6 +47,21 @@ class Questions(HouseTest):
         [told] = self.told(f"{asking}-answered")
         self.assertIn("lemon cake and two chairs", told)
         self.assertIn("Make it so.", told, "what the house does with an answer")
+
+    def test_one_answered_in_passing(self):
+        asking = self.add("Ada here - what should we bring on Sunday?", "--assign", "Sam")
+        self.asked("Sunday")
+        told = lambda who: self.casa("telegram", "compose-prompt", "--sender", who, "--message", "hi")
+        self.assertIn(f"- [{asking}] Ada here", told("Sam").stdout)
+        self.assertNotIn(asking, told("Kim").stdout, "nobody asked Kim")
+
+        says = f"Lovely, thank you!\nANSWER [{asking}]: a lemon cake"
+        (self.dir / "claude-says").write_text(json.dumps(says))
+        self.telegram.writes(SAM, BEN, "I'll make a lemon cake for Sunday")
+        self.until_done(asking, f"{asking}-answered")
+        self.assertIn("a lemon cake", self.told(f"{asking}-answered")[0])
+        self.assertIn("The message below is from Sam", self.told("chat")[0])
+        self.assertFalse([m for m in self.telegram.to(SAM) if "ANSWER" in m.text])
 
     def test_answers_from_the_kitchen_screen_are_applied_one_at_a_time(self):
         tasks = [

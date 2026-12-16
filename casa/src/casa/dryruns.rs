@@ -118,6 +118,7 @@ pub fn run_conversation_dryrun(
             _wg: &Path,
             _session_ref: &str,
             _agent_id: &str,
+            _writer: &str,
             _message: &str,
         ) -> Result<String> {
             Ok(self.0.clone())
@@ -128,7 +129,14 @@ pub fn run_conversation_dryrun(
     struct FailingComposer;
     #[async_trait::async_trait]
     impl convo::ReplyComposer for FailingComposer {
-        async fn compose(&self, _wg: &Path, _s: &str, _a: &str, _m: &str) -> Result<String> {
+        async fn compose(
+            &self,
+            _wg: &Path,
+            _s: &str,
+            _a: &str,
+            _writer: &str,
+            _m: &str,
+        ) -> Result<String> {
             anyhow::bail!("induced compose failure (--compose-error)")
         }
     }
@@ -549,6 +557,7 @@ pub fn run_discuss(workgraph_dir: &Path, message: &str, json: bool) -> Result<()
 /// can assert on the blocks without pattern-matching prose.
 pub fn run_compose_prompt(
     workgraph_dir: &Path,
+    sender: &str,
     message: &str,
     agent: Option<&str>,
     session: Option<&str>,
@@ -574,6 +583,7 @@ pub fn run_compose_prompt(
         workgraph_dir,
         session_ref,
         agent_id,
+        sender.trim(),
         message,
     );
 

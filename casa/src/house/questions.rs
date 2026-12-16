@@ -226,30 +226,29 @@ pub fn settle_now(wg: &Path, id: &str) {
     }
 }
 
-/// A question that is still open: its task, who it is for, and what it says.
+/// A question that is still open: its task, and what it says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Open {
     pub id: String,
-    pub who: String,
     pub text: String,
 }
 
-/// The latest open questions, for the helper who is talking with the family.
-pub fn open(house: &House) -> Vec<Open> {
+/// The latest open questions to `person`, for the helper who is talking with them. Nobody else hears
+/// of them: they were asked in that person's own chat.
+pub fn open(house: &House, person: &str) -> Vec<Open> {
     let Ok(graph) = house.graph() else {
         return vec![];
     };
     let mut open: Vec<_> = graph.tasks().filter(|t| waits_for_person(t)).collect();
     open.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    let named = open.into_iter().filter_map(|t| {
+    let theirs = open.into_iter().filter_map(|t| {
         let who = people::assigned(house, t.agent.as_deref()?).ok()??;
-        Some(Open {
+        who.name.eq_ignore_ascii_case(person).then(|| Open {
             id: t.id.clone(),
-            who: who.name,
             text: t.title.clone(),
         })
     });
-    named.take(8).collect()
+    theirs.take(8).collect()
 }
 
 /// What that helper writes on a line of its own when the person has answered one of them.
@@ -262,10 +261,10 @@ pub fn instructions(open: &[Open]) -> String {
     }
     let list: Vec<_> = open
         .iter()
-        .map(|q| format!("- [{}] (for {}) {}", q.id, q.who, q.text))
+        .map(|q| format!("- [{}] {}", q.id, q.text))
         .collect();
     format!(
-        "The house has asked these and is still waiting for an answer:\n{}\nIf the message below \
+        "The house has asked them this and is still waiting for an answer:\n{}\nIf the message below \
          answers one of them, tell them you got it, and on a separate line at the end write \
          `{MARKER} [<the part in square brackets>]: <their answer, complete enough to understand \
          on its own>`. That line is removed before they see your reply, and the house takes it \
@@ -288,7 +287,7 @@ pub fn read_marker(line: &str) -> Option<(String, String)> {
 
 /// Record what the helper understood, if that question is still open.
 pub fn answered_in_chat(house: &House, from: &str, id: &str, text: &str) -> Result<bool> {
-    if text.is_empty() || !open(house).iter().any(|q| q.id == id) {
+    if text.is_empty() || !open(house, from).iter().any(|q| q.id == id) {
         return Ok(false);
     }
     record(house, id, from, text)?;
@@ -322,9 +321,8 @@ mod tests {
         assert_eq!(instructions(&[]), "");
         let q = Open {
             id: "t1".into(),
-            who: "Ada".into(),
             text: "Are you home on Friday?".into(),
         };
-        assert!(instructions(&[q]).contains("- [t1] (for Ada) Are you home on Friday?"));
+        assert!(instructions(&[q]).contains("- [t1] Are you home on Friday?"));
     }
 }

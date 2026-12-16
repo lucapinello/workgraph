@@ -35,7 +35,7 @@ class Chat(HouseTest):
             self.until("Ada answers", lambda: len(self.telegram.to(SAM)) == times)
             time.sleep(1.1)  # the same words in the same second are the same message
         self.assertEqual({m.text for m in self.telegram.to(SAM)}, {"Pasta tonight."})
-        self.assertIn("Human: what's for dinner?\nYou: Pasta tonight.\n", self.told("chat")[1])
+        self.assertIn("Sam: what's for dinner?\nYou: Pasta tonight.\n", self.told("chat")[1])
 
     def test_a_piece_of_work(self):
         self.claude_will_say("Let me see.\nTASK_CREATE: find a cake for Saturday")

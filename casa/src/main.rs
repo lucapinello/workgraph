@@ -318,10 +318,12 @@ fn main() -> Result<()> {
             }
             TelegramCommands::ComposePrompt {
                 message,
+                sender,
                 agent,
                 session,
             } => casa::dryruns::run_compose_prompt(
                 &workgraph_dir,
+                &sender,
                 &message,
                 agent.as_deref(),
                 session.as_deref(),

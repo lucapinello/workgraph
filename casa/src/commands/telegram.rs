@@ -6966,6 +6966,7 @@ domains = ["coordination"]
                 _workgraph_dir: &Path,
                 _session_ref: &str,
                 _agent_id: &str,
+                _writer: &str,
                 _human_message: &str,
             ) -> Result<String> {
                 Ok("That sounds good to me.".to_string())

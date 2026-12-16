@@ -1061,6 +1061,10 @@ pub enum TelegramCommands {
         #[arg(long)]
         message: String,
 
+        /// Who wrote it, by name. The house's questions to that person are in the prompt, too.
+        #[arg(long, default_value = "")]
+        sender: String,
+
         /// The persona whose voice the prompt is assembled for. Defaults to the
         /// project-local coordination owner from household.toml.
         #[arg(long)]

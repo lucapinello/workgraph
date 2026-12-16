@@ -202,7 +202,7 @@ async fn compose_bounded(
 ) -> Option<String> {
     match tokio::time::timeout(
         budget,
-        composer.compose(workgraph_dir, session_ref, agent_id, message),
+        composer.compose(workgraph_dir, session_ref, agent_id, "", message),
     )
     .await
     {
@@ -543,6 +543,7 @@ mod tests {
             _dir: &Path,
             _session_ref: &str,
             agent_id: &str,
+            _writer: &str,
             _message: &str,
         ) -> Result<String> {
             match self.replies.get(agent_id) {
@@ -611,6 +612,7 @@ mod tests {
                 _dir: &Path,
                 _session_ref: &str,
                 agent_id: &str,
+                _writer: &str,
                 message: &str,
             ) -> Result<String> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
@@ -695,6 +697,7 @@ mod tests {
                 _dir: &Path,
                 _session_ref: &str,
                 _agent_id: &str,
+                _writer: &str,
                 _message: &str,
             ) -> Result<String> {
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -841,6 +844,7 @@ mod tests {
                 _dir: &Path,
                 _session_ref: &str,
                 agent_id: &str,
+                _writer: &str,
                 message: &str,
             ) -> Result<String> {
                 self.prompts
@@ -1079,6 +1083,7 @@ mod tests {
                 _dir: &Path,
                 _session_ref: &str,
                 agent_id: &str,
+                _writer: &str,
                 _message: &str,
             ) -> Result<String> {
                 let call = {
