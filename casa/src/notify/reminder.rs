@@ -542,15 +542,25 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
         return None;
     }
 
-    // "In 3 days" says when, and is no part of what to do.
-    let (ahead, text) = match from_now(&low) {
+    // "In 3 days" says when, and is no part of what to do. Behind the "to" it may be just that, if the time
+    // was said already: "remind me on Friday at 5 to put the roast in an hour early".
+    let to = low.find("remind").unwrap_or(0);
+    let to = low[to..].find(" to ").map(|long| to + long);
+    let ahead = from_now(&low).filter(|(minutes, said)| {
+        let rest = format!("{}{}", &low[..said.start], &low[said.end..]);
+        let day_said = resolve_day(&rest, now.date()).2 != DayKind::None;
+        let hour_said = resolve_time(&rest, now, now.date()).2;
+        let said_already = day_said || (hour_said && minutes.is_some_and(|m| m < A_DAY));
+        !(said_already && to.is_some_and(|to| said.start > to))
+    });
+    let (ahead, text) = match ahead {
         Some((minutes, said)) => {
             let text = format!("{}{}", &text[..said.start], &text[said.end..]);
             let after = Duration::minutes(minutes?);
             if after < Duration::days(1) {
                 return Some(AdHocIntent {
                     due: now.with_nanosecond(0)? + after,
-                    text: extract_body(&text),
+                    text: capitalize(what_to_do(&text)),
                     confirmation: format!("Will do — {} \u{2713}", &low[said]),
                 });
             }
@@ -1558,28 +1568,27 @@ fn nt_opt(h: u32, m: u32) -> Option<NaiveTime> {
 /// (`"remind me Thursday to defrost the trout"` → `"defrost the trout"`), else
 /// strips the leading `remind [me]` and known time words.
 fn extract_body(text: &str) -> String {
+    capitalize(&strip_trailing_time(what_to_do(text)))
+}
+
+/// What comes behind "remind me", as it was said.
+fn what_to_do(text: &str) -> &str {
     let low = text.to_ascii_lowercase();
+    let Some(remind) = low.find("remind") else {
+        return text.trim();
+    };
     // Prefer " to <body>" after the first "remind".
-    if let Some(rpos) = low.find("remind") {
-        if let Some(tpos) = low[rpos..].find(" to ") {
-            let start = rpos + tpos + 4;
-            let body = text[start..].trim();
-            if !body.is_empty() {
-                return capitalize(&strip_trailing_time(body));
-            }
+    if let Some(to) = low[remind..].find(" to ") {
+        let body = text[remind + to + 4..].trim();
+        if !body.is_empty() {
+            return body;
         }
     }
-    // Fallback: drop a leading name + "remind me", keep the rest, strip time words.
-    let mut s = text.trim();
-    if let Some(pos) = low.find("remind") {
-        s = text[pos + "remind".len()..].trim();
-    }
-    let low2 = s.to_ascii_lowercase();
-    if let Some(rest) = low2.strip_prefix("me") {
-        let cut = s.len() - rest.len();
-        s = s[cut..].trim();
-    }
-    capitalize(&strip_trailing_time(s))
+    let rest = text[remind + "remind".len()..].trim();
+    let me = rest
+        .get(..2)
+        .is_some_and(|me| me.eq_ignore_ascii_case("me"));
+    if me { rest[2..].trim() } else { rest }
 }
 
 /// Remove trailing/leading day+time words so the body reads cleanly.
@@ -2095,6 +2104,24 @@ mod tests {
                 dt(2026, 12, 17, 7, 30),
                 "Leave",
                 "tomorrow at 07:30",
+            ),
+            (
+                "remind me tomorrow at 9am to put the roast in an hour early",
+                dt(2026, 12, 17, 9, 0),
+                "Put the roast in an hour early",
+                "tomorrow at 9am",
+            ),
+            (
+                "remind me on Friday at 4pm to put the stew in the oven for 2 hours",
+                dt(2026, 12, 18, 16, 0),
+                "Put the stew in the oven for 2 hours",
+                "Friday at 4pm",
+            ),
+            (
+                "remind me in 20 minutes to buy milk for tonight",
+                dt(2026, 12, 16, 12, 0),
+                "Buy milk for tonight",
+                "in 20 minutes",
             ),
             (
                 "remind me on Friday to water every plant",

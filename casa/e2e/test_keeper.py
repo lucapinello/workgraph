@@ -1,7 +1,8 @@
 """The program that keeps a house running."""
 import json
+import os
 
-from house import HouseTest
+from house import HouseTest, run
 
 
 class Keeper(HouseTest):
@@ -45,6 +46,34 @@ class Keeper(HouseTest):
             self.kill(pid)
         self.assertFalse(self.is_up())
         self.until("it is back after a crash", self.is_up)
+
+    def test_after_a_power_cut(self):
+        self.assertEqual(self.casa("engine", "start").returncode, 0)
+        noted = self.root / ".wg/service/state.json"
+        state = json.loads(noted.read_text())
+        for role in ("service supervise", "service daemon"):
+            for pid, _ in self.programs(role):
+                self.kill(pid)
+        noted.write_text(json.dumps({**state, "pid": os.getpid()}))
+        self.assertTrue(self.is_up(), "WG takes us for its service")
+        self.assertEqual(self.programs("service daemon"), [])
+        self.open_the_house()
+        self.until("it is really back", lambda: self.programs("service daemon"))
+
+    def test_a_house_that_came_to_another_disk(self):
+        git = ["git", "-C", self.root, "-c", "user.name=Sam", "-c", "user.email=sam@example.com"]
+        run([*git, "init", "-q"], self.env, "/")
+        run([*git, "commit", "-q", "--allow-empty", "-m", "Our house"], self.env, "/")
+        started = self.casa("engine", "start")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.casa("engine", "stop")
+        note = self.root / ".git/wg-control-plane/identity.json"
+        place = json.loads(note.read_text())
+        note.write_text(json.dumps({**place, "device": 1, "inode": 1}))
+        self.assertIn("identity_changed", self.wg("service", "start").stderr, "WG alone refuses")
+        started = self.casa("engine", "start")
+        self.assertEqual((started.returncode, self.is_up()), (0, True), started.stderr)
+        self.assertEqual(json.loads(note.read_text()), place)
 
     def test_what_ended_long_ago_leaves_the_task_list(self):
         keeper = self.open_the_house()

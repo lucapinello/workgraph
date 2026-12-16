@@ -1,12 +1,13 @@
 //! The stock WG service of one house: its settings, starting it, stopping it.
 
 use std::path::Path;
+use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use worksgood::config::Config;
 
-use super::{House, stop_all};
+use super::{House, running, stop_all};
 
 /// What a helper is told. It replaces WG's own instructions, which are for programmers: commit,
 /// push, and write to people in the group.
@@ -104,7 +105,14 @@ fn launcher(program: &Path) -> Result<String> {
 pub fn is_running(house: &House) -> Result<bool> {
     let said = house.wg(&["--json", "service", "status"])?;
     let status: Value = serde_json::from_str(&said).context("`wg service status` gave no JSON")?;
-    Ok(status["status"] == "running")
+    Ok(status["status"] == "running" && is_there(house)?)
+}
+
+/// WG takes any program for its service that has the number it wrote down. After a power cut that may be
+/// anybody's, so look for the service itself, or for the supervisor that is about to bring it back.
+fn is_there(house: &House) -> Result<bool> {
+    Ok(!running(house, "service daemon")?.is_empty()
+        || !running(house, "service supervise")?.is_empty())
 }
 
 /// The release of WG that this was built with. It is the only one that it can run: the two share the
@@ -128,7 +136,35 @@ pub fn start(house: &House) -> Result<()> {
     );
     house.check_moved_in()?;
     prepare(house)?;
+    forget_the_old_place(house)?;
+    if !is_there(house)? {
+        forget(&house.wg.join("service/state.json"))?;
+    }
     house.wg(&["service", "start"]).map(drop)
+}
+
+fn forget(file: &Path) -> Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("could not remove {}", file.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// WG notes in the `.git` folder which `.wg` belongs to it, by its place on the disk, and starts with no
+/// other. It is another one after a backup was put back or the house came to another disk, and a Mac may
+/// number its disks anew when it restarts. We know our house by the mark inside, see
+/// [`House::check_moved_in`], so WG may forget the place and note it again.
+fn forget_the_old_place(house: &House) -> Result<()> {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(&house.root);
+    let git = git.args(["rev-parse", "--git-common-dir"]).output();
+    let Some(git) = git.ok().filter(|git| git.status.success()) else {
+        return Ok(()); // Then WG takes no note either.
+    };
+    let git = house.root.join(String::from_utf8(git.stdout)?.trim());
+    forget(&git.join("wg-control-plane/identity.json"))
 }
 
 /// Stop the service and everything that would bring it back.
