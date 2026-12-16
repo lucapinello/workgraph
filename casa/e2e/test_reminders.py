@@ -1,7 +1,7 @@
 """What the house does at a certain time because somebody asked for it, or the plan says so."""
 import datetime
 
-from house import ADA, BEN, GROUP, SAM, HouseTest
+from house import ADA, BEN, GROUP, KIM, SAM, HouseTest
 
 
 class Reminders(HouseTest):
@@ -27,6 +27,19 @@ class Reminders(HouseTest):
         self.assertIn("Take the cake out", reminder.text)
         self.assertEqual(reminder.bot, BEN, "from the one who may write to Sam")
         self.assertEqual(self.telegram.to(GROUP), [])
+
+    def test_remind_somebody_else(self):
+        people = self.root / ".wg/agency/bindings/telegram.yaml"
+        people.write_text(people.read_text().replace("confirmed: false", "confirmed: true"))
+        self.open_the_house("listen")
+        self.telegram.writes(SAM, ADA, "remind Kim in 1 minute to bring the wine")
+        self.telegram.writes(SAM, ADA, "remind us in 1 minute to pack")
+        self.until("Ada promises both", lambda: len(self.heard(SAM, "Will do — I'll remind")) == 2)
+        [wine] = self.until("Kim is reminded", lambda: self.heard(KIM, "⏰"), 150)
+        self.assertIn("Bring the wine (Sam asked me to remind you)", wine.text)
+        [pack] = self.until("everybody is reminded", lambda: self.heard(GROUP, "⏰"), 90)
+        self.assertIn("Pack", pack.text)
+        self.assertEqual(self.heard(SAM, "⏰"), [])
 
     def test_from_the_kitchen_screen_when_the_week_has_no_plan(self):
         kitchen = ("telegram", "web-inbound", "--sender", "Sam", "--default-owner", "ada")

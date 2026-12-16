@@ -37,9 +37,12 @@
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Weekday};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::atomic_file::write_atomic;
@@ -526,6 +529,7 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
     if is_reminder_read(&low)
         || names_past_day(&low)
         || negates_creation(&low)
+        || again_and_again(&low)
         || parse_reminder_cancel(text).is_some()
     {
         return None;
@@ -538,7 +542,27 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
         return None;
     }
 
-    let (date, day_label, day_kind) = resolve_day(&low, now.date());
+    // "In 3 days" says when, and is no part of what to do.
+    let (ahead, text) = match from_now(&low) {
+        Some((minutes, said)) => {
+            let text = format!("{}{}", &text[..said.start], &text[said.end..]);
+            let after = Duration::minutes(minutes?);
+            if after < Duration::days(1) {
+                return Some(AdHocIntent {
+                    due: now.with_nanosecond(0)? + after,
+                    text: extract_body(&text),
+                    confirmation: format!("Will do — {} \u{2713}", &low[said]),
+                });
+            }
+            (Some(now.date() + after), text)
+        }
+        None => (None, text.to_string()),
+    };
+
+    let (date, day_label, day_kind) = match ahead {
+        Some(date) => (date, None, DayKind::Relative),
+        None => resolve_day(&low, now.date()),
+    };
 
     // FAIL CLOSED on a typed date that cannot be honoured as written: one already
     // gone, or one its own weekday word contradicts ("Tuesday, August 3, 2026" —
@@ -557,7 +581,7 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
 
     // Require *some* time signal — a day word or an explicit clock — so bare
     // "remind me to call mum" (no when) is left to the normal composer.
-    if day_label.is_none() && !had_time {
+    if day_kind == DayKind::None && !had_time {
         return None;
     }
 
@@ -578,20 +602,126 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
         match day_kind {
             DayKind::None => (date + Duration::days(1)).and_time(time),
             DayKind::BareWeekday => (date + Duration::days(7)).and_time(time),
-            DayKind::CivilDate => return None,
-            DayKind::Relative | DayKind::NextWeekday => due,
+            // "Today" without a time, said in the afternoon, is a question too.
+            DayKind::CivilDate | DayKind::Relative => return None,
+            DayKind::NextWeekday => due,
         }
     } else {
         due
     };
 
-    let body = extract_body(text);
+    let body = extract_body(&text);
     let confirmation = confirm_line(&day_label, &time_label, due, now);
     Some(AdHocIntent {
         due,
         text: body,
         confirmation,
     })
+}
+
+/// How many minutes from now, and where it says so: "in 20 minutes", "in half an hour", "in two weeks".
+/// Without a number when it cannot be read, as in "in an hour and a half" or "in a few days".
+fn from_now(low: &str) -> Option<(Option<i64>, Range<usize>)> {
+    static IN: LazyLock<Regex> = LazyLock::new(|| {
+        let some = r"\bin ((?:[a-z0-9-]+ ){1,4}?)";
+        let unit = r"(min(?:ute)?|h(?:ou)?r|day|week|month|year)s?\b( and| or)?";
+        Regex::new(&format!("{some}{unit}")).unwrap()
+    });
+    let said = IN.captures(low)?;
+    let long = match &said[2] {
+        "min" | "minute" => Some(1),
+        "hr" | "hour" => Some(60),
+        "day" => Some(A_DAY),
+        "week" => Some(7 * A_DAY),
+        _ => None,
+    };
+    let count = match said[1].trim() {
+        "half an" => long
+            .filter(|_| said[2].starts_with('h'))
+            .map(|hour| hour / 2),
+        many => how_many(many).zip(long).map(|(count, long)| count * long),
+    };
+    let clear = count.filter(|minutes| *minutes > 0 && said.get(3).is_none());
+    Some((clear, said.get(0).unwrap().range()))
+}
+
+const A_DAY: i64 = 24 * 60;
+
+fn how_many(said: &str) -> Option<i64> {
+    let words = [
+        "no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    ];
+    let word = words.iter().position(|word| *word == said);
+    match said {
+        "a" | "an" => Some(1),
+        "a couple of" => Some(2),
+        "fifteen" => Some(15),
+        "twenty" => Some(20),
+        "thirty" => Some(30),
+        _ => word
+            .map(|n| n as i64)
+            .or_else(|| said.parse().ok().filter(|n| *n < 1000)),
+    }
+}
+
+/// "Every Monday" is more than one reminder, and one is all that can be written down here.
+fn again_and_again(low: &str) -> bool {
+    static EVERY: LazyLock<Regex> = LazyLock::new(|| {
+        let often = r"(?:\w*day|morning|afternoon|evening|night|week|month|year)s?";
+        Regex::new(&format!(
+            r"\b(?:every|each) (?:\w+ )?{often}\b|\b(?:daily|weekly)\b"
+        ))
+        .unwrap()
+    });
+    EVERY.is_match(low)
+}
+
+/// Who a reminder is for: the ones named right behind "remind", by their names in this house. An empty name
+/// is everybody at home. `None` is somebody nobody here can write to, such as "the kids".
+pub fn for_whom(text: &str, writer: &str, people: &[&str]) -> Option<Vec<String>> {
+    let low = text.to_lowercase();
+    let (mut rest, named) = match (low.split_once("remind "), low.split_once("reminder for ")) {
+        (Some((_, rest)), _) => (rest, true),
+        (None, Some((_, rest))) => (rest, false),
+        (None, None) => return Some(vec![writer.to_string()]),
+    };
+    let after = |rest: &'_ str, name: &str| {
+        let after = rest.strip_prefix(name)?;
+        let ends =
+            !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '\'' | '\u{2019}'));
+        ends.then(|| rest.len() - after.len())
+    };
+    let everybody = [
+        "us",
+        "everyone",
+        "everybody",
+        "all of us",
+        "both of us",
+        "the family",
+    ];
+    if everybody.iter().any(|all| after(rest, all).is_some()) {
+        return Some(vec![String::new()]);
+    }
+    let known: Vec<(String, &str)> = [("me".to_string(), writer)]
+        .into_iter()
+        .chain(people.iter().map(|name| (name.to_lowercase(), *name)))
+        .collect();
+    let mut whom = Vec::new();
+    while let Some((long, name)) = known
+        .iter()
+        .find_map(|(said, name)| Some((after(rest, said)?, *name)))
+    {
+        if !whom.iter().any(|one| one == name) {
+            whom.push(name.to_string());
+        }
+        rest = rest[long..].trim_start_matches([' ', ',', '&']);
+        rest = rest.strip_prefix("and ").unwrap_or(rest);
+    }
+    match (whom.is_empty(), named) {
+        (false, _) => Some(whom),
+        (true, false) => Some(vec![writer.to_string()]),
+        (true, true) => None,
+    }
 }
 
 /// Turn a parsed intent into a stored [`Reminder`] with a stable ad-hoc id.
@@ -1283,10 +1413,11 @@ fn long_weekday_name(wd: Weekday) -> &'static str {
 /// when there is no day word).
 fn resolve_time(
     low: &str,
-    _now: NaiveDateTime,
-    _date: NaiveDate,
+    now: NaiveDateTime,
+    date: NaiveDate,
 ) -> (NaiveTime, Option<String>, bool) {
     if let Some((t, label)) = parse_explicit_time(low) {
+        let (t, label) = which_half_of_the_day(t, label, low, now, date);
         return (t, Some(label), true);
     }
     // Parts of the day.
@@ -1314,7 +1445,7 @@ fn resolve_time(
 fn parse_explicit_time(low: &str) -> Option<(NaiveTime, String)> {
     // Scan tokens for something clock-shaped.
     let tokens: Vec<&str> = low
-        .split(|c: char| c.is_whitespace() || c == ',')
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '?' | '!'))
         .filter(|t| !t.is_empty())
         .collect();
     for (i, tok) in tokens.iter().enumerate() {
@@ -1502,6 +1633,32 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+/// There are two "at 7" a day. With "tonight" it is the later one, and also when the earlier one is over.
+/// The answer says which it is, so that a wrong guess can be put right.
+fn which_half_of_the_day(
+    time: NaiveTime,
+    label: String,
+    low: &str,
+    now: NaiveDateTime,
+    date: NaiveDate,
+) -> (NaiveTime, String) {
+    let said = label.ends_with("am") || label.ends_with("pm") || label.starts_with("at 0");
+    if said || !(1..=12).contains(&time.hour()) {
+        return (time, label);
+    }
+    let late = ["afternoon", "evening", "tonight", "night"];
+    let late = late.iter().any(|part| contains_word(low, part));
+    let (later, over) = (time + Duration::hours(12), date.and_time(time) <= now);
+    let later = later.hour() >= 12 && (late || (over && date.and_time(later) > now));
+    let time = if later {
+        time + Duration::hours(12)
+    } else {
+        time
+    };
+    let half = if time.hour() < 12 { "am" } else { "pm" };
+    (time, format!("{label}{half}"))
+}
+
 /// Build the one-line confirmation, e.g. `"Will do — Thursday morning ✓"`.
 fn confirm_line(
     day_label: &Option<String>,
@@ -1531,7 +1688,11 @@ fn confirm_line(
     let time_phrase = time_label
         .clone()
         .unwrap_or_else(|| part_of_day(due.time()).to_string());
-    let when = format!("{} {}", day, time_phrase);
+    let when = match (day.as_str(), time_phrase.as_str()) {
+        ("today", "noon") => "today at noon".to_string(),
+        ("today", part) if !part.starts_with("at ") => format!("this {part}"),
+        _ => format!("{day} {time_phrase}"),
+    };
     format!("Will do — {} \u{2713}", when.trim())
 }
 
@@ -1863,6 +2024,129 @@ mod tests {
         assert!(parse_reminder_intent("what's for dinner Thursday?", now).is_none());
         // "remind" but no time signal: leave to the normal composer.
         assert!(parse_reminder_intent("remind me to call mum", now).is_none());
+    }
+
+    #[test]
+    fn what_was_said_is_when_it_comes() {
+        let now = dt(2026, 12, 16, 11, 40);
+        for (said, due, text, promise) in [
+            (
+                "remind me in 20 minutes to check the oven",
+                dt(2026, 12, 16, 12, 0),
+                "Check the oven",
+                "in 20 minutes",
+            ),
+            (
+                "remind me to leave in half an hour",
+                dt(2026, 12, 16, 12, 10),
+                "Leave",
+                "in half an hour",
+            ),
+            (
+                "remind me in an hour to call mum",
+                dt(2026, 12, 16, 12, 40),
+                "Call mum",
+                "in an hour",
+            ),
+            (
+                "remind me in 3 days at 9am to call the vet",
+                dt(2026, 12, 19, 9, 0),
+                "Call the vet",
+                "Saturday at 9am",
+            ),
+            (
+                "remind me to call the vet in two weeks",
+                dt(2026, 12, 30, 9, 0),
+                "Call the vet",
+                "Wednesday, December 30 morning",
+            ),
+            (
+                "can you remind me to pay on Friday at 9:30?",
+                dt(2026, 12, 18, 9, 30),
+                "Pay",
+                "Friday at 9:30am",
+            ),
+            (
+                "remind me tonight to water the plants",
+                dt(2026, 12, 16, 19, 0),
+                "Water the plants",
+                "this evening",
+            ),
+            (
+                "remind me at 7 tonight to call mum",
+                dt(2026, 12, 16, 19, 0),
+                "Call mum",
+                "today at 7pm",
+            ),
+            (
+                "remind me at 7 to call mum",
+                dt(2026, 12, 16, 19, 0),
+                "Call mum",
+                "today at 7pm",
+            ),
+            (
+                "remind me tomorrow at 7 to leave",
+                dt(2026, 12, 17, 7, 0),
+                "Leave",
+                "tomorrow at 7am",
+            ),
+            (
+                "remind me at 07:30 to leave",
+                dt(2026, 12, 17, 7, 30),
+                "Leave",
+                "tomorrow at 07:30",
+            ),
+            (
+                "remind me on Friday to water every plant",
+                dt(2026, 12, 18, 9, 0),
+                "Water every plant",
+                "Friday morning",
+            ),
+        ] {
+            let intent = parse_reminder_intent(said, now).unwrap_or_else(|| panic!("{said}"));
+            let got = (intent.due, intent.text.as_str(), intent.confirmation);
+            assert_eq!(
+                got,
+                (due, text, format!("Will do — {promise} \u{2713}")),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_one_reminder_cannot_do_is_not_promised() {
+        for said in [
+            "remind me every Monday to take the bins out",
+            "remind me each morning at 8 to take my pills",
+            "remind me daily at 8am to take my pills",
+            "remind me in an hour and a half to leave",
+            "remind me in a few days at 9am to buy flowers",
+            "remind me today at 9am to call mum",
+            "remind me today to call mum",
+        ] {
+            let intent = parse_reminder_intent(said, dt(2026, 12, 16, 11, 40));
+            assert!(intent.is_none(), "{said}: {intent:?}");
+        }
+    }
+
+    #[test]
+    fn whom_a_reminder_is_for() {
+        for (said, names) in [
+            ("remind me to call Theo on Friday", "Clara"),
+            ("Set a reminder for Friday: call Theo", "Clara"),
+            ("Otto, remind Theo to bring the wine on Friday", "Theo"),
+            ("set a reminder for Anna Maria on Friday", "Anna Maria"),
+            ("remind Theo and me on Friday to pack", "Theo+Clara"),
+            ("remind us on Friday to pack", ""),
+            ("Remind everyone on Friday to pack", ""),
+            ("remind the kids on Friday to pack", "a helper"),
+            ("remind Theo's mum on Friday to pack", "a helper"),
+            ("remind Theodora on Friday to pack", "a helper"),
+        ] {
+            let whom = for_whom(said, "Clara", &["Theo", "Clara", "Anna Maria"]);
+            let whom = whom.map_or("a helper".to_string(), |whom| whom.join("+"));
+            assert_eq!(whom, names, "{said}");
+        }
     }
 
     // ---- date-reminder-fail: the DM path fails closed on three shapes -----

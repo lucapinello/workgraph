@@ -1986,28 +1986,45 @@ fn try_register_reminder(
         .owner_for_domain(ownership::Domain::Coordination)
         .unwrap_or_default()
         .to_string();
-    // The sender must be a confirmed human; resolve their display name + bot.
-    let binding = bindings.find_by_identity(Some(sender), Some(sender_display));
-    let (recipient, bot) = match binding {
-        Some(b) if b.confirmed => (
-            b.name.clone(),
-            b.bot_id
-                .clone()
-                .unwrap_or_else(|| coordination_owner.clone()),
-        ),
-        _ => return None,
-    };
+    // The sender must be a confirmed human.
+    let known = |person: &&worksgood::agency::TelegramBinding| person.confirmed;
+    let writer = bindings
+        .find_by_identity(Some(sender), Some(sender_display))
+        .filter(known)?;
+    let people: Vec<_> = bindings.bindings.iter().filter(known).collect();
+    let names: Vec<_> = people.iter().map(|person| person.name.as_str()).collect();
+    let whom = reminder::for_whom(body, &writer.name, &names)?;
 
-    let rem = reminder::intent_to_reminder(&intent, &recipient, &bot);
     let path = AdHocStore::path(&root);
     let mut store = AdHocStore::load(&path);
-    if store.add(rem) {
-        if let Err(e) = store.save(&path) {
-            eprintln!("Failed to persist ad-hoc reminder: {e}");
-            return None;
+    let mut added = false;
+    for name in &whom {
+        let mut intent = intent.clone();
+        if !name.is_empty() && *name != writer.name {
+            intent.text += &format!(" ({} asked me to remind you)", writer.name);
         }
+        let person = people.iter().find(|person| person.name == *name);
+        let bot = person.and_then(|person| person.bot_id.clone());
+        let bot = bot.unwrap_or_else(|| coordination_owner.clone());
+        added |= store.add(reminder::intent_to_reminder(&intent, name, &bot));
     }
-    Some(intent.confirmation)
+    if added && let Err(e) = store.save(&path) {
+        eprintln!("Failed to persist ad-hoc reminder: {e}");
+        return None;
+    }
+    if whom == [writer.name.as_str()] {
+        return Some(intent.confirmation);
+    }
+    let whom: Vec<_> = whom
+        .iter()
+        .map(|name| match name.as_str() {
+            "" => "everybody",
+            name if name == writer.name => "you",
+            name => name,
+        })
+        .collect();
+    let promise = format!("Will do — I'll remind {} ", whom.join(" and "));
+    Some(intent.confirmation.replacen("Will do — ", &promise, 1))
 }
 
 /// Handle a SHOPPING-LIST turn typed into the family group before it reaches the
