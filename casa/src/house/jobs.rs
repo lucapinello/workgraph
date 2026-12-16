@@ -406,7 +406,7 @@ fn tick_one<Tz: TimeZone>(
             r.last = Last::Failed;
             r.note = "Everybody finished, but the result is not there.".into();
             news.push(format!(
-                "This didn't work: {}. {} To try again: casa-wg jobs run {}",
+                "This didn't work: {}. {} To try again: casa jobs run {}",
                 job.title, r.note, job.id
             ));
         }

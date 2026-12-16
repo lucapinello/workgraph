@@ -35,8 +35,27 @@ fn prepare(house: &House) -> Result<()> {
 const MADE_BY_CASA: &str = "# Casa writes this file each time it starts WG. Changes here do not \
 last;\n# the household's own settings are in .wg/config.toml.\n";
 
+/// What the helpers run on: the one that was chosen on the setup page or under Settings. Houses
+/// from before may have it only in one of the two other places.
+fn model(own: &Config) -> Result<&str> {
+    let chosen = own.models.default.as_ref().and_then(|m| m.model.as_deref());
+    let places = [
+        chosen,
+        own.coordinator.model.as_deref(),
+        Some(&own.agent.model),
+    ];
+    let mut named = places.into_iter().flatten().filter(|m| !m.is_empty());
+    let model = named.next().unwrap_or("claude:sonnet");
+    ensure!(
+        model.starts_with("claude:"),
+        "the helpers are set to run on {model}, but this Casa runs them on Claude only; choose a \
+         Claude model on the Settings page, under Brains"
+    );
+    Ok(model)
+}
+
 fn for_wg(own: &Config) -> Result<String> {
-    let model = own.coordinator.model.as_ref().unwrap_or(&own.agent.model);
+    let model = model(own)?;
     let settings = json!({
         "schema_version": 1,
         "agent": { "model": model },
@@ -145,6 +164,29 @@ mod tests {
         );
         made.as_table_mut().unwrap().remove("schema_version");
         validate_project_payload(&made, Path::new("worksgood.toml")).unwrap();
+    }
+
+    #[test]
+    fn the_helpers_run_on_what_the_family_chose() {
+        let of = |text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("config.toml"), text).unwrap();
+            model(&Config::load(dir.path()).unwrap()).map(String::from)
+        };
+        let older = "[agent]\nmodel = \"claude:opus\"\n[dispatcher]\nmodel = \"claude:haiku\"\n";
+        let chosen = |m: &str| format!("{older}[models.default]\nmodel = \"{m}\"\n");
+        assert_eq!(of(&chosen("claude:sonnet")).unwrap(), "claude:sonnet");
+        assert_eq!(of(older).unwrap(), "claude:haiku");
+        assert_eq!(
+            of("[agent]\nmodel = \"claude:opus\"\n").unwrap(),
+            "claude:opus"
+        );
+        assert_eq!(of("").unwrap(), "claude:sonnet");
+        let other = of(&chosen("nex:ollama:qwen3")).unwrap_err().to_string();
+        assert!(
+            other.contains("nex:ollama:qwen3") && other.contains("Settings"),
+            "{other}"
+        );
     }
 
     #[test]
