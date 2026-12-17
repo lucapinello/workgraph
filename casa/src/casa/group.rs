@@ -16,7 +16,7 @@ use crate::commands::telegram::project_root;
 use crate::notify::ownership;
 use crate::notify::telegram::TelegramConfig;
 use crate::notify::telegram_conversation::durable_telegram_digest_v1;
-use crate::notify::telegram_group::resolve_mentioned_bot;
+use crate::notify::telegram_group::concierge_bot;
 use anyhow::Result;
 use std::path::Path;
 
@@ -263,10 +263,7 @@ pub async fn run_group_discussion(
     }
 
     let owner_map = ownership::OwnerMap::load(&project_root(workgraph_dir));
-    let synthesizer_bot = owner_map
-        .owner_for_domain(ownership::Domain::Coordination)
-        .and_then(|owner| resolve_mentioned_bot(owner, config))
-        .map(|bot| bot.bot_id);
+    let synthesizer_bot = concierge_bot(config, &owner_map).map(|bot| bot.bot_id);
     let timing = discussion::DiscussionTiming::from_env();
     println!(
         "[{}] discussion round -> {} ({} voice(s), synthesizer {})",

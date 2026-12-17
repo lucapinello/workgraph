@@ -157,7 +157,7 @@ pub fn tell_owner(house: &House, text: &str) -> Result<()> {
 }
 
 /// A group id is negative, and a bot cannot open a chat by @name.
-fn private_chat(person: &TelegramBinding) -> Result<String> {
+pub fn private_chat(person: &TelegramBinding) -> Result<String> {
     let id = person.telegram_user.trim();
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
         bail!("{} has no private chat the house can write to", person.name);

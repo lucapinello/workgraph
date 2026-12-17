@@ -692,6 +692,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         }
     }
     fn om() -> OwnerMap {

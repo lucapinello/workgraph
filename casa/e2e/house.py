@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 from telegram import Telegram
@@ -194,8 +195,16 @@ class HouseTest(unittest.TestCase):
 
     # ── what one can do in the house ──
 
-    def casa(self, *args):
-        return run([CASA_WG, "--dir", self.root / ".wg", *args], self.env, self.root)
+    def casa(self, *args, **env):
+        return run([CASA_WG, "--dir", self.root / ".wg", *args], {**self.env, **env}, self.root)
+
+    def asks_on_the_website(self, text, *how):
+        """Sam writes into the family's chat there, and the gateway hands it over like this."""
+        turn = f"web-turn-{uuid.uuid4()}"
+        said = ("--sender", "Sam", "--message", text, "--default-owner", "ada", *how)
+        done = self.casa("telegram", "web-inbound", *said, WG_TURN_ID=turn)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
 
     def wg(self, *args):
         return run([WG, *args], self.env, self.root)
@@ -263,6 +272,17 @@ class HouseTest(unittest.TestCase):
         except FileNotFoundError:
             return {}
 
+    def newest(self):
+        """What Sam read last."""
+        got = self.telegram.to(SAM)
+        return got[-1].text if got else ""
+
+    def on_the_website(self, word):
+        """The helpers who said this in the family's chat on the website."""
+        pane = self.root / ".casa/group-feed.jsonl"
+        lines = pane.read_text().splitlines() if pane.exists() else []
+        return [m["agentId"] for m in map(json.loads, lines) if word in m["text"]]
+
     def told(self, task, how=False):
         """What each helper that worked on this task was told, or how it was started."""
         files = sorted((self.dir / "told").glob(f"{task}.*"), key=os.path.getmtime)
@@ -293,7 +313,8 @@ class HouseTest(unittest.TestCase):
             if seen := look():
                 return seen
             time.sleep(0.5)
-        logs = [f"--- {f.name}\n{f.read_text()[-1500:]}" for f in self.dir.glob("*.log")]
+        files = [*self.dir.glob("*.log"), *self.root.glob(".wg/casa/*.json")]
+        logs = [f"--- {f.name}\n{f.read_text()[-1500:]}" for f in files]
         return self.fail("\n".join([f"it never happened: {what}", *logs]))
 
     def until_done(self, *ids, seconds=90):

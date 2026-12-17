@@ -23,8 +23,9 @@ use crate::notify::telegram_conversation::durable_telegram_digest_v1;
 use crate::notify::telegram_dedupe::{DedupeKey, DedupeSet};
 use crate::notify::telegram_family_commands as family_commands;
 use crate::notify::telegram_group::{
-    Election, ResolvedBot, elect_group_inbound_with_owner_map, elect_responders_with_owner_map,
-    election_decision_summary, is_discussion_ask, parse_at_mention_tokens, resolve_mentioned_bot,
+    Election, ResolvedBot, bot_for, concierge_bot, elect_group_inbound_with_owner_map,
+    elect_responders_with_owner_map, election_decision_summary, is_discussion_ask,
+    parse_at_mention_tokens, resolve_mentioned_bot,
 };
 use crate::notify::telegram_voice;
 
@@ -448,23 +449,17 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
     let all_bots = config.all_bots();
     crate::notify::telegram::warn_on_dm_chat_ids(&all_bots);
 
-    // Generic replies go out through the project-local coordination owner.
-    // A single legacy bot is unambiguous; a multi-bot household with no
-    // configured coordination owner fails loudly rather than speaking as an
-    // arbitrary first HashMap entry.
+    // Generic replies go out through the bot that speaks for the house.
+    // A single legacy bot is unambiguous; several bots that are nobody's in
+    // household.toml fail loudly rather than speaking as an arbitrary first
+    // HashMap entry.
     let owner_map = ownership::OwnerMap::load(&project_root(dir));
-    let coordination_bot = owner_map
-        .owner_for_domain(ownership::Domain::Coordination)
-        .and_then(|owner| resolve_mentioned_bot(owner, &config));
-    let reply_idx = match coordination_bot
-        .as_ref()
+    let reply_idx = match concierge_bot(&config, &owner_map)
         .and_then(|bot| channels.iter().position(|c| c.bot_id() == bot.bot_id))
     {
         Some(idx) => idx,
         None if channels.len() == 1 => 0,
-        None => anyhow::bail!(
-            "household.toml must assign the coordination domain to one configured Telegram bot"
-        ),
+        None => anyhow::bail!("household.toml names no helper who has one of these Telegram bots"),
     };
 
     println!("Press Ctrl+C to stop\n");
@@ -2469,21 +2464,31 @@ where
     Ok(())
 }
 
-/// The bot and chat for a message. When nobody is named it comes from the one who speaks for the
-/// house, if they have a bot.
-fn speak_for_the_house(
+/// The bot and chat for a message to the family. When nobody is named it comes from the one who speaks
+/// for the house. It goes to their group or, as long as they have none, to whoever looks after the house.
+pub(crate) fn speak_for_the_house(
     workgraph_dir: &Path,
     config: &TelegramConfig,
     chat_id: Option<&str>,
     persona: Option<&str>,
 ) -> Result<(String, TelegramBotConfig, String)> {
-    let house = crate::house::House::new(workgraph_dir).ok();
-    let speaker = house.and_then(|h| crate::house::people::point_of_contact(&h));
-    let by_speaker = speaker.filter(|_| persona.is_none());
-    match by_speaker.and_then(|s| resolve_send_bot(config, chat_id, Some(&s)).ok()) {
-        Some(found) => Ok(found),
-        None => resolve_send_bot(config, chat_id, persona),
-    }
+    use crate::house::{House, people};
+    let house = House::new(workgraph_dir);
+    let speaker = || {
+        let contact = house.as_ref().ok().and_then(people::point_of_contact);
+        let has_a_bot = |who: &String| resolve_send_bot(config, chat_id, Some(who)).is_ok();
+        contact.filter(has_a_bot).or_else(|| {
+            let owner_map = ownership::OwnerMap::load(&project_root(workgraph_dir));
+            concierge_bot(config, &owner_map).map(|bot| bot.bot_id)
+        })
+    };
+    let persona = persona.map(str::to_string).or_else(speaker);
+    let (bot_id, bot, chat) = resolve_send_bot(config, chat_id, persona.as_deref())?;
+    let chat = match resolve_group_chat_id(config, Some(&chat)) {
+        Some(chat) => chat,
+        None => people::private_chat(&people::owner(&house?)?)?,
+    };
+    Ok((bot_id, bot, chat))
 }
 
 pub fn run_send(
@@ -3141,11 +3146,12 @@ fn telegram_physical_turn_key(message: &crate::notify::IncomingMessage) -> Strin
 
 /// Pick the `(bot_id, chat)` a fast-lane confirmation should go out as: the
 /// elected single voice when the ask elected one (so a food edit confirms in the
-/// chef's voice, a workout edit in the coach's), else the first configured bot in
-/// the family group. A fast-lane hit always has *something* to answer with.
+/// chef's voice, a workout edit in the coach's), else whoever speaks for the house.
+/// A fast-lane hit always has *something* to answer with.
 fn fast_lane_reply_target(
     election: &Election,
     config: &TelegramConfig,
+    owner_map: &ownership::OwnerMap,
     target: &str,
 ) -> (String, String) {
     if let Election::One {
@@ -3154,10 +3160,9 @@ fn fast_lane_reply_target(
     {
         return (bot.bot_id.clone(), reply_chat.clone());
     }
-    let bot_id = config
-        .all_bots()
-        .first()
-        .map(|(id, _)| id.clone())
+    let bot_id = concierge_bot(config, owner_map)
+        .map(|bot| bot.bot_id)
+        .or_else(|| config.all_bots().first().map(|(id, _)| id.clone()))
         .unwrap_or_default();
     (bot_id, target.to_string())
 }
@@ -3594,6 +3599,44 @@ fn apply_web_default_owner(
     })
 }
 
+/// The same bots, and that of whoever speaks for the house for every helper who has none yet: on the
+/// website each of them answers. What they say there goes on to the group with their name in front.
+fn everybody_speaks(
+    mut config: TelegramConfig,
+    owner_map: &ownership::OwnerMap,
+    personas: &casa_feed::PersonaCatalog,
+) -> TelegramConfig {
+    let speaker = concierge_bot(&config, owner_map);
+    let Some((_, bot)) = (config.all_bots().into_iter()).find(|(id, _)| {
+        speaker
+            .as_ref()
+            .is_some_and(|speaker| speaker.bot_id == *id)
+    }) else {
+        return config;
+    };
+    let without: Vec<_> = (owner_map.helpers())
+        .filter(|helper| resolve_machine_bot(helper, &config).is_none())
+        .filter(|helper| !config.bots.contains_key(*helper))
+        .collect();
+    for helper in without {
+        let (name, emoji) = personas.identity(helper).unwrap_or_default();
+        let name = format!("{emoji} {name}").trim().to_string();
+        let name = if name.is_empty() {
+            helper.to_string()
+        } else {
+            name
+        };
+        let lent = TelegramBotConfig {
+            agent_id: Some(helper.to_string()),
+            username: None,
+            ..bot.clone()
+        };
+        config.bots.insert(helper.to_string(), lent);
+        config.lent.insert(helper.to_string(), name);
+    }
+    config
+}
+
 pub fn run_web_inbound(
     workgraph_dir: &Path,
     sender: &str,
@@ -3609,7 +3652,10 @@ pub fn run_web_inbound(
     use crate::notify::telegram_conversation as convo;
     use crate::notify::telegram_standup as standup;
 
-    let config = load_telegram_config()?;
+    let root = project_root(workgraph_dir);
+    let owner_map = ownership::OwnerMap::load(&root);
+    let personas = load_feed_persona_catalog(&root);
+    let config = everybody_speaks(load_telegram_config()?, &owner_map, &personas);
     let owner_pin = resolve_owner_pin(owner_pin, &config)?;
 
     // Reply target: an explicit override wins, else the configured family group.
@@ -3619,13 +3665,8 @@ pub fn run_web_inbound(
     // back to the bots map the SAME way every send path does (`resolve_send_bot`,
     // `run_listen`): all family bots point at the one group chat, so the first
     // non-empty bot chat id is that group. See task `urgent-web-inbound`.
-    let target = match resolve_group_chat_id(&config, chat_id_override) {
-        Some(t) => t,
-        None => anyhow::bail!(
-            "no chat id — pass --chat-id, or configure telegram.chat_id / a \
-             [telegram.bots.*] chat_id in notify.toml"
-        ),
-    };
+    // A family without a group reads the answer on the website alone.
+    let target = resolve_group_chat_id(&config, chat_id_override).unwrap_or_default();
 
     // Resolve the web identity to a confirmed human's binding key so the composer
     // treats them as a known human and answers grounded (see `resolve_web_sender`).
@@ -3656,7 +3697,6 @@ pub fn run_web_inbound(
         clarify_window,
     );
 
-    let owner_map = ownership::OwnerMap::load(&project_root(workgraph_dir));
     let (mut election, clarify_continued_body) = match clarification {
         Some(ex) => {
             // Resolve persisted machine identity before running any fresh
@@ -3908,7 +3948,7 @@ pub fn run_web_inbound(
     // exactly as today. Only a confirmed human may trigger a direct write.
     if convo::sender_is_confirmed(workgraph_dir, &auth_sender) {
         let today = chrono::Local::now().date_naive();
-        let (bot_id, chat) = fast_lane_reply_target(&election, &config, &target);
+        let (bot_id, chat) = fast_lane_reply_target(&election, &config, &owner_map, &target);
         let persona = convo::agent_for_bot(&config, &bot_id);
         // The occurrence helper guards the reply before journaling it. Delivery
         // must preserve those exact canonical bytes on an `applied` retry.
@@ -4182,8 +4222,8 @@ pub async fn run_family_command(
         return Ok(());
     }
 
-    // Which bot sends: in a group, the project-local domain owner; in a 1:1,
-    // the bot the user actually messaged. Ambiguous/missing mappings fail
+    // Which bot sends: in a group, the project-local domain owner, or whoever
+    // speaks for them; in a 1:1, the bot the user actually messaged. Ambiguous/missing mappings fail
     // loudly rather than attributing the reply to an arbitrary configured bot.
     let bots = config.all_bots();
     let resolved = if is_group {
@@ -4194,13 +4234,7 @@ pub async fn run_family_command(
                 cmd.domain.slug()
             )
         })?;
-        resolve_mentioned_bot(owner, config).with_context(|| {
-            format!(
-                "configured {} owner '{}' has no Telegram bot",
-                cmd.domain.slug(),
-                owner
-            )
-        })?
+        bot_for(owner, config, &owner_map).context("no helper has one of these Telegram bots")?
     } else {
         let receiving = receiving_channel
             .strip_prefix("telegram:")
@@ -5579,6 +5613,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
 
         let banner = bot_banner(&config);
@@ -5607,6 +5642,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
 
         // No override, empty top-level: resolves the group from the bots map.
@@ -5669,6 +5705,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
 
         let explicit = resolve_machine_bot("relay-a7", &config).unwrap();
@@ -5776,6 +5813,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
         let exchange = |voice: &str| ownership::ClarifyExchange {
             ts: 1_000,
@@ -5901,6 +5939,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
 
         let elected = Election::One {
@@ -6015,6 +6054,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
         let one = |id: &str, addressed_by| Election::One {
             bot: resolve_mentioned_bot(id, &config).unwrap(),
@@ -6516,11 +6556,13 @@ domains = ["coordination"]
     #[test]
     fn proactive_owner_hint_is_empty_without_a_valid_roster() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(crate::casa::digest::coordination_owner_hint(dir.path()), "");
+        let hint =
+            || crate::casa::digest::coordination_owner_hint(dir.path(), &TelegramConfig::default());
+        assert_eq!(hint(), "");
 
         std::fs::write(dir.path().join("household.toml"), "agent = [").unwrap();
         assert_eq!(
-            crate::casa::digest::coordination_owner_hint(dir.path()),
+            hint(),
             "",
             "malformed configuration must not manufacture a persona id",
         );
@@ -6533,6 +6575,7 @@ domains = ["coordination"]
             bot_token: "123:ABC".to_string(),
             chat_id: "-100555".to_string(),
             bots: HashMap::new(),
+            ..Default::default()
         };
         assert_eq!(
             resolve_group_chat_id(&legacy, None).as_deref(),
@@ -6544,6 +6587,7 @@ domains = ["coordination"]
             bot_token: String::new(),
             chat_id: String::new(),
             bots: HashMap::new(),
+            ..Default::default()
         };
         assert_eq!(resolve_group_chat_id(&empty, None), None);
     }
@@ -7416,6 +7460,7 @@ domains = ["coordination"]
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
 
         // A positive DM id (Theo's) is REFUSED and rerouted to the negative group.
@@ -7434,6 +7479,7 @@ domains = ["coordination"]
             bot_token: "123:ABC".to_string(),
             chat_id: "-100555".to_string(),
             bots: HashMap::new(),
+            ..Default::default()
         };
         assert_eq!(clarify_target("5550123456", &legacy), "-100555");
 
@@ -7444,6 +7490,7 @@ domains = ["coordination"]
             bot_token: String::new(),
             chat_id: "42".to_string(),
             bots: HashMap::new(),
+            ..Default::default()
         };
         assert_eq!(clarify_target("5550123456", &no_group), "5550123456");
     }
@@ -7454,6 +7501,7 @@ domains = ["coordination"]
             bot_token: "123456:ABCDEF".to_string(),
             chat_id: "1".to_string(),
             bots: HashMap::new(),
+            ..Default::default()
         };
 
         let banner = bot_banner(&config);
@@ -7466,6 +7514,7 @@ domains = ["coordination"]
             bot_token: String::new(),
             chat_id: String::new(),
             bots: HashMap::new(),
+            ..Default::default()
         };
 
         assert_eq!(bot_banner(&config), "Bots configured: none");
@@ -7491,6 +7540,7 @@ domains = ["coordination"]
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
 
         let (bot_id, bot, chat) = resolve_send_bot(&config, None, None).unwrap();
@@ -7531,6 +7581,7 @@ domains = ["coordination"]
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
 
         // Resolve several times — the pick must never change.
@@ -7559,6 +7610,7 @@ domains = ["coordination"]
             bot_token: "999:LEGACY".to_string(),
             chat_id: "500".to_string(),
             bots,
+            ..Default::default()
         };
 
         let (bot_id, bot, chat) = resolve_send_bot(&config, Some("777"), None).unwrap();
@@ -7573,6 +7625,7 @@ domains = ["coordination"]
             bot_token: String::new(),
             chat_id: String::new(),
             bots: HashMap::new(),
+            ..Default::default()
         };
         let err = resolve_send_bot(&config, None, None)
             .unwrap_err()
@@ -7610,6 +7663,7 @@ domains = ["coordination"]
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
 
         // Without a persona the default fallback would pick "bruno" (< "otto")
@@ -7646,11 +7700,63 @@ domains = ["coordination"]
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
 
         let (bot_id, bot, _chat) = resolve_send_bot(&config, None, Some("otto")).unwrap();
         assert_eq!(bot_id, "otto_concierge_bot");
         assert_eq!(bot.bot_token, "3000000:OTTO");
+    }
+
+    #[test]
+    fn on_the_website_a_helper_without_a_bot_speaks_through_another() {
+        let bot = |token: &str, agent: &str| TelegramBotConfig {
+            bot_token: token.to_string(),
+            chat_id: "-1009".to_string(),
+            agent_id: Some(agent.to_string()),
+            username: Some(format!("{agent}_bot")),
+        };
+        let bots = [("nora", "1:N"), ("chef", "2:B")];
+        let config = TelegramConfig {
+            bots: (bots.iter().zip(["nora", "bruno"]))
+                .map(|((id, token), agent)| (id.to_string(), bot(token, agent)))
+                .collect(),
+            ..Default::default()
+        };
+        let family = ownership::OwnerMap::from_pairs([
+            ("nora", vec!["nutrition"]),
+            ("bruno", vec!["cooking"]),
+            ("mira", vec!["workouts"]),
+            ("otto", vec!["coordination"]),
+        ]);
+        let mira = crate::notify::telegram_standup::HouseholdPersona {
+            id: "mira".to_string(),
+            display_name: "Coach Mira".to_string(),
+            emoji: "🏃".to_string(),
+        };
+        let names = casa_feed::PersonaCatalog::from_personas(vec![mira]);
+
+        let all = everybody_speaks(config.clone(), &family, &names);
+        assert_eq!(all.bots.len(), 4, "one each, and none twice for bruno");
+        let pin = resolve_owner_pin(Some("mira"), &all).unwrap().unwrap();
+        assert_eq!(
+            crate::notify::telegram_conversation::agent_for_bot(&all, &pin.bot_id),
+            "mira"
+        );
+        assert_eq!(
+            all.bots["mira"].bot_token, "1:N",
+            "nora speaks for the house"
+        );
+        assert_eq!(all.signed("mira", "Slowly!"), "🏃 Coach Mira: Slowly!");
+        assert_eq!(all.signed("otto", "Yes."), "otto: Yes.");
+        assert_eq!(all.signed("chef", "Pasta."), "Pasta.", "he has his own");
+        assert_eq!(
+            all.bots["mira"].username, None,
+            "nobody writes to mira there"
+        );
+
+        let nobody = everybody_speaks(TelegramConfig::default(), &family, &names);
+        assert!(nobody.bots.is_empty());
     }
 
     /// The core safety property: a persona-named send NEVER falls back silently.
@@ -7674,6 +7780,7 @@ domains = ["coordination"]
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
 
         let result = resolve_send_bot(&config, None, Some("otto"));
@@ -7702,6 +7809,7 @@ domains = ["coordination"]
             bot_token: "999:LEGACY".to_string(),
             chat_id: "500".to_string(),
             bots: HashMap::new(),
+            ..Default::default()
         };
         let err = resolve_send_bot(&config, None, Some("otto"))
             .unwrap_err()
@@ -10067,8 +10175,9 @@ domains = ["cooking"]
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
-        let hint = crate::casa::digest::coordination_owner_hint(root);
+        let hint = crate::casa::digest::coordination_owner_hint(root, &config);
         let (_, bot_id, _) =
             crate::casa::digest::resolve_dm_target(&config, &bindings, "Household Member", &hint)
                 .unwrap();
@@ -10154,6 +10263,7 @@ domains = ["calendar"]
                 bot_token: String::new(),
                 chat_id: String::new(),
                 bots,
+                ..Default::default()
             };
             assert!(
                 crate::casa::digest::resolve_dm_target(

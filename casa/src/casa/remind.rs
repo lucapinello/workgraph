@@ -20,10 +20,11 @@ use std::path::Path;
 
 use crate::casa::digest::resolve_dm_target;
 use crate::casa::reply_delivery::{FamilyReplyDelivery, ReplyScope};
-use crate::commands::telegram::{load_telegram_config, project_root};
+use crate::commands::telegram::{load_telegram_config, project_root, speak_for_the_house};
 use crate::notify::family_plan;
 use crate::notify::ownership;
 use crate::notify::telegram::TelegramConfig;
+use crate::notify::telegram_group::bot_for;
 use crate::notify::telegram_photo::shopping_now;
 
 /// Parse a `YYYY-MM-DDTHH:MM` (or space-separated) local wall-clock instant.
@@ -38,17 +39,22 @@ pub(crate) fn parse_naive_now(s: &str) -> Option<chrono::NaiveDateTime> {
 /// The chat for a reminder, and the bot that says it.
 ///
 /// It goes to the person it is for, in private. One that names nobody is for everybody, so it goes to
-/// the family's group. `bot` is the helper whose line in the plan it is; if that one has no bot, nobody
-/// else speaks for them. Only a reminder without a helper comes from the person's own bot.
+/// the family's group. `helper` is whose line in the plan it is; without one, it comes from the
+/// person's own bot.
 fn where_to(
+    workgraph_dir: &Path,
     config: &TelegramConfig,
     bindings: &worksgood::agency::TelegramBindingMap,
+    owner_map: &ownership::OwnerMap,
     recipient: &str,
-    bot: &str,
+    helper: &str,
 ) -> Result<(ReplyScope, String, String)> {
+    let speaks = Some(helper).filter(|helper| !helper.is_empty());
+    let speaks = speaks.and_then(|helper| bot_for(helper, config, owner_map));
+    let bot = speaks.as_ref().map_or(helper, |bot| bot.bot_id.as_str());
     if recipient.is_empty() {
         let persona = Some(bot).filter(|bot| !bot.is_empty());
-        let (bot_id, _, chat) = crate::commands::telegram::resolve_send_bot(config, None, persona)?;
+        let (bot_id, _, chat) = speak_for_the_house(workgraph_dir, config, None, persona)?;
         return Ok((ReplyScope::Group, chat, bot_id));
     }
     let (chat, bot_id, _) = resolve_dm_target(config, bindings, recipient, bot)
@@ -164,7 +170,8 @@ pub(crate) fn fire_errands(
                 }
                 Offer::Pending | Offer::Duplicate => continue,
             };
-            match deliver(&delivery, config, bindings, to, &f.errand.bot, &text).await {
+            let helper = &f.errand.bot;
+            match deliver(workgraph_dir, &delivery, config, bindings, owner_map, to, helper, &text).await {
                 Ok(bot) => {
                     sent += 1;
                     let left = shopping.remaining_count();
@@ -199,15 +206,25 @@ pub(crate) fn fire_errands(
 }
 
 /// Send one line to whom it is for, and say which bot did.
+#[allow(clippy::too_many_arguments)]
 async fn deliver(
+    workgraph_dir: &Path,
     delivery: &FamilyReplyDelivery,
     config: &TelegramConfig,
     bindings: &worksgood::agency::TelegramBindingMap,
+    owner_map: &ownership::OwnerMap,
     recipient: &str,
-    bot: &str,
+    helper: &str,
     text: &str,
 ) -> Result<String> {
-    let (scope, chat, bot) = where_to(config, bindings, recipient, bot)?;
+    let (scope, chat, bot) = where_to(
+        workgraph_dir,
+        config,
+        bindings,
+        owner_map,
+        recipient,
+        helper,
+    )?;
     delivery.send(scope, &bot, &chat, text).await?;
     Ok(bot)
 }
@@ -518,9 +535,11 @@ pub fn run_remind(
                 let (rem, text) = (&f.reminder, f.message());
                 let at = chrono::Utc::now().format("%H:%M:%S");
                 match deliver(
+                    workgraph_dir,
                     &delivery,
                     &config,
                     &bindings,
+                    &owner_map,
                     &rem.recipient,
                     &rem.bot,
                     &text,

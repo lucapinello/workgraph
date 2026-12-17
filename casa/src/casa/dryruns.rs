@@ -10,8 +10,8 @@
 
 use crate::notify::ownership;
 use crate::notify::telegram_group::{
-    Election, elect_responders_with_owner_map, is_discussion_ask, parse_at_mention_tokens,
-    resolve_mentioned_bot,
+    Election, concierge_bot, elect_responders_with_owner_map, is_discussion_ask,
+    parse_at_mention_tokens,
 };
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -462,10 +462,7 @@ pub fn run_discuss(workgraph_dir: &Path, message: &str, json: bool) -> Result<()
             .into_iter()
             .map(|m| m.bot_id)
             .collect();
-    let synthesizer_bot = owner_map
-        .owner_for_domain(ownership::Domain::Coordination)
-        .and_then(|owner| resolve_mentioned_bot(owner, &config))
-        .map(|bot| bot.bot_id);
+    let synthesizer_bot = concierge_bot(&config, &owner_map).map(|bot| bot.bot_id);
 
     // (category, plan) — plan is Some only for a discussion round.
     let (category, plan): (&str, Option<discussion::DiscussionPlan>) = match &election {

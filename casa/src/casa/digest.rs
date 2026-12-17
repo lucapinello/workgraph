@@ -17,6 +17,7 @@ use crate::casa::reply_delivery::{
 use crate::engine_ext::BindingLookup;
 use crate::notify::ownership;
 use crate::notify::telegram::{TelegramBotConfig, TelegramConfig};
+use crate::notify::telegram_group::concierge_bot;
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -26,11 +27,9 @@ use crate::commands::telegram::{load_telegram_config, project_root};
 ///
 /// An empty result is intentional: callers then persist no guessed persona and
 /// [`resolve_dm_target`] may use only the recipient's explicit bot binding.
-pub(crate) fn coordination_owner_hint(root: &Path) -> String {
-    ownership::OwnerMap::load(root)
-        .owner_for_domain(ownership::Domain::Coordination)
-        .unwrap_or_default()
-        .to_string()
+pub(crate) fn coordination_owner_hint(root: &Path, config: &TelegramConfig) -> String {
+    let owner_map = ownership::OwnerMap::load(root);
+    concierge_bot(config, &owner_map).map_or_else(String::new, |bot| bot.bot_id)
 }
 
 /// Resolve the DM target (chat + bot) for a proactive nudge to `recipient`, sent
@@ -176,7 +175,7 @@ pub fn run_digest(
         .collect();
 
     let config = load_telegram_config().unwrap_or_default();
-    let coordination_owner = coordination_owner_hint(&root);
+    let coordination_owner = coordination_owner_hint(&root, &config);
     let policy = DigestPolicy::default();
     let store_path = DigestStore::path(&root);
     let mut store = DigestStore::load(&store_path);
@@ -372,6 +371,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
         (config, bindings)
     }

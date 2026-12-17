@@ -63,10 +63,12 @@ class Telegram:
         """What was sent to this person or group, oldest first."""
         return [m for m in self.sent if m.chat == chat]
 
-    def writes(self, person, bot, text, at_name=None):
-        """Somebody writes to one of the helpers."""
+    def writes(self, person, bot, text, at_name=None, group=None):
+        """Somebody writes to one of the helpers, or to a group in which this one hears them."""
         said = {"message_id": self._next(), "text": text, **self._from(person)}
         said["from"]["username"] = at_name
+        if group:
+            said["chat"] = {"id": int(group), "type": "group"}
         if text.startswith("/"):
             length = len(text.split()[0])
             said["entities"] = [{"type": "bot_command", "offset": 0, "length": length}]

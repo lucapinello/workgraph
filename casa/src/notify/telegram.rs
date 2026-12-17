@@ -62,6 +62,9 @@ use super::{Action, ActionStyle, IncomingMessage, MessageId, NotificationChannel
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct TelegramBotConfig {
     pub bot_token: String,
+    /// The family's group. Empty as long as they have none: then there are only private chats, and
+    /// the website.
+    #[serde(default)]
     pub chat_id: String,
     /// Workgraph agent id this bot fronts (e.g. `"nora"`). When `None`, the
     /// bot is a shared/group bot — outbound routing falls back to it when
@@ -95,6 +98,10 @@ pub struct TelegramConfig {
     /// `channel_type()` as `"telegram:<bot_id>"`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub bots: HashMap<String, TelegramBotConfig>,
+    /// Who of the helpers in `bots` only borrows another's bot, and the name that therefore stands
+    /// before their words. Never in the file.
+    #[serde(skip)]
+    pub lent: HashMap<String, String>,
 }
 
 impl TelegramConfig {
@@ -109,6 +116,14 @@ impl TelegramConfig {
             .try_into()
             .context("invalid [telegram] config")?;
         Ok(cfg)
+    }
+
+    /// What somebody says through this bot, as it goes out.
+    pub fn signed(&self, bot_id: &str, text: &str) -> String {
+        match self.lent.get(bot_id) {
+            Some(name) => format!("{name}: {text}"),
+            None => text.to_string(),
+        }
     }
 
     /// Resolve all configured bots into a flat list. The legacy single-bot
@@ -1491,6 +1506,7 @@ mod tests {
             bot_token: token.into(),
             chat_id: chat.into(),
             bots: HashMap::new(),
+            ..Default::default()
         }
     }
 

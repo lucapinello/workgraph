@@ -1676,6 +1676,9 @@ pub async fn send_canonical_reply_once(
     )
 }
 
+/// The "message" of an answer that goes to nobody's Telegram, because the family has no group there.
+const ON_THE_WEBSITE: &str = "website";
+
 /// Production sink: resolves `bot_id` against the config and sends via that
 /// bot's [`TelegramChannel`], falling back to the first configured bot so a
 /// reply always goes out. The token lives only on the channel and is never
@@ -1727,11 +1730,16 @@ fn resolve_reply_bot<'a>(
 #[async_trait]
 impl ReplySink for BotReplySink {
     async fn send(&self, bot_id: &str, chat_id: &str, text: &str) -> Result<Option<String>> {
+        if chat_id.is_empty() {
+            return Ok(Some(ON_THE_WEBSITE.to_string()));
+        }
         let bots = self.config.all_bots();
         let (id, bot) = resolve_reply_bot(&bots, bot_id)
             .ok_or_else(|| anyhow::anyhow!("no Telegram bots configured — cannot reply"))?;
         let channel = TelegramChannel::from_bot(id.clone(), bot.clone());
-        let mid = channel.send_text(chat_id, text).await?;
+        let mid = channel
+            .send_text(chat_id, &self.config.signed(id, text))
+            .await?;
         Ok(Some(mid.0))
     }
 
@@ -1740,10 +1748,14 @@ impl ReplySink for BotReplySink {
     }
 
     async fn edit(&self, bot_id: &str, chat_id: &str, message_id: &str, text: &str) -> Result<()> {
+        if message_id == ON_THE_WEBSITE {
+            return Ok(());
+        }
         let bots = self.config.all_bots();
         let (id, bot) = resolve_reply_bot(&bots, bot_id)
             .ok_or_else(|| anyhow::anyhow!("no Telegram bots configured — cannot edit"))?;
         let channel = TelegramChannel::from_bot(id.clone(), bot.clone());
+        let text = &self.config.signed(id, text);
         // THE FALLBACK IS FOR A PROVEN EDIT FAILURE, AND ONLY THAT.
         //
         // This used to catch EVERY edit error and immediately post a fresh
@@ -4583,6 +4595,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots: map,
+            ..Default::default()
         }
     }
 

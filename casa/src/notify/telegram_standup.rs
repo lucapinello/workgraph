@@ -486,6 +486,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         }
     }
 
@@ -522,6 +523,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         };
         let roster = plan_roster(&cfg, &fixture_personas()).unwrap();
         for member in &roster {
@@ -598,6 +600,7 @@ mod tests {
             bot_token: "LEGACY".to_string(),
             chat_id: "-100".to_string(),
             bots: HashMap::new(),
+            ..Default::default()
         };
         let one = vec![fixture_personas().remove(0)];
         let roster = plan_roster(&cfg, &one).unwrap();

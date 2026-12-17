@@ -153,15 +153,11 @@ impl RouterStrategy for PatternStrategy {
     }
 }
 
-/// The project's coordination owner resolved to a configured bot — the documented home of an
-/// unaddressed ask, and therefore where a model-justified answer is delivered. Returns `None` when
-/// no concierge is configured, in which case the caller keeps the ladder's silence rather than
-/// inventing a voice.
+/// The bot that speaks for the house — the documented home of an unaddressed ask, and therefore
+/// where a model-justified answer is delivered. Returns `None` when there is none, in which case the
+/// caller keeps the ladder's silence rather than inventing a voice.
 pub fn concierge_for(req: &RoutingRequest<'_>) -> Option<ResolvedBot> {
-    let owner = req
-        .owner_map
-        .owner_for_domain(crate::notify::ownership::Domain::Coordination)?;
-    crate::notify::telegram_group::resolve_mentioned_bot(owner, req.config)
+    crate::notify::telegram_group::concierge_bot(req.config, req.owner_map)
 }
 
 /// An ordered set of strategies. First definite answer wins.
@@ -242,6 +238,7 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots,
+            ..Default::default()
         }
     }
 

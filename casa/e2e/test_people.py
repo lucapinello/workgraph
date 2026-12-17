@@ -1,7 +1,8 @@
 """Questions to somebody in the family, and what happens with the answers."""
+import datetime
 import json
 
-from house import BEN, GROUP, KIM, SAM, HouseTest
+from house import BEN, BOT, GROUP, KIM, SAM, HouseTest
 
 
 class Questions(HouseTest):
@@ -15,9 +16,6 @@ class Questions(HouseTest):
             f"Sam is asked: {word}",
             lambda: next((m for m in self.telegram.to(SAM) if word in m.text and m.markup), None),
         )
-
-    def newest(self):
-        return self.telegram.to(SAM)[-1].text
 
     def test_one_with_buttons(self):
         question = "Ada here - are you home on Friday?"
@@ -103,3 +101,62 @@ class Questions(HouseTest):
         self.telegram.writes(KIM, BEN, "good morning", at_name="Kim_L")
         asked = lambda: [m for m in self.telegram.to(KIM) if "are you in" in m.text]
         self.until("Kim gets the question", asked)
+
+
+class NotEverybodyHasABot(HouseTest):
+    """Telegram lets nobody make many bots at once, so a family begins with some of them."""
+
+    def setUp(self):
+        super().setUp()
+        family = self.root / "household.toml"
+        cleo = '[[agent]]\nid = "cleo"\nname = "Cleo"\nemoji = "🏃"\ndomains = ["workouts"]\n'
+        family.write_text(f"{family.read_text()}\n{cleo}")
+        bots = [BOT.format(name=n, id=i, group=GROUP) for n, i in (("cleo", "333"), ("ben", BEN))]
+        (self.root / ".wg/notify.toml").write_text("".join(bots))
+
+    def test_the_others_speak_for_the_one_who_has_none(self):
+        in_two_minutes = datetime.datetime.now() + datetime.timedelta(minutes=2)
+        self.plan(in_two_minutes, "⏰ Put the bins out")  # Ada's, like the whole calendar
+        (self.dir / "claude-says").write_text(json.dumps("Only the bins."))
+        self.open_the_house("listen")
+        self.telegram.writes(SAM, BEN, "what's on the calendar today?", group=GROUP)
+        heard = lambda word: [m.bot for m in self.telegram.to(GROUP) if word in m.text]
+        self.until("somebody answers", lambda: heard("Only the bins."))
+        self.until("somebody reminds them", lambda: heard("Put the bins out"), 200)
+        self.assertEqual({m.bot for m in self.telegram.sent}, {BEN}, "the family's next helper")
+
+    def test_on_the_website_each_of_them_answers(self):
+        (self.dir / "claude-says").write_text(json.dumps("Slowly, and not too far."))
+        self.open_the_house()
+        self.asks_on_the_website("Ada, how do I begin to run?", "--owner", "ada")
+        self.assertEqual(self.on_the_website("Slowly"), ["ada"])
+        [copy] = self.telegram.to(GROUP)
+        self.assertEqual((copy.bot, copy.text), (BEN, "🗓 Ada: Slowly, and not too far."))
+
+
+class NoGroupYet(HouseTest):
+    """A family whose members only write to the helpers one by one."""
+
+    def setUp(self):
+        super().setUp()
+        bots = self.root / ".wg/notify.toml"
+        bots.write_text(bots.read_text().replace(f'chat_id = "{GROUP}"\n', ""))
+        (self.dir / "claude-says").write_text(json.dumps("Pasta with lemon."))
+
+    def test_they_are_answered_where_they_write(self):
+        self.open_the_house("listen")
+        self.telegram.writes(SAM, BEN, "Any idea for dinner?")
+        self.until("an answer in private", lambda: self.newest() == "Pasta with lemon.")
+
+        self.asks_on_the_website("Ben, and for tomorrow?")
+        self.assertEqual(self.on_the_website("lemon"), ["ben"])
+        self.assertEqual(len(self.telegram.sent), 1, "what they ask there, they read there")
+
+    def test_what_is_for_everybody_goes_to_whoever_looks_after_the_house(self):
+        in_a_minute = datetime.datetime.now() + datetime.timedelta(minutes=1)
+        self.plan(in_a_minute, "⏰ Put the bins out")
+        self.open_the_house()
+        self.until("Sam is reminded", lambda: "Put the bins out" in self.newest(), 150)
+        asked = self.casa("feedback", "ask", "--dish", "Lentil soup", "--force", "--send")
+        self.assertEqual(asked.returncode, 0, asked.stderr)
+        self.assertIn("entil soup", self.newest())

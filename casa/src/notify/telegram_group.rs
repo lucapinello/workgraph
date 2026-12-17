@@ -2176,16 +2176,30 @@ fn social_single_voice(
     })
 }
 
-/// Resolve the project's coordination owner to a configured Telegram bot.
+/// The bot that speaks for the house: the one of the helper who coordinates or, as long as that one
+/// has none, the first in household.toml who has. A family may finish its setup with only some of the
+/// bots, because Telegram lets nobody make many of them at once.
 ///
-/// Missing/malformed household configuration yields `None`; it never invents a
-/// persona id or silently chooses a different configured voice.
-fn concierge_bot(
+/// `None` without a roster that can be read: no persona is ever invented.
+pub fn concierge_bot(
     config: &TelegramConfig,
     owner_map: &crate::notify::ownership::OwnerMap,
 ) -> Option<ResolvedBot> {
-    let owner = owner_map.owner_for_domain(crate::notify::ownership::Domain::Coordination)?;
-    resolve_mentioned_bot(owner, config)
+    owner_map
+        .owner_for_domain(crate::notify::ownership::Domain::Coordination)
+        .into_iter()
+        .chain(owner_map.helpers())
+        .find_map(|helper| resolve_mentioned_bot(helper, config))
+}
+
+/// The bot that says what `helper` has to say: their own or, without one, the one that speaks for
+/// the house.
+pub fn bot_for(
+    helper: &str,
+    config: &TelegramConfig,
+    owner_map: &crate::notify::ownership::OwnerMap,
+) -> Option<ResolvedBot> {
+    resolve_mentioned_bot(helper, config).or_else(|| concierge_bot(config, owner_map))
 }
 
 pub fn elect_responders_with_owner_map(
@@ -2212,9 +2226,9 @@ pub fn elect_responders_with_owner_map(
     if !is_group {
         return Election::Private;
     }
-    let reply_chat = match chat_id {
-        Some(c) if !c.is_empty() => c.to_string(),
-        _ => return Election::Silence(SilenceReason::NoChatId),
+    // An empty one is the website of a family without a group: there it is answered all the same.
+    let Some(reply_chat) = chat_id.map(str::to_string) else {
+        return Election::Silence(SilenceReason::NoChatId);
     };
 
     // b. @mention — the most explicit signal; mention beats name-in-text.
@@ -2617,11 +2631,86 @@ mod tests {
             bot_token: String::new(),
             chat_id: String::new(),
             bots: map,
+            ..Default::default()
         }
     }
 
     fn entities(json: &str) -> serde_json::Value {
         serde_json::from_str(json).unwrap()
+    }
+
+    // ---- A family that doesn't have all the bots yet ----------------------
+
+    fn with_bots_for(helpers: &[&str]) -> TelegramConfig {
+        let bots: Vec<_> = helpers
+            .iter()
+            .map(|h| (*h, "-1009", Some(*h), None))
+            .collect();
+        cfg_with_bots(&bots)
+    }
+
+    fn the_family() -> OwnerMap {
+        OwnerMap::from_pairs([
+            ("nora", vec!["nutrition"]),
+            ("bruno", vec!["meals"]),
+            ("mira", vec!["workouts"]),
+            ("otto", vec!["coordination", "calendar"]),
+        ])
+    }
+
+    #[test]
+    fn whoever_has_a_bot_speaks_for_the_house() {
+        let speaks = |helpers: &[&str]| {
+            concierge_bot(&with_bots_for(helpers), &the_family()).map(|bot| bot.bot_id)
+        };
+        assert_eq!(
+            speaks(&["nora", "otto"]).unwrap(),
+            "otto",
+            "they coordinate"
+        );
+        assert_eq!(
+            speaks(&["mira", "bruno"]).unwrap(),
+            "bruno",
+            "in the family's order"
+        );
+        assert!(speaks(&[]).is_none());
+        let nobody = OwnerMap::default();
+        assert!(concierge_bot(&with_bots_for(&["nora"]), &nobody).is_none());
+    }
+
+    #[test]
+    fn somebody_answers_for_a_helper_without_a_bot() {
+        let answers = |helpers: &[&str], text: &str| {
+            let config = with_bots_for(helpers);
+            let (group, chat) = (Some("group"), Some("-1009"));
+            let family = the_family();
+            match elect_responders_with_owner_map(
+                group,
+                chat,
+                text,
+                &[],
+                None,
+                false,
+                2,
+                &config,
+                &family,
+            ) {
+                Election::One { bot, .. } => bot.bot_id,
+                other => panic!("{text}: {other:?}"),
+            }
+        };
+        assert_eq!(
+            answers(&["mira", "nora"], "what's on the calendar today?"),
+            "nora"
+        );
+        assert_eq!(
+            answers(&["mira", "otto"], "what's for dinner tonight?"),
+            "otto"
+        );
+        assert_eq!(
+            answers(&["nora", "otto"], "what's for dinner tonight?"),
+            "nora"
+        );
     }
 
     // ---- Test 1: mention parse -------------------------------------------

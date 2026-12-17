@@ -719,6 +719,11 @@ impl OwnerMap {
         None
     }
 
+    /// Everybody's id, in roster order.
+    pub fn helpers(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|(id, _)| id.as_str())
+    }
+
     /// Household-authored `(persona id, display name)` pairs in roster order.
     ///
     /// Missing names simply do not appear. Callers must retain id/handle
