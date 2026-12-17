@@ -16,10 +16,13 @@ commit="$(git rev-parse HEAD)"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' ../Cargo.toml | head -1)"
 wg="wg-v$version-$target"
 name="casa-engine-$version-$target"
-official="https://github.com/graphwork/wg/releases/download/v$version"
+wg_home="https://github.com/graphwork/wg"
+official="$wg_home/releases/download/v$version"
 sums() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
 # A release is a commit that others can look up, and that leaves WG's own code alone.
+git rev-parse -q --verify "v$version^{commit}" >/dev/null ||
+  git fetch -q --no-tags "$wg_home" "refs/tags/v$version:refs/tags/v$version"
 loose="$(git status --porcelain -- . && git diff --stat "v$version" HEAD -- .. ':!.' ':!../.github/workflows/casa-engine.yml')"
 [ -z "$loose" ] || { printf 'This is not a commit on top of an untouched WG %s:\n%s\n' "$version" "$loose" >&2; exit 1; }
 
