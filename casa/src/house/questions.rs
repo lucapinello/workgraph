@@ -166,7 +166,7 @@ fn pass_on(house: &House, id: &str, how: &Result<String>) -> Result<()> {
 /// Answers change the same plan that the helper who asked may still be writing, so it is one after
 /// the other.
 fn their_turn(house: &House, graph: &WorkGraph, question: &Task) -> Result<bool> {
-    let asked_by = asked_by(question);
+    let asked_by = tasks::left_by(question);
     let next_one = format!("{}-answered", question.id);
     for task in graph.tasks().filter(|t| t.id != next_one) {
         let writes = asked_by == Some(task.id.as_str()) || task.tags.iter().any(|t| t == APPLIES);
@@ -175,14 +175,6 @@ fn their_turn(house: &House, graph: &WorkGraph, question: &Task) -> Result<bool>
         }
     }
     Ok(true)
-}
-
-/// The task whose helper asked this.
-fn asked_by(question: &Task) -> Option<&str> {
-    question
-        .tags
-        .iter()
-        .find_map(|t| t.strip_prefix(tasks::FROM))
 }
 
 fn apply(house: &House, question: &Task, answer: &str, how: &str) -> NewTask {
@@ -195,8 +187,8 @@ fn apply(house: &House, question: &Task, answer: &str, how: &str) -> NewTask {
              {how}",
             question.title
         ),
-        tags: vec![APPLIES.into()],
-        whose: tasks::helper_for(house, asked_by(question)),
+        tags: vec![APPLIES.into(), format!("{}{}", tasks::FROM, question.id)],
+        whose: tasks::helper_for(house, tasks::left_by(question)),
         ..NewTask::default()
     }
 }

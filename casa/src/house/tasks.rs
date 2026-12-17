@@ -5,11 +5,11 @@
 //! "report" kind instead, which end with a file or a message and leave git alone.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use worksgood::graph::{CompletionContract, CompletionDisposition, Status, Task};
+use worksgood::graph::{CompletionContract, CompletionDisposition, Status, Task, WorkGraph};
 
 use super::{House, lock, people, questions, read_state, update_state};
 
@@ -133,6 +133,26 @@ pub fn helper_for(house: &House, from: Option<&str>) -> Option<String> {
     people::somebody(house, &who).ok().map(|who| who.id)
 }
 
+/// Everything that came out of a task: what its helper left for others, and whatever came out of that.
+pub fn came_out_of<'a>(graph: &'a WorkGraph, task: &'a Task) -> Vec<&'a Task> {
+    let mut found = vec![task];
+    let mut seen = 0;
+    while let Some(from) = found.get(seen).map(|t| t.id.as_str()) {
+        seen += 1;
+        let theirs = |t: &&Task| left_by(t) == Some(from) && found.iter().all(|f| f.id != t.id);
+        let more: Vec<_> = graph.tasks().filter(theirs).collect();
+        found.extend(more);
+    }
+    found.split_off(1)
+}
+
+/// The task whose helper left this one. WG notes it as well, also for a plain `wg add`.
+pub fn left_by(task: &Task) -> Option<&str> {
+    let tagged = task.tags.iter().find_map(|t| t.strip_prefix(FROM));
+    let wgs_own = task.id.starts_with('.');
+    tagged.or_else(|| task.origin.parent_task.as_deref().filter(|_| !wgs_own))
+}
+
 /// Put a task in somebody's name.
 fn give(house: &House, id: &str, who: &str) -> Result<()> {
     let who = people::somebody(house, who)?;
@@ -172,6 +192,12 @@ pub fn turned_away_before(house: &House) -> Result<BTreeSet<String>> {
     read_state(&house.state(TURNED_AWAY))
 }
 
+/// Whether somebody is still writing it. It is in nobody's name yet, whoever it will be for, so it
+/// is left alone. WG doesn't start it before they are done either.
+fn is_draft(task: &Task) -> bool {
+    task.paused
+}
+
 fn is_code_change(task: &Task) -> bool {
     task.completion_contract == CompletionContract::Land && !task.id.starts_with('.')
 }
@@ -185,7 +211,7 @@ pub fn adopt(house: &House) -> Result<()> {
     for task in graph.tasks().filter(|t| is_code_change(t)) {
         let again = turned_away.contains(&task.id);
         let adopted = match task.status {
-            Status::Open if task.assigned.is_none() => make_ours(house, task),
+            Status::Open if task.assigned.is_none() && !is_draft(task) => make_ours(house, task),
             Status::Failed | Status::Incomplete if again => house
                 .wg(&["retry", &task.id])
                 .and_then(|_| make_ours(house, task)),
@@ -202,12 +228,23 @@ pub fn adopt(house: &House) -> Result<()> {
 }
 
 fn make_ours(house: &House, task: &Task) -> Result<()> {
-    let nobodys = task.agent.is_none() && task.exec.is_none();
-    if let Some(who) = nobodys.then(|| helper_for(house, None)).flatten() {
-        give(house, &task.id, &who)?;
+    if task.agent.is_none()
+        && task.exec.is_none()
+        && let Some(who) = helper_for(house, left_by(task))
+    {
+        give_if_nobodys(&house.wg, &task.id, who)?;
     }
     // Now WG can start it.
     house.wg(&["contract", &task.id, "report"]).map(drop)
+}
+
+/// Whoever added the task may have named somebody since we looked, and that counts.
+fn give_if_nobodys(wg: &Path, id: &str, who: String) -> Result<()> {
+    crate::graph::edit(wg, |graph| {
+        let task = graph.get_task_mut(id).context("the task is gone")?;
+        task.agent.get_or_insert(who);
+        Ok(())
+    })
 }
 
 /// Let the tasks go on that waited for a household task which is now done.
@@ -220,7 +257,10 @@ pub fn carry_on(house: &House) -> Result<()> {
     let _one_at_a_time = lock(&house.state("carry-on.lock"), true)?;
     let graph = house.graph()?;
     let mut result = Ok(());
-    for task in graph.tasks().filter(|t| t.status == Status::Open) {
+    for task in graph
+        .tasks()
+        .filter(|t| t.status == Status::Open && !is_draft(t))
+    {
         let before = task.after.iter().filter_map(|id| graph.get_task(id));
         let before: Vec<_> = before.filter(|t| is_done_here(t)).collect();
         if !before.is_empty() {
@@ -296,6 +336,7 @@ fn id_in(said: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use worksgood::graph::Node;
 
     #[test]
     fn passes_on_what_the_helper_noted_and_not_what_wg_did() {
@@ -315,6 +356,62 @@ mod tests {
             ..Task::default()
         };
         assert_eq!(notes(&task), ["Thursday is the long day, so soup"]);
+    }
+
+    #[test]
+    fn knows_everything_that_came_out_of_a_task() {
+        let task = |id: &str, tag: Option<&str>, wgs: Option<&str>| {
+            let mut task = Task {
+                id: id.into(),
+                tags: tag
+                    .map(|from| format!("{FROM}{from}"))
+                    .into_iter()
+                    .collect(),
+                ..Task::default()
+            };
+            task.origin.parent_task = wgs.map(Into::into);
+            task
+        };
+        let mut graph = WorkGraph::new();
+        for task in [
+            task("party", None, None),
+            task("cake", Some("party"), Some("party")),
+            task("balloons", None, Some("party")),
+            task("cake-answered", Some("cake"), None),
+            task(".flip-party", None, Some("party")),
+            task("dentist", None, None),
+        ] {
+            graph.add_node(Node::Task(task));
+        }
+        let of = |id| came_out_of(&graph, graph.get_task(id).unwrap());
+        let mut found: Vec<_> = of("party").iter().map(|t| t.id.as_str()).collect();
+        found.sort();
+        assert_eq!(found, ["balloons", "cake", "cake-answered"]);
+        assert!(of("dentist").is_empty());
+    }
+
+    #[test]
+    fn whoever_was_named_meanwhile_keeps_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let give = |id: &str| {
+            give_if_nobodys(dir.path(), id, "ada".into()).unwrap();
+            let graph = worksgood::parser::load_graph(dir.path().join("graph.jsonl")).unwrap();
+            graph.get_task(id).unwrap().agent.clone()
+        };
+        crate::graph::edit(dir.path(), |graph| {
+            for (id, agent) in [("cake", None), ("friday", Some("human-sam".to_string()))] {
+                let id = id.into();
+                graph.add_node(Node::Task(Task {
+                    id,
+                    agent,
+                    ..Task::default()
+                }));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(give("cake").as_deref(), Some("ada"));
+        assert_eq!(give("friday").as_deref(), Some("human-sam"));
     }
 
     #[test]

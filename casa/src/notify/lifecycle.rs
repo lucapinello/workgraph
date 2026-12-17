@@ -48,7 +48,8 @@ use std::sync::LazyLock;
 use chrono::NaiveDateTime;
 use regex::Regex;
 
-use crate::graph::{Status, Task, TaskOrigin};
+use crate::graph::{Status, Task, TaskOrigin, WorkGraph};
+use crate::house::{questions, tasks};
 use crate::notify::daily_digest::{DigestPolicy, DigestStore, Nudge, NudgeKind, Offer};
 use crate::notify::reminder::{FiredLog, Outcome};
 
@@ -105,6 +106,34 @@ pub fn event_for_task(task: &Task, given_up: bool) -> Option<LifecycleEvent> {
         Status::Abandoned => (!is_silent_duplicate(task)).then_some(LifecycleEvent::Failed),
         Status::Open | Status::Waiting | Status::Blocked => None,
     }
+}
+
+/// The same for everything that came out of the task: a helper may need an answer first, or hand
+/// part of it on. To whoever asked it is all one request, and it is done when no helper has
+/// anything left to do for it. A question alone does not hold it up: it has reached its person.
+pub fn event_for_request(
+    task: &Task,
+    graph: &WorkGraph,
+    given_up: &BTreeSet<String>,
+) -> Option<LifecycleEvent> {
+    let event = event_for_task(task, given_up.contains(&task.id))?;
+    if event != LifecycleEvent::Done {
+        return Some(event);
+    }
+    let mut broke_off = false;
+    for part in tasks::came_out_of(graph, task) {
+        match part.status {
+            Status::Done | Status::Abandoned => {}
+            Status::Failed | Status::Incomplete if given_up.contains(&part.id) => broke_off = true,
+            _ if questions::waits_for_person(part) => {}
+            _ => return Some(LifecycleEvent::Started),
+        }
+    }
+    Some(if broke_off {
+        LifecycleEvent::Failed
+    } else {
+        LifecycleEvent::Done
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -463,11 +492,10 @@ pub struct TaskState {
 }
 
 impl TaskState {
-    /// Derive a status snapshot from a live task: its human-facing ask, its
-    /// lifecycle stage, any recorded change summary, and — when it is not done —
-    /// the honest [`FailureShape`] of that outcome.
-    pub fn from_task(task: &Task, given_up: bool) -> Self {
-        let event = event_for_task(task, given_up);
+    /// Derive a status snapshot from a live task and its lifecycle stage
+    /// ([`event_for_request`]): its human-facing ask, any recorded change summary,
+    /// and — when it is not done — the honest [`FailureShape`] of that outcome.
+    pub fn from_task(task: &Task, event: Option<LifecycleEvent>) -> Self {
         let shape = match task.status {
             Status::Failed | Status::Abandoned | Status::Incomplete => Some(failure_shape(task)),
             _ => None,
@@ -742,6 +770,14 @@ pub fn notification_id(task_id: &str, event: LifecycleEvent) -> String {
     format!("lifecycle:{task_id}:{}", event.slug())
 }
 
+/// Whether this went out already. "Done!" is the last word: nothing that comes out of the task
+/// later takes it back.
+fn has_been_told(task_id: &str, event: LifecycleEvent, fired: impl Fn(&str) -> bool) -> bool {
+    [event, LifecycleEvent::Done]
+        .iter()
+        .any(|e| fired(&notification_id(task_id, *e)))
+}
+
 /// A task whose current lifecycle event still owes a report-back — the unit the
 /// coordinator's transition trigger works in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,7 +788,7 @@ pub struct PendingFire {
     pub notification_id: String,
 }
 
-/// Scan `tasks` for origin-stamped ones whose *current* lifecycle event has not
+/// Scan the task list for origin-stamped ones whose *current* lifecycle event has not
 /// yet been fired and which have someone to report back to. This is the cheap,
 /// in-tick gate the coordinator runs on every poll: a report-back is only fired
 /// when this returns something, so
@@ -761,36 +797,35 @@ pub struct PendingFire {
 /// * **unaddressed origins → silence** (empty `requester` → skipped, matching
 ///   [`lifecycle_tick`], so a task with no one to reach can't spin the trigger),
 /// * **work that will be tried again → silence** (not in `given_up`),
-/// * **already-reported events → silence** (`already_fired(id)` true → skipped),
+/// * **already-reported events → silence** ([`has_been_told`]),
 ///
 /// and the trigger stays idle until a genuine start/done/fail transition lands.
 /// `already_fired` is the caller's view of the [`FiredLog`]
 /// (`|id| log.contains(id)`), so this predicts exactly what [`lifecycle_tick`]
 /// would fire without touching any state.
-pub fn pending_fires<'a>(
-    tasks: impl Iterator<Item = &'a Task>,
+pub fn pending_fires(
+    graph: &WorkGraph,
     given_up: &BTreeSet<String>,
     already_fired: impl Fn(&str) -> bool,
 ) -> Vec<PendingFire> {
     let mut out = Vec::new();
-    for task in tasks {
+    for task in graph.tasks() {
         let Some(origin) = task.family_origin() else {
             continue; // not conversational — nothing to report back
         };
         if origin.requester.trim().is_empty() {
             continue; // no one to reach
         }
-        let Some(event) = event_for_task(task, given_up.contains(&task.id)) else {
+        let Some(event) = event_for_request(task, graph, given_up) else {
             continue; // still queued — owes nothing yet
         };
-        let id = notification_id(&task.id, event);
-        if already_fired(&id) {
-            continue; // this (task, event) already went out
+        if has_been_told(&task.id, event, &already_fired) {
+            continue;
         }
         out.push(PendingFire {
             task_id: task.id.clone(),
             event,
-            notification_id: id,
+            notification_id: notification_id(&task.id, event),
         });
     }
     out
@@ -835,12 +870,16 @@ pub struct LifecycleInput {
 
 impl LifecycleInput {
     /// Build the input for a task, or `None` when it is not origin-stamped or
-    /// owes no notification yet (see [`event_for_task`]). `workers` is the persona
-    /// name(s) doing the work (resolved by the caller from the task's assignee,
-    /// falling back to the origin persona).
-    pub fn from_task(task: &Task, given_up: bool, workers: Vec<String>) -> Option<Self> {
+    /// owes no notification yet (`event`, from [`event_for_request`]). `workers` is
+    /// the persona name(s) doing the work (resolved by the caller from the task's
+    /// assignee, falling back to the origin persona).
+    pub fn from_task(
+        task: &Task,
+        event: Option<LifecycleEvent>,
+        workers: Vec<String>,
+    ) -> Option<Self> {
         let origin = task.family_origin()?;
-        let event = event_for_task(task, given_up)?;
+        let event = event?;
         Some(Self {
             task_id: task.id.clone(),
             origin,
@@ -920,7 +959,7 @@ pub fn lifecycle_tick(
         };
 
         let id = notification_id(&input.task_id, input.event);
-        if log.contains(&id) {
+        if has_been_told(&input.task_id, input.event, |id| log.contains(id)) {
             continue;
         }
         let nudge = to_nudge(&input.task_id, input.event, &input.origin, &text, now);
@@ -972,7 +1011,7 @@ pub fn dry_run_line(fire: &LifecycleFire) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::{LogEntry, OriginChannel, Status, Task, TaskOrigin};
+    use crate::graph::{LogEntry, Node, OriginChannel, WaitCondition, WaitSpec};
 
     fn origin() -> TaskOrigin {
         TaskOrigin::new(
@@ -1023,6 +1062,23 @@ mod tests {
         );
     }
 
+    /// The task list of a house that has only these.
+    fn house_with(tasks: &[&Task]) -> WorkGraph {
+        let mut graph = WorkGraph::new();
+        for task in tasks {
+            graph.add_node(Node::Task((*task).clone()));
+        }
+        graph
+    }
+
+    fn input_for(task: &Task, given_up: bool, workers: Vec<String>) -> Option<LifecycleInput> {
+        LifecycleInput::from_task(task, event_for_task(task, given_up), workers)
+    }
+
+    fn state_of(task: &Task, given_up: bool) -> TaskState {
+        TaskState::from_task(task, event_for_task(task, given_up))
+    }
+
     // -- event derivation from status -----------------------------------------
 
     #[test]
@@ -1046,18 +1102,71 @@ mod tests {
             let task = task_with("swap-thursday-dinner", status);
             assert_eq!(event_for_task(&task, false), None);
             let never = |_: &str| false;
-            assert!(pending_fires([&task].into_iter(), &BTreeSet::new(), never).is_empty());
-            let answer = answer_status(&[TaskState::from_task(&task, false)]).unwrap();
+            assert!(pending_fires(&house_with(&[&task]), &BTreeSet::new(), never).is_empty());
+            let answer = answer_status(&[state_of(&task, false)]).unwrap();
             assert!(answer.contains("get to it shortly"), "{answer}");
 
             let over = BTreeSet::from([task.id.clone()]);
-            assert_eq!(pending_fires([&task].into_iter(), &over, never).len(), 1);
-            let line = LifecycleInput::from_task(&task, true, vec![])
-                .unwrap()
-                .render();
+            assert_eq!(pending_fires(&house_with(&[&task]), &over, never).len(), 1);
+            let line = input_for(&task, true, vec![]).unwrap().render();
             assert_eq!(line.as_deref(), Some(FAILED_FINAL_LINE));
-            let answer = answer_status(&[TaskState::from_task(&task, true)]).unwrap();
+            let answer = answer_status(&[state_of(&task, true)]).unwrap();
             assert!(answer.contains("flagged"), "{answer}");
+        }
+    }
+
+    /// Theo asks Bruno for carbonara. Bruno asks what is missing, and has it put on the list after that.
+    fn the_carbonara(question: Status, list: Status) -> WorkGraph {
+        let left_by = |from: &str, id: &str, status| {
+            let mut task = task_with(id, status);
+            task.tags = vec![format!("{}{from}", tasks::FROM)];
+            task
+        };
+        let mut question = left_by("carbonara", "what-is-missing", question);
+        question.wait_condition = Some(WaitSpec::All(vec![WaitCondition::HumanInput]));
+        let list = left_by("what-is-missing", "onto-the-list", list);
+        house_with(&[&task_with("carbonara", Status::Done), &question, &list])
+    }
+
+    #[test]
+    fn a_request_is_done_when_everything_that_came_out_of_it_is() {
+        use LifecycleEvent::{Done, Failed, Started};
+        let event = |graph: &WorkGraph, given_up: &[&str]| {
+            let given_up = given_up.iter().map(|id| id.to_string()).collect();
+            event_for_request(graph.get_task("carbonara").unwrap(), graph, &given_up)
+        };
+        let (done, waiting) = (Status::Done, Status::Waiting);
+        assert_eq!(
+            event(&the_carbonara(waiting, Status::Open), &[]),
+            Some(Started)
+        );
+        assert_eq!(
+            event(&the_carbonara(done, Status::InProgress), &[]),
+            Some(Started)
+        );
+        assert_eq!(event(&the_carbonara(done, done), &[]), Some(Done));
+        assert_eq!(
+            event(&the_carbonara(waiting, done), &[]),
+            Some(Done),
+            "only a question"
+        );
+        assert_eq!(
+            event(&the_carbonara(done, Status::Abandoned), &[]),
+            Some(Done)
+        );
+        let broke_off = the_carbonara(done, Status::Failed);
+        assert_eq!(event(&broke_off, &[]), Some(Started), "it gets another try");
+        assert_eq!(event(&broke_off, &["onto-the-list"]), Some(Failed));
+    }
+
+    #[test]
+    fn nothing_takes_back_that_it_is_done() {
+        let done = notification_id("carbonara", LifecycleEvent::Done);
+        let over = BTreeSet::from(["onto-the-list".to_string()]);
+        for list in [Status::InProgress, Status::Failed] {
+            let graph = the_carbonara(Status::Done, list);
+            assert_eq!(pending_fires(&graph, &over, |_| false).len(), 1);
+            assert!(pending_fires(&graph, &over, |id| id == done).is_empty());
         }
     }
 
@@ -1415,14 +1524,14 @@ mod tests {
     #[test]
     fn lifecycle_input_from_task_needs_origin_and_an_event() {
         let stamped_running = task_with("t", Status::InProgress);
-        assert!(LifecycleInput::from_task(&stamped_running, false, vec![]).is_some());
+        assert!(input_for(&stamped_running, false, vec![]).is_some());
 
         let mut unstamped = task_with("t", Status::InProgress);
         unstamped.tags.clear();
-        assert!(LifecycleInput::from_task(&unstamped, false, vec![]).is_none());
+        assert!(input_for(&unstamped, false, vec![]).is_none());
 
         let stamped_open = task_with("t", Status::Open); // no event yet
-        assert!(LifecycleInput::from_task(&stamped_open, false, vec![]).is_none());
+        assert!(input_for(&stamped_open, false, vec![]).is_none());
     }
 
     #[test]
@@ -1447,7 +1556,7 @@ mod tests {
         // generic — it echoes what changed from the title (the first-live-test gap).
         let mut t = task_with("replace-friday-dinner-chicken-with-trout", Status::Done);
         t.title = "replace friday dinner chicken with trout".into();
-        let input = LifecycleInput::from_task(&t, false, vec![]).unwrap();
+        let input = input_for(&t, false, vec![]).unwrap();
         let line = input.render().unwrap();
         assert!(line.starts_with("Done!"), "{line}");
         assert!(line.contains("trout"), "must say what changed: {line}");
@@ -1467,10 +1576,7 @@ mod tests {
         );
         let mut t = task_with("report-casa-calendar-sync-issue", Status::Done);
         t.title = leaked.into();
-        let line = LifecycleInput::from_task(&t, false, vec![])
-            .unwrap()
-            .render()
-            .unwrap();
+        let line = input_for(&t, false, vec![]).unwrap().render().unwrap();
         // Degrades to the warm generic — the family still hears that it is done.
         assert_eq!(line, "All done — that's sorted ✅");
         for machine in ["user", "system", "sync issue", "Report Casa"] {
@@ -1520,10 +1626,7 @@ mod tests {
             user: None,
             message: "LIFECYCLE_SUMMARY: Friday's dinner is now roast trout & potatoes".into(),
         });
-        let line = LifecycleInput::from_task(&t, false, vec![])
-            .unwrap()
-            .render()
-            .unwrap();
+        let line = input_for(&t, false, vec![]).unwrap().render().unwrap();
         assert_eq!(
             line,
             "Done! Friday's dinner is now roast trout & potatoes ✅"
@@ -1534,17 +1637,9 @@ mod tests {
     fn lifecycle_started_and_failed_never_quote_the_title() {
         // The fallback is Done-only: a Started/Failed line stays voice-generic.
         let running = task_with("swap-the-meals", Status::InProgress);
-        assert_eq!(
-            LifecycleInput::from_task(&running, false, vec![])
-                .unwrap()
-                .summary,
-            None
-        );
+        assert_eq!(input_for(&running, false, vec![]).unwrap().summary, None);
         let failed = task_with("swap-the-meals", Status::Failed);
-        let line = LifecycleInput::from_task(&failed, true, vec![])
-            .unwrap()
-            .render()
-            .unwrap();
+        let line = input_for(&failed, true, vec![]).unwrap().render().unwrap();
         assert!(
             !line.contains("swap"),
             "failed line must not quote the title: {line}"
@@ -1582,7 +1677,7 @@ mod tests {
 
         // Origin-stamped + running + not-yet-fired → one pending fire.
         let running = task_with("t1", Status::InProgress);
-        let p = pending_fires([&running].into_iter(), &over, never);
+        let p = pending_fires(&house_with(&[&running]), &over, never);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].event, LifecycleEvent::Started);
         assert_eq!(
@@ -1593,12 +1688,12 @@ mod tests {
         // Already fired → silence (dedupe on retries).
         let fired_id = p[0].notification_id.clone();
         let already = |id: &str| id == fired_id;
-        assert!(pending_fires([&running].into_iter(), &over, already).is_empty());
+        assert!(pending_fires(&house_with(&[&running]), &over, already).is_empty());
 
         // Non-origin task → silence.
         let mut unstamped = task_with("t2", Status::InProgress);
         unstamped.tags.clear();
-        assert!(pending_fires([&unstamped].into_iter(), &over, never).is_empty());
+        assert!(pending_fires(&house_with(&[&unstamped]), &over, never).is_empty());
 
         // Origin but nobody to reach → silence (can't spin the trigger).
         let mut unaddressed = task_with("t3", Status::Done);
@@ -1607,11 +1702,11 @@ mod tests {
             ..origin()
         };
         unaddressed.set_family_origin(&nobody);
-        assert!(pending_fires([&unaddressed].into_iter(), &over, never).is_empty());
+        assert!(pending_fires(&house_with(&[&unaddressed]), &over, never).is_empty());
 
         // Still queued (Open) → owes nothing yet.
         let open = task_with("t4", Status::Open);
-        assert!(pending_fires([&open].into_iter(), &over, never).is_empty());
+        assert!(pending_fires(&house_with(&[&open]), &over, never).is_empty());
     }
 
     #[test]
@@ -1619,7 +1714,7 @@ mod tests {
         let never = |_: &str| false;
         // The SAME task at Done is a distinct pending fire from its Started one.
         let done = task_with("t1", Status::Done);
-        let p = pending_fires([&done].into_iter(), &BTreeSet::new(), never);
+        let p = pending_fires(&house_with(&[&done]), &BTreeSet::new(), never);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].event, LifecycleEvent::Done);
     }
@@ -1662,12 +1757,12 @@ mod tests {
 
         // (b) The coordinator's trigger never spins for it.
         assert!(
-            pending_fires([&dup].into_iter(), &BTreeSet::new(), |_| false).is_empty(),
+            pending_fires(&house_with(&[&dup]), &BTreeSet::new(), |_| false).is_empty(),
             "a duplicate-abandon must not be a pending fire"
         );
 
         // (c) No input is built, so nothing can be rendered or sent.
-        assert!(LifecycleInput::from_task(&dup, false, vec!["bruno".into()]).is_none());
+        assert!(input_for(&dup, false, vec!["bruno".into()]).is_none());
 
         // (d) Even if a Duplicate shape reaches the renderer, it renders nothing.
         assert_eq!(
@@ -1715,9 +1810,7 @@ mod tests {
             "a real drop is still reported"
         );
 
-        let line = LifecycleInput::from_task(&dropped, false, vec![])
-            .unwrap()
-            .render();
+        let line = input_for(&dropped, false, vec![]).unwrap().render();
         assert_eq!(line.as_deref(), Some(ABANDON_DROPPED_LINE));
     }
 
@@ -1725,7 +1818,7 @@ mod tests {
     fn status_answer_skips_duplicates() {
         // A consolidated duplicate is invisible to "are they done yet?" — the
         // survivor's own state answers the question.
-        let dup = TaskState::from_task(&abandoned_duplicate("prep-margherita-pizza"), false);
+        let dup = state_of(&abandoned_duplicate("prep-margherita-pizza"), false);
         assert_eq!(dup.shape, Some(FailureShape::Duplicate));
         assert_eq!(
             answer_status(&[dup.clone()]),

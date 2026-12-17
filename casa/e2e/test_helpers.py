@@ -45,6 +45,15 @@ class Helpers(HouseTest):
         whose = {task: self.task(task)["agent"] for task in (by_hand, "own")}
         self.assertEqual(whose, {by_hand: self.helper("ada"), "own": self.helper("ben")})
 
+    def test_what_somebody_is_still_writing_is_left_alone(self):
+        # Every task begins as a draft that names nobody, a question to Sam as well.
+        self.wg("add", "Are you home on Friday?", "--id", "friday")
+        self.a_round_later()
+        self.assertIsNone(self.task("friday").get("agent"))
+        self.wg("publish", "friday", "--only")
+        self.until_done("friday")
+        self.assertEqual(self.task("friday")["agent"], self.helper("ada"))
+
     def test_handing_on_to_a_person_and_to_another_helper(self):
         cake = 'casa-wg add "Order the cake" --id cake --assign Sam --confirm'
         # Not how they are asked to do it, but how they know it from elsewhere.

@@ -440,8 +440,8 @@ pub fn run_lifecycle(
         // Workers doing the work, for the "Nora and Bruno are on it" line: the
         // assignee display name when it reads as a name, else the origin persona.
         let workers = lifecycle_workers(task);
-        let over = given_up.contains(&task.id);
-        if let Some(input) = LifecycleInput::from_task(task, over, workers) {
+        let event = lifecycle::event_for_request(task, &graph, &given_up);
+        if let Some(input) = LifecycleInput::from_task(task, event, workers) {
             inputs.push(input);
         }
     }

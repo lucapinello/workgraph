@@ -2726,7 +2726,8 @@ fn answer_status_from_graph(workgraph_dir: &Path, requester: &str) -> Option<Str
                 .map(|o| o.requester.eq_ignore_ascii_case(requester))
                 .unwrap_or(false)
         })
-        .map(|t| lifecycle::TaskState::from_task(t, given_up.contains(&t.id)))
+        .map(|t| (t, lifecycle::event_for_request(t, &graph, &given_up)))
+        .map(|(t, event)| lifecycle::TaskState::from_task(t, event))
         .collect();
     lifecycle::answer_status(&states)
 }

@@ -495,10 +495,9 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 let given_up = crate::house::House::new(&lifecycle_dir)
                     .and_then(|house| again::given_up(&house))
                     .unwrap_or_default();
-                let pending =
-                    crate::notify::lifecycle::pending_fires(graph.tasks(), &given_up, |id| {
-                        fired.contains(id)
-                    });
+                let pending = crate::notify::lifecycle::pending_fires(&graph, &given_up, |id| {
+                    fired.contains(id)
+                });
                 if pending.is_empty() && !lifecycle_reconciliation_needs_tick(&log_path) {
                     continue; // no unreported transition — stay quiet
                 }

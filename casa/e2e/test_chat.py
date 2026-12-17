@@ -64,3 +64,23 @@ class Chat(HouseTest):
         self.assertEqual(self.telegram.to(GROUP), [])
         [told] = self.told("find-a-cake-for-saturday")
         self.assertIn("looks after the", told, "whoever does it knows who they are")
+
+    def test_a_piece_of_work_with_a_question(self):
+        self.claude_will_say("Let me see.\nTASK_CREATE: find a cake for Saturday")
+        (self.dir / "takes").write_text("10")
+        self.telegram.writes(SAM, BEN, "can you find us a cake for Saturday?")
+        cake = "find-a-cake-for-saturday"
+        self.until("Ben is at it", lambda: self.status(cake) == "in-progress")
+        leaves = lambda *what: self.casa("add", *what, WG_TASK_ID=cake).stdout.strip()
+        asking = leaves("Ben here - with candles?", "--assign", "Sam", "--choice", "yes=Yes, six")
+        order = leaves("Order the cake", "--after", asking)
+        self.until_done(cake)
+        question = self.until(
+            "Sam is asked", lambda: next((m for m in self.telegram.to(SAM) if "candles" in m.text), None)
+        )
+        self.a_round_later()
+        self.assertNotIn("Done!", self.newest(), "nobody has ordered it yet")
+
+        self.telegram.taps(question, "Yes, six")
+        self.until_done(asking, order)
+        self.until("it is done", lambda: self.newest() == "Done! Find a cake for Saturday ✅")
