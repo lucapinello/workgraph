@@ -229,6 +229,9 @@ pub struct BotPollHealth {
     /// case, and the one the 2026-07-24 incident sat in for two hours.
     #[serde(default)]
     pub last_success_at: Option<String>,
+    /// When this listener run began.
+    #[serde(default)]
+    pub started_at: Option<String>,
     /// Lifetime failure count for this listener run — the number that makes an
     /// 889-line log storm legible as a single figure.
     #[serde(default)]
@@ -247,6 +250,7 @@ impl BotPollHealth {
             last_failure_kind: None,
             last_failure_at: None,
             last_success_at: None,
+            started_at: Some(now.to_rfc3339()),
             total_failures: 0,
             updated_at: now.to_rfc3339(),
         }
@@ -270,8 +274,9 @@ impl BotPollHealth {
     ///
     /// Two independent triggers, because either alone can be fooled:
     /// - a failure streak at or past [`DEAF_AFTER_FAILURES`] (the common case), or
-    /// - no successful poll for [`DEAF_AFTER_SILENCE_SECS`] while failures are
-    ///   being recorded (catches a flapping bot whose streak keeps resetting).
+    /// - no successful poll for [`DEAF_AFTER_SILENCE_SECS`], counted from the start
+    ///   if there was none yet, while failures are being recorded (catches a
+    ///   flapping bot whose streak keeps resetting).
     ///
     /// A bot that has never failed and never succeeded (record just created) is
     /// NOT deaf — it is starting up.
@@ -282,15 +287,13 @@ impl BotPollHealth {
         if self.total_failures == 0 {
             return false;
         }
-        match self.last_success_at.as_deref().and_then(parse_ts) {
-            Some(last_ok) => (now - last_ok).num_seconds() >= DEAF_AFTER_SILENCE_SECS,
-            None => match self.last_failure_at.as_deref().and_then(parse_ts) {
-                // Never succeeded: measure the silence from the FIRST evidence
-                // we have that this bot was trying at all.
-                Some(last_fail) => (now - last_fail).num_seconds() >= 0,
-                None => false,
-            },
-        }
+        let silent_since = self
+            .last_success_at
+            .as_deref()
+            .or(self.started_at.as_deref());
+        silent_since
+            .and_then(parse_ts)
+            .is_some_and(|since| (now - since).num_seconds() >= DEAF_AFTER_SILENCE_SECS)
     }
 }
 
@@ -683,6 +686,19 @@ mod tests {
         assert!(!rec.is_deaf(t("2026-07-24T19:00:06Z")), "under threshold");
         rec.consecutive_failures = DEAF_AFTER_FAILURES;
         assert!(rec.is_deaf(t("2026-07-24T19:00:06Z")));
+    }
+
+    #[test]
+    fn one_failure_right_after_the_start_is_not_deafness_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fails = |at: &str| {
+            record_failure(tmp.path(), "bruno", 1, "connection reset", t(at)).unwrap();
+            ListenerHealth::load(tmp.path()).is_alarming(t(at))
+        };
+        let bots = ["bruno".to_string()];
+        reset_for_new_run(tmp.path(), &bots, t("2026-12-17T17:55:05Z")).unwrap();
+        assert!(!fails("2026-12-17T17:55:06Z"));
+        assert!(fails("2026-12-17T18:00:05Z"), "nothing but failures so far");
     }
 
     #[test]
