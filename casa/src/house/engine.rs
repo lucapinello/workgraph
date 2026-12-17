@@ -43,6 +43,11 @@ last;\n# the household's own settings are in .wg/config.toml.\n";
 /// How much of the disk has to be free for a helper to start. What they write is small.
 pub const ROOM: u64 = 1 << 30;
 
+/// Where WG keeps a folder for each helper that it ever started, for compiling. They are by number, and WG
+/// refuses a number that has one. In the cache of the computer, where they would be otherwise, they outlive
+/// the house: whoever set it up again in the same place had helpers that could not start.
+const TO_COMPILE: &str = ".wg/build-targets";
+
 fn for_wg(own: &Config, brain: &Brain) -> Result<String> {
     let model = brain.for_wg();
     // One computer does one thing after the other; two at a time would both take too long.
@@ -82,6 +87,7 @@ fn for_wg(own: &Config, brain: &Brain) -> Result<String> {
                 "build_link_test_safety_bytes": 0,
                 // Each time it also counts the files of the house.
                 "disk_scan_interval_seconds": 600,
+                "cargo_target_root": TO_COMPILE,
             },
         },
         // A household has no use for scores, and each one is another paid run.
@@ -174,6 +180,7 @@ fn start_alone(house: &House) -> Result<()> {
     forget_the_old_place(house)?;
     if !is_there(house)? {
         forget(&house.wg.join("service/state.json"))?;
+        let _ = std::fs::remove_dir_all(house.root.join(TO_COMPILE)); // nothing is in them, nobody compiles
     }
     house.wg(&["service", "start"])?;
     // Whoever starts the house may just have put right what work was waiting for.
@@ -216,7 +223,9 @@ fn stop_alone(house: &House) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use worksgood::disk_sentinel::{DiskLevel, MountSpace, assess_mounts, assess_projected_build};
+    use worksgood::disk_sentinel::{
+        DiskLevel, MountSpace, assess_mounts, assess_projected_build, target_cache_root,
+    };
     use worksgood::project_config::validate_project_payload;
 
     #[test]
@@ -267,6 +276,17 @@ mod tests {
             level == DiskLevel::Healthy && assess_projected_build(&disk, &cfg, 0, 0).allowed
         };
         assert!(starts(2 * ROOM) && !starts(ROOM));
+    }
+
+    #[test]
+    fn what_wg_keeps_about_its_helpers_goes_with_the_house() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = Config::load(dir.path()).unwrap();
+        let made = for_wg(&own, &Brain::of(&own, dir.path()).unwrap()).unwrap();
+        let cfg = toml::from_str::<Config>(&made).unwrap();
+        let cfg = cfg.coordinator.resource_management;
+        let kept = target_cache_root(&dir.path().join(".wg"), &cfg);
+        assert_eq!(kept, dir.path().join(TO_COMPILE));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 """The program that keeps a house running."""
 import json
 import os
+import shutil
 import time
 
 from house import HouseTest, run
@@ -104,6 +105,18 @@ class Keeper(HouseTest):
         self.open_the_house()
         self.until("it is gone", lambda: not self.task(old))
         self.assertEqual(self.status(new), "done")
+
+    def test_the_same_house_in_the_same_place_out_of_a_backup(self):
+        """A backup has nothing of these, so WG counts the helpers from one again."""
+        keeper = self.open_the_house()
+        self.until_done(self.add("Say hello"))
+        keeper.terminate()
+        keeper.wait()
+        self.casa("engine", "stop")
+        for gone in ("service", "agents", "build-tmp", "build-targets"):
+            shutil.rmtree(self.root / ".wg" / gone, ignore_errors=True)
+        self.open_the_house()
+        self.until_done(self.add("Say goodbye"))
 
     def test_a_mistake_in_the_jobs_is_said_right_away(self):
         (self.root / "jobs.toml").write_text("job = [{ id = 'x' }]\n")
