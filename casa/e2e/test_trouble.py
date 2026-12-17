@@ -30,7 +30,8 @@ class Trouble(HouseTest):
         self.claude_will_say("Not logged in · Please run /login")
         self.start("telegram", "listen")
         self.telegram.writes(SAM, BEN, "Any idea for a quick dinner?")
-        answer, note = self.until("both are told", lambda: self.telegram.to(SAM)[:2][1:] and self.telegram.to(SAM))
+        told = self.until("both are told", lambda: self.telegram.to(SAM)[1:] and self.telegram.to(SAM))
+        note, answer = sorted(told, key=lambda m: "I can't answer" in m.text)  # either may come first
         self.assertIn("I can't answer right now. The house is not signed in to Claude.", answer.text)
         self.assertEqual(answer.bot, BEN)
         self.assertIn("sign in", note.text)
@@ -40,7 +41,7 @@ class Trouble(HouseTest):
         self.claude_will_say("Pasta with lemons.")
         self.telegram.writes(SAM, BEN, "And now?")
         self.until("the owner hears that it is over", lambda: len(self.telegram.to(SAM)) == 4)
-        self.assertIn("Pasta", self.telegram.to(SAM)[2].text)
+        self.assertIn("Pasta", " ".join(m.text for m in self.telegram.to(SAM)[2:]))
         self.assertEqual(self.casa("keeper", "status").stdout, "All is well.\n")
 
     def test_the_connection_drops_for_a_moment(self):
