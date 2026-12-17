@@ -8,7 +8,7 @@
 //! THE SHAPE
 //!
 //! * [`RoutingRequest`] — everything a strategy may use. Today it carries the same nine things the
-//!   old call site passed, **plus** [`TurnContext`] (conversation state) and an optional
+//!   old call site passed, **plus** who spoke last ([`LastWord`]) and an optional
 //!   [`ContextBlock`] (the assembled situation: roles/remit, memory, clock, history). Adding a
 //!   field here is how a new approach gets more to work with — no strategy is forced to read it.
 //! * [`RouterStrategy`] — `decide(&request) -> Option<RoutingOutcome>`. `None` means **ABSTAIN**
@@ -29,7 +29,7 @@
 
 mod context;
 mod model;
-pub use context::{build as build_context, recent_history};
+pub use context::{build as build_context, last_word, recent_history};
 pub use model::{
     HybridStrategy, ModelClient, ModelKind, RouterConfig, Unavailable, router_from_config,
 };
@@ -37,7 +37,8 @@ pub use model::{
 use crate::notify::ownership::OwnerMap;
 use crate::notify::telegram::TelegramConfig;
 use crate::notify::telegram_group::{
-    Election, ResolvedBot, TurnContext, elect_responders_with_owner_map,
+    AddressedBy, Election, ResolvedBot, SilenceReason, elect_responders_with_owner_map, goes_on,
+    resolve_mentioned_bot,
 };
 
 /// The assembled context a strategy MAY read. Every field is optional on purpose: a strategy that
@@ -95,11 +96,19 @@ pub struct RoutingRequest<'a> {
     pub human_count: usize,
     pub config: &'a TelegramConfig,
     pub owner_map: &'a OwnerMap,
-    /// Conversation state (already implemented and unit-tested in `telegram_group`).
-    pub turn: TurnContext,
+    /// A helper, if one of them had the last word in this chat just before the message.
+    pub last_word: Option<&'a LastWord>,
     /// The assembled situation. `None` = the caller had none; a strategy must not read it as
     /// "there is no conversation", only as "I was given none".
     pub context: Option<&'a ContextBlock>,
+}
+
+/// What a helper said last in a chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastWord {
+    pub helper: String,
+    /// It ended with a question.
+    pub asked: bool,
 }
 
 /// What a strategy decided, and WHO decided it — the provenance is part of the answer, because a
@@ -122,10 +131,8 @@ pub trait RouterStrategy: Send + Sync {
     fn decide(&self, req: &RoutingRequest<'_>) -> Option<RoutingOutcome>;
 }
 
-/// The shipped deterministic ladder, behind the seam.
-///
-/// Delegates to `elect_responders_with_owner_map`, so adopting the router moves NO decisions. The
-/// compatibility test below pins that.
+/// The deterministic ladder: what `elect_responders_with_owner_map` reads in the message itself, and
+/// after it whether the message goes on with what a helper has just said.
 pub struct PatternStrategy;
 
 impl RouterStrategy for PatternStrategy {
@@ -134,7 +141,7 @@ impl RouterStrategy for PatternStrategy {
     }
 
     fn decide(&self, req: &RoutingRequest<'_>) -> Option<RoutingOutcome> {
-        let election = elect_responders_with_owner_map(
+        let mut election = elect_responders_with_owner_map(
             req.chat_type,
             req.chat_id,
             req.text,
@@ -145,6 +152,22 @@ impl RouterStrategy for PatternStrategy {
             req.config,
             req.owner_map,
         );
+        let unheard = matches!(election, Election::Silence(SilenceReason::SmallTalk));
+        let last = req
+            .last_word
+            .filter(|last| unheard && goes_on(req.text, last.asked));
+        let who = last.and_then(|last| {
+            // One without a bot of their own spoke through the concierge's.
+            resolve_mentioned_bot(&last.helper, req.config).or_else(|| concierge_for(req))
+        });
+        if let Some(bot) = who {
+            election = Election::One {
+                bot,
+                reply_chat: req.chat_id.unwrap_or("").to_string(),
+                body: req.text.to_string(),
+                addressed_by: AddressedBy::ReplyChain,
+            };
+        }
         Some(RoutingOutcome {
             election,
             decided_by: "pattern",
@@ -258,7 +281,7 @@ mod tests {
         text: &'a str,
         cfg: &'a TelegramConfig,
         om: &'a OwnerMap,
-        turn: TurnContext,
+        last_word: Option<&'a LastWord>,
     ) -> RoutingRequest<'a> {
         RoutingRequest {
             chat_type: Some("supergroup"),
@@ -270,7 +293,7 @@ mod tests {
             human_count: 2,
             config: cfg,
             owner_map: om,
-            turn,
+            last_word,
             context: None,
         }
     }
@@ -292,7 +315,7 @@ mod tests {
             "good night everyone",
             "put your dishes in the sink",
         ] {
-            let r = req(text, &cfg, &om, TurnContext::default());
+            let r = req(text, &cfg, &om, None);
             let direct = elect_responders_with_owner_map(
                 r.chat_type,
                 r.chat_id,
@@ -312,6 +335,27 @@ mod tests {
             );
             assert_eq!(router.decide(&r).decided_by, "pattern");
         }
+    }
+
+    #[test]
+    fn an_answer_goes_to_the_helper_who_asked() {
+        let (cfg, om, router) = (cfg(), om(), Router::shipped());
+        let heard = |text, helper: &str, asked| {
+            let last = LastWord {
+                helper: helper.to_string(),
+                asked,
+            };
+            match router.decide(&req(text, &cfg, &om, Some(&last))).election {
+                Election::One { bot, .. } => bot.agent_id,
+                _ => None,
+            }
+        };
+        assert_eq!(heard("thursday", "bruno", true).as_deref(), Some("bruno"));
+        assert_eq!(heard("thursday", "bruno", false), None);
+        assert_eq!(heard("and then?", "bruno", false).as_deref(), Some("bruno"));
+        assert_eq!(heard("Nora, yes", "bruno", true).as_deref(), Some("nora"));
+        let without_a_bot = heard("thursday", "tilda", true);
+        assert_eq!(without_a_bot.as_deref(), Some("otto"));
     }
 
     /// COMPOSITION. A strategy that abstains hands the turn on; the next one answers. This is what
@@ -334,12 +378,7 @@ mod tests {
             .with(Box::new(Abstains))
             .with(Box::new(PatternStrategy));
         assert_eq!(router.strategies(), vec!["abstains", "pattern"]);
-        let r = req(
-            "add milk to the shopping list",
-            &cfg,
-            &om,
-            TurnContext::default(),
-        );
+        let r = req("add milk to the shopping list", &cfg, &om, None);
         assert_eq!(
             router.decide(&r).decided_by,
             "pattern",
@@ -371,12 +410,7 @@ mod tests {
         let router = Router::new()
             .with(Box::new(AlwaysSilent))
             .with(Box::new(PatternStrategy));
-        let out = router.decide(&req(
-            "what's for dinner?",
-            &cfg,
-            &om,
-            TurnContext::default(),
-        ));
+        let out = router.decide(&req("what's for dinner?", &cfg, &om, None));
         assert_eq!(out.decided_by, "model:test");
         assert_eq!(out.confidence, Some(0.97));
     }
@@ -397,7 +431,7 @@ mod tests {
         let cfg = cfg();
         let om = om();
         let router = Router::new().with(Box::new(Abstains));
-        let out = router.decide(&req("add milk", &cfg, &om, TurnContext::default()));
+        let out = router.decide(&req("add milk", &cfg, &om, None));
         assert_eq!(out.decided_by, "all-abstained");
     }
 

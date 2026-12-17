@@ -20,7 +20,7 @@
 
 use std::path::Path;
 
-use super::ContextBlock;
+use super::{ContextBlock, LastWord};
 
 /// Cap a block so a pathological file cannot blow up the prompt. The model server takes 128k
 /// tokens, so these are generous — they exist to bound a runaway, not to save space.
@@ -345,6 +345,34 @@ mod tests {
     }
 
     #[test]
+    fn who_had_the_last_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = dir.path().join("group-feed.jsonl");
+        let last = |rows: &[(&str, &str)], now: i64| {
+            let row = |(i, (who, text)): (usize, &(&str, &str))| {
+                let who = (*who != "sam").then_some(who);
+                serde_json::json!({"ts": i, "agentId": who, "text": text}).to_string() + "\n"
+            };
+            let text: String = rows.iter().enumerate().map(row).collect();
+            std::fs::write(&feed, text).unwrap();
+            last_word(&feed, now).map(|last| (last.helper, last.asked))
+        };
+        let asked = ("nora", "Fish or pasta? 🍝");
+        let nora = |asked| Some(("nora".to_string(), asked));
+        assert_eq!(last(&[asked, ("sam", "pasta")], 9), nora(true));
+        assert_eq!(
+            last(&[asked], 9),
+            nora(true),
+            "the message isn't in the feed"
+        );
+        let told = ("nora", "How was it? I'll keep notes.");
+        assert_eq!(last(&[told, ("sam", "good")], 9), nora(false));
+        let kim = [asked, ("sam", "Kim?"), ("sam", "pasta")];
+        assert_eq!(last(&kim, 9), None);
+        assert_eq!(last(&[asked, ("sam", "pasta")], 700_000), None);
+    }
+
+    #[test]
     fn the_week_key_is_an_iso_week() {
         let k = iso_week_key();
         assert!(k.contains("-W"), "{k}");
@@ -391,4 +419,22 @@ pub fn recent_history(feed_path: &Path, limit: usize) -> Option<String> {
         n += 1;
     }
     (n > 0).then(|| clip(out, HISTORY_MAX))
+}
+
+/// Who spoke in the group just before the message that has come in, if it was a helper. That message is
+/// the last one in the feed.
+pub fn last_word(feed: &Path, now_ms: i64) -> Option<LastWord> {
+    const JUST_NOW: i64 = 10 * 60 * 1000;
+    let text = std::fs::read_to_string(feed).ok()?;
+    let rows = text.lines().rev();
+    let mut rows = rows.filter_map(|row| serde_json::from_str::<serde_json::Value>(row).ok());
+    let last = rows.next().filter(|row| row["agentId"].is_string());
+    let last = last.or_else(|| rows.next())?;
+    let said = last["text"].as_str()?;
+    let end = said.trim_end_matches(|c: char| c != '?' && !c.is_alphanumeric());
+    (now_ms - last["ts"].as_i64()? < JUST_NOW).then_some(())?;
+    Some(LastWord {
+        helper: last["agentId"].as_str()?.to_string(),
+        asked: end.ends_with('?'),
+    })
 }

@@ -37,6 +37,25 @@ class Chat(HouseTest):
         self.assertEqual({m.text for m in self.telegram.to(SAM)}, {"Pasta tonight."})
         self.assertIn("Sam: what's for dinner?\nYou: Pasta tonight.\n", self.told("chat")[1])
 
+    def test_who_is_heard_in_the_group(self):
+        answers = lambda: [(m.bot, m.text) for m in self.telegram.to(GROUP)]
+
+        def says(text, by=None, answer="I heard that."):
+            """Sam writes in the group, where Kim reads it too."""
+            expected = [*answers(), (by, answer)]
+            self.claude_will_say(answer)
+            self.telegram.writes(SAM, ADA, text, group=GROUP)
+            if by:
+                self.until(text, lambda: answers() == expected)
+
+        says("maybe noodles")
+        says("What's on today?", ADA, "Nothing today.")
+        says("not bad")
+        says("Ben, any idea for Friday?", BEN, "Fish or noodles?")
+        says("noodles", BEN, "Noodles it is.")
+        self.assertIn("You: Fish or noodles?\n", self.told("chat")[-1])
+        says("and with what?", BEN, "With lemon.")
+
     def test_a_piece_of_work(self):
         self.claude_will_say("Let me see.\nTASK_CREATE: find a cake for Saturday")
         (self.dir / "takes").write_text("25")

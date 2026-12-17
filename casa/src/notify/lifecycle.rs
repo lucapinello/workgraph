@@ -644,6 +644,11 @@ pub fn fallback_summary_from_title(title: &str) -> Option<String> {
     if reads_like_a_dev_ticket(human) || crate::notify::grounding::has_ops_jargon(human) {
         return None;
     }
+    // Setting a reminder is not reminding anybody yet.
+    let later = human.strip_prefix("Remind ");
+    if let Some(what) = later.or_else(|| human.strip_prefix("remind ")) {
+        return Some(cap_summary(&format!("I'll remind {what}")));
+    }
     Some(cap_summary(&cap_first(human)))
 }
 
@@ -1499,6 +1504,10 @@ mod tests {
         }
         // …and the ops-jargon gate is wired in on this path too, not just the new list.
         assert_eq!(fallback_summary_from_title("restart the dispatcher"), None);
+        assert_eq!(
+            fallback_summary_from_title("Remind Kim on Friday to call the vet").unwrap(),
+            "I'll remind Kim on Friday to call the vet"
+        );
     }
 
     #[test]

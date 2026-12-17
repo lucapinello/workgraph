@@ -1266,8 +1266,9 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
             // clock, and the recent turns of THIS chat. Measured worth: 9/40 -> 1/40 dropped asks.
             let routing_ctx = crate::casa::router::Router::request_context(
                 &project_root(&workgraph_dir),
-                Some(&casa_feed::feed_path_for(&project_root(&workgraph_dir))),
+                Some(&feed_path),
             );
+            let last_word = crate::casa::router::last_word(&feed_path, casa_feed::now_ms());
             let routing = crate::casa::router::RoutingRequest {
                 chat_type: msg.chat_type.as_deref(),
                 chat_id: msg.chat_id.as_deref(),
@@ -1280,7 +1281,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 human_count,
                 config: &route_config,
                 owner_map: &owner_map,
-                turn: crate::notify::telegram_group::TurnContext::default(),
+                last_word: last_word.as_ref(),
                 context: Some(&routing_ctx),
             };
             // THE LIVE ROUTER. `router_from_config` reads `[router]` (JEV is the standard) and

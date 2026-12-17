@@ -15,6 +15,10 @@
 //! matching bot's channel — they are NEVER placed in the returned value, logs,
 //! or the graph.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use super::telegram::TelegramConfig;
 
 /// Extract the bot @usernames mentioned in a Telegram message via its native
@@ -1913,6 +1917,27 @@ pub fn addressed_name_bot(text: &str, config: &TelegramConfig) -> Option<Resolve
     None
 }
 
+/// Whether only the calendar can answer this: "What's on today?", "Do we have anything on Friday?" It
+/// names nothing of [`DOMAIN_KEYWORDS`]. "How was school today?" and "What's on TV tonight?" are for the
+/// people in the room.
+fn asks_what_a_day_holds(lower: &str) -> bool {
+    static HOLDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\bwhat(['’]?s| is)( else)? (on|planned|scheduled|happening|going on|coming up)\b|\b(any|some)thing( else)? (on|planned|scheduled|happening|going on|coming up)\b|\bwhat (do|have) (we|i) (have|got)\b|\b(do|have) (we|i) (have|got) (any|some)(thing| plans)\b|\bany plans\b",
+        )
+        .unwrap()
+    });
+    static DAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(today|tonight|tomorrow|this (morning|afternoon|evening)|(mon|tues|wednes|thurs|fri|satur|sun)day)\b",
+        )
+        .unwrap()
+    });
+    static SCREEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(tv|telly|television|netflix|cinema|radio)\b").unwrap());
+    HOLDS.is_match(lower) && DAY.is_match(lower) && !SCREEN.is_match(lower)
+}
+
 /// True if `text` is a team-directed request/question with no named target —
 /// the e case that routes to otto (the coordinator). This is the deliberately
 /// conservative half of the e-vs-f boundary: it fires only on reasonably clear
@@ -1932,43 +1957,7 @@ pub fn addressed_name_bot(text: &str, config: &TelegramConfig) -> Option<Resolve
 /// The second-person guard (`you`/`your`/`u`) suppresses the domain-question
 /// branch so human-to-human questions ("you free this weekend?") stay silent —
 /// unless an indefinite agent or explicit group lead overrides it.
-/// Conversation state the ENTRY decision may use.
-///
-/// THE REFRAME (2026-09-30, Theo): *"the main goal is to have a system that is natural in
-/// dealing with N:N conversation and can infer what is happening and the right person will
-/// reply."* This is not a message classifier — it is TURN-TAKING in a multi-party room, and
-/// the entry decision cannot be made from the message alone.
-///
-/// The measurement that forces it: **66 of this household's 201 real human turns are three
-/// words or fewer**, and the SAME word is an answer or a sign-off depending only on what came
-/// before it.
-///
-/// ```text
-///   "yes" / "red" / "carbonara" / "just mozzarella" / "Another one"
-///       -> answers to a question the HOUSE asked   (currently dropped: no domain word)
-///   "Night" / "thanks" / "hey" / "Good morning!"
-///       -> sign-offs, still not the house's business
-/// ```
-///
-/// A per-message view cannot separate those two rows; a single bit of state can.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TurnContext {
-    /// The house's most recent turn in this chat was addressed to the family and could expect
-    /// an answer — a question, a confirmation card, or an offer.
-    pub awaiting_reply: bool,
-}
-
-/// [`is_team_directed_ask_in`] with no conversation state — the per-message view.
 pub fn is_team_directed_ask(text: &str) -> bool {
-    is_team_directed_ask_in(text, TurnContext::default())
-}
-
-/// The entry decision, given what the conversation is doing.
-///
-/// Every branch below is still the per-message ladder; the state only ADDS one case that a
-/// message alone cannot express. Keeping the old entry point as a wrapper means every existing
-/// call site and test is unchanged, and the new behaviour is opt-in by supplying context.
-pub fn is_team_directed_ask_in(text: &str, ctx: TurnContext) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return false;
@@ -2027,6 +2016,13 @@ pub fn is_team_directed_ask_in(text: &str, ctx: TurnContext) -> bool {
     if is_question && has_domain && !human_directed {
         return true;
     }
+    // One about a day. "Anything on tomorrow" is a question without its mark, too.
+    if (is_question || lower.starts_with("anything"))
+        && asks_what_a_day_holds(&lower)
+        && !human_directed
+    {
+        return true;
+    }
     // A bare imperative COMMAND about a household domain ("add banana to the
     // shopping list", "remind me about the dentist"). Every branch above needs a
     // `?`, an indefinite agent, or a "can we …"-shaped lead, so until this one a
@@ -2051,30 +2047,26 @@ pub fn is_team_directed_ask_in(text: &str, ctx: TurnContext) -> bool {
     if (states_a_need || states_consumption) && has_domain && !human_directed {
         return true;
     }
-    // ── A SHORT ANSWER TO A QUESTION WE ASKED ────────────────────────────────────────────
-    // The largest class in the real corpus, and invisible to a per-message view: when the
-    // house's last turn could expect an answer, a brief turn IS that answer — even though it
-    // carries no domain word, no `?`, no imperative and no pronoun (which is exactly why
-    // every branch above misses it: "red", "carbonara", "just mozzarella", "Another one").
-    //
-    // Four guards keep it from becoming a net that answers everything:
-    //   * the state bit must be set — with no open question the behaviour is UNCHANGED;
-    //   * short only (<=4 tokens): a long turn has content of its own and the ladder judges it;
-    //   * not courtesy ("Night", "thanks", "hey" stay silent) and not second-person
-    //     ("you" keeps one human's instruction to another out, as everywhere else);
-    //   * not transcription noise — "[BLANK_AUDIO]", "*sigh* *pop*" are not answers.
-    if ctx.awaiting_reply
-        && tokens.len() <= 4
-        && !human_directed
-        && !is_social_courtesy(text)
-        && !text.trim_start().starts_with(['[', '*'])
-        && tokens
-            .iter()
-            .any(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic()))
-    {
-        return true;
-    }
     false
+}
+
+/// Whether `text` goes on with what a helper has just said in the group: "red" or "half past seven" after
+/// a question (`asked`), "And tomorrow?" after anything. It names nobody and nothing, so [`elect_responders`]
+/// takes it for the people in the room.
+///
+/// A third of what a family writes is no longer than three words.
+pub fn goes_on(text: &str, asked: bool) -> bool {
+    let words = word_list(text);
+    let is_word = |w: &String| w.chars().any(char::is_alphanumeric);
+    let for_somebody = |w: &String| ["you", "your", "u"].contains(&w.as_str());
+    // "[BLANK_AUDIO]", "*sigh*"
+    let noise = text.trim_start().starts_with(['[', '*']);
+    (asked || text.trim_end().ends_with('?'))
+        && words.len() <= 4
+        && words.iter().any(is_word)
+        && !words.iter().any(for_somebody)
+        && !noise
+        && !is_social_courtesy(text)
 }
 
 /// Elect the responder(s) for one de-duplicated inbound group message.
@@ -4970,64 +4962,72 @@ domains = ["coordination", "calendar"]
         assert!(!is_team_directed_ask("coffee was expensive today"));
     }
 
-    /// TURN-TAKING, NOT CLASSIFICATION (2026-09-30). 66 of this household's 201 real human
-    /// turns are three words or fewer, and the SAME word is an answer or a sign-off depending
-    /// only on what came before it. Every string in the first loop is verbatim from the real
-    /// transcript and was dropped by the per-message ladder.
     #[test]
-    fn a_short_answer_to_our_own_question_is_ours() {
-        let awaiting = TurnContext {
-            awaiting_reply: true,
-        };
-        let none = TurnContext::default();
+    fn what_a_day_holds_is_for_the_house() {
+        for t in [
+            "What's on today?",
+            "what’s on tomorrow",
+            "whats on friday",
+            "Morning! What's happening today?",
+            "anything on tonight",
+            "Anything planned for Saturday?",
+            "do we have anything on Sunday?",
+            "What do we have tomorrow?",
+            "what have we got on this afternoon?",
+            "any plans for tonight?",
+        ] {
+            assert_one(&elect(t, &[], None), "otto", AddressedBy::Concierge);
+        }
+        for t in [
+            "How was school today?",
+            "what's on TV tonight?",
+            "what are you up to today?",
+            "Do you have anything on tomorrow?",
+            "what's on your mind today?",
+            "I don't have anything on today",
+            "who is home tonight?",
+            "what did we forget?",
+            "what's happening?",
+        ] {
+            assert_eq!(
+                elect(t, &[], None),
+                Election::Silence(SilenceReason::SmallTalk),
+                "{t}"
+            );
+        }
+    }
 
-        // With an open question these are answers to US, even though each carries no domain
-        // word, no `?`, no imperative and no pronoun.
+    /// What this family really wrote, and what went unheard.
+    #[test]
+    fn a_short_turn_goes_on_with_what_a_helper_said() {
         for t in [
             "yes",
             "pestp",
-            "carbonara",
             "red",
             "just mozzarella",
             "Another one.",
-            "What about tomorrow?",
             "tomororw/",
+            "half past seven",
+            "7:30",
+            "sì",
         ] {
-            assert!(
-                is_team_directed_ask_in(t, awaiting),
-                "{t:?} is an answer to a question we asked"
-            );
-            assert!(
-                !is_team_directed_ask_in(t, none),
-                "{t:?} must be UNCHANGED when no question is open — the state is the only new input"
-            );
+            assert!(goes_on(t, true), "{t}");
+            assert!(!goes_on(t, false), "{t}");
         }
-
-        // Courtesy stays silent EVEN while we are owed an answer: "Night" after a question is
-        // still a sign-off, and answering it is the interjection the family does not want.
-        for t in ["Night", "thanks", "hey", "Good morning!"] {
-            assert!(
-                !is_team_directed_ask_in(t, awaiting),
-                "{t:?} is courtesy, not an answer"
-            );
+        assert!(goes_on("What about tomorrow?", false));
+        assert!(goes_on("with what?", false));
+        for t in [
+            "Night",
+            "thanks",
+            "Good morning!",
+            "👍",
+            "[BLANK_AUDIO]",
+            "*sigh* *pop*",
+            "are you coming?",
+            "the neighbours dog is adorable today",
+        ] {
+            assert!(!goes_on(t, true), "{t}");
         }
-        // Transcription noise is not an answer either (the family types into a mic).
-        for t in ["[BLANK_AUDIO]", "*sigh* *pop*"] {
-            assert!(
-                !is_team_directed_ask_in(t, awaiting),
-                "{t:?} is noise, not an answer"
-            );
-        }
-        // The second-person guard holds on this branch too.
-        assert!(!is_team_directed_ask_in(
-            "put your dishes in the sink",
-            awaiting
-        ));
-        // A LONG turn is judged on its own content, never promoted by the state bit.
-        assert!(!is_team_directed_ask_in(
-            "the neighbours dog is adorable and I am exhausted today",
-            awaiting
-        ));
     }
 
     #[test]

@@ -49,9 +49,10 @@ pub struct HouseholdPersona {
 /// Load the ordered household roster from `<project_root>/household.toml`.
 ///
 /// The whole file fails closed for roster purposes when it is missing,
-/// malformed, has no agents, has a duplicate id, or any agent lacks the three
-/// identity fields used by Telegram. Callers must not recover by iterating the
-/// configured-bot `HashMap`: that would make speaking order process-dependent.
+/// malformed, has no agents, has a duplicate id, or any agent lacks an id or a
+/// name. Callers must not recover by iterating the configured-bot `HashMap`:
+/// that would make speaking order process-dependent. An emoji is only for the
+/// looks: without one, nobody has to lose their name.
 pub fn load_household_personas(project_root: &Path) -> Result<Vec<HouseholdPersona>> {
     let path = project_root.join("household.toml");
     let body = std::fs::read_to_string(&path)
@@ -86,7 +87,7 @@ pub fn load_household_personas(project_root: &Path) -> Result<Vec<HouseholdPerso
         personas.push(HouseholdPersona {
             id,
             display_name: field("name")?,
-            emoji: field("emoji")?,
+            emoji: field("emoji").unwrap_or_else(|_| "🤖".to_string()),
         });
     }
     Ok(personas)
@@ -662,11 +663,18 @@ emoji = "🏮"
             r#"
 [[agent]]
 id = "agent-x"
-name = "Missing Emoji"
+emoji = "🧭"
 "#,
         )
         .unwrap();
         assert!(load_household_personas(incomplete.path()).is_err());
+        std::fs::write(
+            incomplete.path().join("household.toml"),
+            "[[agent]]\nid = \"agent-x\"\nname = \"Ada\"\nemoji = \"\"\n",
+        )
+        .unwrap();
+        let ada = &load_household_personas(incomplete.path()).unwrap()[0];
+        assert_eq!((&*ada.display_name, &*ada.emoji), ("Ada", "🤖"));
 
         let duplicate = tempfile::tempdir().unwrap();
         std::fs::write(

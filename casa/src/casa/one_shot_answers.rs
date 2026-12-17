@@ -505,7 +505,7 @@ pub fn run_route(
             human_count,
             config: &config,
             owner_map: &owner_map,
-            turn: crate::notify::telegram_group::TurnContext::default(),
+            last_word: None,
             context: Some(&routing_ctx),
         })
         .election;

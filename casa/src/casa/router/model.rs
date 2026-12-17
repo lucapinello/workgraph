@@ -318,7 +318,9 @@ pub struct ModelClient {
 
 impl ModelClient {
     pub fn new(cfg: RouterConfig) -> Option<Self> {
-        if !cfg.enabled {
+        // Without a key that service only refuses, so it needn't hear what the family says.
+        let refused = cfg.kind == ModelKind::LunaRoute && cfg.api_key.is_empty();
+        if !cfg.enabled || refused {
             return None;
         }
         let http = reqwest::blocking::Client::builder()
@@ -672,7 +674,6 @@ mod tests {
     use super::*;
     use crate::notify::ownership::OwnerMap;
     use crate::notify::telegram::TelegramBotConfig;
-    use crate::notify::telegram_group::TurnContext;
     use std::collections::HashMap;
 
     fn cfg() -> crate::notify::telegram::TelegramConfig {
@@ -716,7 +717,7 @@ mod tests {
             human_count: 2,
             config: c,
             owner_map: o,
-            turn: TurnContext::default(),
+            last_word: None,
             context: None,
         }
     }

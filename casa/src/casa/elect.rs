@@ -60,7 +60,7 @@ pub fn run_elect(
             human_count,
             config: &config,
             owner_map: &owner_map,
-            turn: crate::notify::telegram_group::TurnContext::default(),
+            last_word: None,
             context: Some(&routing_ctx),
         },
     );

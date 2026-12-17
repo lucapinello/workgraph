@@ -541,6 +541,12 @@ pub fn exec(house: &House, jobs: &Jobs, id: &str) -> Result<i32> {
 
 /// Hold a job, or let it go on. Going on starts with the next due time.
 pub fn set_paused(house: &House, job: &Job, paused: bool) -> Result<()> {
+    ensure!(
+        paused || !job.off,
+        "{:?} is switched off for good: take `off = true` out of [jobs.{}] in household.toml",
+        job.title,
+        job.id,
+    );
     update_state(&house.state(FILE), |b: &mut Book| {
         b.entry(job.id.clone()).or_default().paused = paused;
     })
@@ -825,6 +831,16 @@ mod tests {
                         title='Choose'\ndetails='Choose for {{family}}.'\n[[job.step]]\n\
                         id='write'\nwhose='cooking'\ntitle='Write'\ndetails='Write.'\n\
                         after=['choose']\n";
+
+    #[test]
+    fn what_is_switched_off_for_good_does_not_go_on() {
+        let (_dir, house, jobs) = house(DIGEST, "[jobs.digest]\noff=true");
+        let jobs = jobs.unwrap();
+        let digest = jobs.find("digest").unwrap();
+        set_paused(&house, digest, true).unwrap();
+        let no = set_paused(&house, digest, false).unwrap_err();
+        assert!(no.to_string().contains("[jobs.digest]"), "{no}");
+    }
 
     #[test]
     fn a_job_can_have_steps_that_follow_each_other() {
