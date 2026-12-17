@@ -11,8 +11,12 @@ fn main() -> Result<()> {
         dirs::home_dir(),
     );
     let workgraph_dir = workgraph_dir.canonicalize().unwrap_or(workgraph_dir);
+    let chat = matches!(
+        cli.command,
+        Commands::Telegram { .. } | Commands::Claude { .. }
+    );
     // SAFETY: nothing has started a thread yet.
-    unsafe { casa_wg::house::settle_in(&workgraph_dir) };
+    unsafe { casa_wg::house::settle_in(&workgraph_dir, chat) };
     match cli.command {
         Commands::Feedback { command } => match command {
             FeedbackCommands::Ask {

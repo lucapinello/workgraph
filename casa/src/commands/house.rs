@@ -1,16 +1,19 @@
 //! The commands that run the house. See [`crate::house`].
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::Command;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{Local, Utc};
 use serde_json::json;
 
 use crate::cli::{Commands, EngineCommands, JobsCommands, KeeperCommands};
 use crate::graph::{TaskChoice, choice_tag};
+use crate::house::claude::Reach;
 use crate::house::jobs::{self, Jobs};
 use crate::house::tasks::{self, NewTask};
-use crate::house::{House, engine, helper, keeper, people};
+use crate::house::{House, brain, engine, helper, keeper, people};
 
 pub fn run(wg_dir: &Path, command: Commands, as_json: bool) -> Result<()> {
     let house = House::new(wg_dir)?;
@@ -89,12 +92,22 @@ pub fn run(wg_dir: &Path, command: Commands, as_json: bool) -> Result<()> {
         Commands::Engine { command } => match command {
             EngineCommands::Start => engine::start(&house)?,
             EngineCommands::Stop => engine::stop(&house)?,
-            EngineCommands::Restart => {
-                engine::stop(&house)?;
-                engine::start(&house)?;
-            }
+            EngineCommands::Restart => engine::restart(&house)?,
         },
         Commands::Helper { claude } => std::process::exit(helper::run(&house, &claude)?),
+        Commands::Claude { arguments } => {
+            brain(&house.wg)?;
+            return Err(Command::new("claude").args(arguments).exec())
+                .context("could not start claude");
+        }
+        Commands::TryModel => {
+            let brain = brain(&house.wg)?;
+            brain.try_it()?;
+            if Reach::read(&house)?.trouble.is_some() {
+                Reach::update(&house, Reach::works)?;
+            }
+            println!("{} works, with the model {}.", brain.name, brain.model);
+        }
         Commands::Sessions => print_sessions(&house)?,
         Commands::TellOwner { text } => people::tell_owner(&house, &text)?,
         Commands::Telegram { .. } | Commands::Feedback { .. } => bail!("not a house command"),

@@ -95,7 +95,13 @@ executor: telegram
 
 def run(args, env, cwd, seconds=120):
     return subprocess.run(
-        [str(a) for a in args], env=env, cwd=cwd, capture_output=True, text=True, timeout=seconds
+        [str(a) for a in args],
+        env=env,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=seconds,
     )
 
 

@@ -75,11 +75,22 @@ class Telegram:
     def sends(self, person, bot, **what):
         """Somebody sends a picture (photo=b"...") or a voice message (voice=b"...")."""
         [(kind, data)] = what.items()
+        self._deliver(bot, message=self._file(kind, data, person))
+
+    def sends_album(self, person, bot, *photos, words):
+        """Somebody sends several pictures at once; their words come with the last one."""
+        together = [self._file("photo", photo, person) for photo in photos]
+        together[-1]["caption"] = words
+        for photo in together:
+            number = str(together[0]["message_id"])
+            self._deliver(bot, message={**photo, "date": together[0]["date"], "media_group_id": number})
+
+    def _file(self, kind, data, person):
         number = self._next()
         self._files[str(number)] = data
-        file = {"file_id": str(number), "file_size": len(data)}
+        file = {"file_id": str(number), "file_unique_id": f"one{number}", "file_size": len(data)}
         file = [{**file, "width": 90, "height": 90}] if kind == "photo" else {**file, "duration": 2}
-        self._deliver(bot, message={"message_id": number, kind: file, **self._from(person)})
+        return {"message_id": number, kind: file, **self._from(person)}
 
     def types(self, message, text):
         """The person who got `message` answers it."""

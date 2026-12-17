@@ -1,7 +1,7 @@
 """When Claude cannot be reached, a helper dies, or a piece of work cannot be done."""
 import time
 
-from house import GROUP, SAM, HouseTest
+from house import BEN, GROUP, SAM, HouseTest
 
 
 class Trouble(HouseTest):
@@ -24,6 +24,24 @@ class Trouble(HouseTest):
         self.until_done(*tasks)
         self.until("the owner hears that it is over", lambda: len(self.telegram.to(SAM)) == 2)
         self.assertEqual(waiting(), {})
+
+    def test_somebody_asks_while_nobody_is_signed_in(self):
+        (self.dir / "refuses").touch()
+        (self.dir / "claude-says").write_text('"Not logged in · Please run /login"')
+        self.start("telegram", "listen")
+        self.telegram.writes(SAM, BEN, "Any idea for a quick dinner?")
+        answer, note = self.until("both are told", lambda: self.telegram.to(SAM)[:2][1:] and self.telegram.to(SAM))
+        self.assertIn("I can't answer right now. The house is not signed in to Claude.", answer.text)
+        self.assertEqual(answer.bot, BEN)
+        self.assertIn("sign in", note.text)
+        self.assertIn("not signed in", self.casa("keeper", "status").stdout)
+
+        (self.dir / "refuses").unlink()
+        (self.dir / "claude-says").write_text('"Pasta with lemons."')
+        self.telegram.writes(SAM, BEN, "And now?")
+        self.until("the owner hears that it is over", lambda: len(self.telegram.to(SAM)) == 4)
+        self.assertIn("Pasta", self.telegram.to(SAM)[2].text)
+        self.assertEqual(self.casa("keeper", "status").stdout, "All is well.\n")
 
     def test_the_connection_drops_for_a_moment(self):
         self.no_claude.write_text("API Error: Unable to connect to API (ENOTFOUND)")

@@ -176,6 +176,10 @@ pub struct IncomingMessage {
     /// transports that don't surface photos. The `file_id` is opaque and safe to
     /// log; the download URL (which embeds the bot token) is NEVER logged.
     pub photo_file_id: Option<String>,
+    /// What tells one photo or recording from another, whichever bot it reached
+    /// (Telegram `file_unique_id`): two photos that somebody sends together have
+    /// the same sender, the same second and no words.
+    pub file_unique_id: Option<String>,
     /// Telegram `media_group_id` when this message is one frame of an **album**
     /// (several photos sent together share one id, arriving as separate
     /// updates). The listener coalesces every frame of a group into a SINGLE

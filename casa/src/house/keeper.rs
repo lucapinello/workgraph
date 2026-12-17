@@ -13,9 +13,11 @@ use std::process::{Command, Stdio};
 use anyhow::{Result, anyhow, bail, ensure};
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use worksgood::disk_sentinel::probe_mount;
 use worksgood::graph::Status;
 
-use super::claude::{Reach, Trouble};
+use super::claude::Reach;
 use super::jobs::{self, Jobs};
 use super::{
     House, again, engine, lock, people, questions, read_state, running, stop_all, tasks,
@@ -210,7 +212,10 @@ pub fn tick(
 ) -> Result<()> {
     let now = local.to_utc();
     let mut beat = Heartbeat::read(house)?;
-    beat.note("the engine", keep_engine(house), now);
+    let engine = keep_engine(house);
+    let starts = engine.as_ref().map_or(Ok(()), |e| helpers_start(house, e));
+    beat.note("the engine", engine.map(drop), now);
+    beat.note("starting helpers", starts, now);
     beat.note("picking work up again", pick_up(house, now), now);
     let jobs = Jobs::load(house, jobs_file);
     let on_answer = jobs.as_ref().map_err(|e| anyhow!("{e:#}"));
@@ -237,7 +242,12 @@ pub fn tick(
     }
 
     let mut told = Ok(());
-    if let Some(text) = Reach::read(house)?.news(now) {
+    let brain = super::brain(&house.wg);
+    let usable = brain.as_ref().map(drop).map_err(|e| anyhow!("{e:#}"));
+    beat.note("the helpers' model", usable, now);
+    if let Ok(brain) = brain
+        && let Some(text) = Reach::read(house)?.news(&brain, now)
+    {
         told = tell(&text);
         if told.is_ok() {
             Reach::update(house, |r| r.told_owner = r.trouble.map(|_| now))?;
@@ -283,12 +293,31 @@ fn tidy(house: &House, beat: &mut Heartbeat, today: NaiveDate) -> Result<()> {
     Ok(())
 }
 
-fn keep_engine(house: &House) -> Result<()> {
-    if engine::is_running(house)? {
-        return Ok(());
+/// What WG says about itself, after it was started if need be.
+fn keep_engine(house: &House) -> Result<Value> {
+    if let Some(status) = engine::status(house)? {
+        return Ok(status);
     }
     eprintln!("[casa] WG was not running; starting it");
-    engine::start(house)
+    engine::start(house)?;
+    Ok(Value::Null)
+}
+
+/// Whether the work there is gets started. WG may have a reason not to, and says so only here.
+fn helpers_start(house: &House, engine: &Value) -> Result<()> {
+    let [free, needed] = [probe_mount(&house.root)?.free_bytes, engine::ROOM].map(|b| b >> 20);
+    ensure!(
+        free > needed,
+        "the disk of this computer is full. {free} MB are left, and the helpers need {needed}."
+    );
+    let wg = &engine["coordinator"];
+    let reason = wg["admission_deferred_reason"]
+        .as_str()
+        .unwrap_or("it gives no reason");
+    // With somebody at work, the next one may just have to wait.
+    let stuck = wg["dispatch_state"] == "admission-deferred" && wg["agents_alive"] == 0;
+    ensure!(!stuck, "{reason}");
+    Ok(())
 }
 
 /// Start the tasks that only stopped because Claude could not be reached.
@@ -323,13 +352,12 @@ pub fn report(house: &House, now: DateTime<Utc>) -> Result<(bool, String)> {
     for (part, p) in &beat.problems {
         lines.push(format!("Problem with {part}: {}", p.what));
     }
-    if let Some(trouble) = reach.trouble {
-        let what = match trouble {
-            Trouble::SignIn => "Claude needs you to sign in again",
-            Trouble::Limit => "The Claude account reached its limit",
-            Trouble::Connection => "Claude cannot be reached",
-        };
-        lines.push(format!("{what}; {} waiting.", reach.waiting.len()));
+    if let (Some(trouble), Ok(brain)) = (reach.trouble, super::brain(&house.wg)) {
+        let what = trouble.in_short(&brain);
+        lines.push(match reach.waiting.len() {
+            0 => format!("{what}."),
+            waiting => format!("{what}; {waiting} waiting."),
+        });
     }
     let fine = lines.is_empty();
     if fine {
@@ -341,6 +369,25 @@ pub fn report(house: &House, now: DateTime<Utc>) -> Result<(bool, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn work_that_nobody_starts_is_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let house = House::new(dir.path()).unwrap();
+        let problem = |alive| {
+            let wg = json!({
+                "dispatch_state": "admission-deferred",
+                "admission_deferred_reason": "no room",
+                "agents_alive": alive,
+            });
+            let found = helpers_start(&house, &json!({ "coordinator": wg }));
+            found.err().map(|e| e.to_string())
+        };
+        assert_eq!(problem(0).as_deref(), Some("no room"));
+        assert_eq!(problem(1), None);
+        helpers_start(&house, &Value::Null).unwrap();
+    }
 
     #[test]
     fn a_problem_reaches_the_owner_once_if_it_lasts_and_again_when_it_is_over() {

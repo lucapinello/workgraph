@@ -97,8 +97,6 @@ pub async fn run_group_collective(
     // The reply composer (one-shot `claude` spawn) — same fix as the 1:1 path:
     // each voice COMPOSES a real answer rather than polling an outbox no daemon
     // fills. Best-effort load; on failure the turns use the legacy poll path.
-    let wg_config = crate::house::settings(workgraph_dir).ok();
-
     for member in &roster {
         // The SAME composer the 1:1 path uses: does this voice have a bound
         // session and is the sender a confirmed human? If so, answer the actual
@@ -121,15 +119,14 @@ pub async fn run_group_collective(
                 GuardPolicy::AlreadyGuarded,
             );
             let request_id = collective_request_id(target, &member.bot_id, physical_turn_key);
-            let composer = wg_config.clone().map(convo::OneshotComposer::from_config);
-            let composer_ref = composer.as_ref().map(|c| c as &dyn convo::ReplyComposer);
+            let composer = convo::OneshotComposer::new(workgraph_dir);
             match convo::run_conversation_turn(
                 workgraph_dir,
                 &plan,
                 human_message,
                 &request_id,
                 timing,
-                composer_ref,
+                Some(&composer),
                 &sink,
             )
             .await
@@ -282,24 +279,7 @@ pub async fn run_group_discussion(
     // Same composer + feed-mirroring sink as the collective path: each take is
     // composed by that persona's bound session and mirrored into the casa
     // conversation pane as an `agent` line.
-    let wg_config = crate::house::settings(workgraph_dir).ok();
-    let composer = wg_config.map(convo::OneshotComposer::from_config);
-    let composer_ref = match composer.as_ref() {
-        Some(c) => c as &dyn convo::ReplyComposer,
-        None => {
-            eprintln!("No composer available — discussion round falls back to collective reply.");
-            return run_group_collective(
-                workgraph_dir,
-                config,
-                target,
-                feed_path,
-                human_message,
-                sender,
-                physical_turn_key,
-            )
-            .await;
-        }
-    };
+    let composer = convo::OneshotComposer::new(workgraph_dir);
     let sink = family_delivery.wrap(
         convo::BotReplySink::new(config.clone()),
         ReplyScope::Group,
@@ -313,7 +293,7 @@ pub async fn run_group_discussion(
         human_message,
         &voices,
         synthesizer_bot.as_deref().unwrap_or(""),
-        composer_ref,
+        &composer,
         &family_roster,
         &sink,
         target,

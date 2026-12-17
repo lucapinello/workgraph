@@ -7,7 +7,7 @@
 
 use crate::engine_ext::BindingLookup;
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::casa::reply_delivery::{FamilyReplyDelivery, GuardPolicy, MirrorOutcome, ReplyScope};
@@ -563,26 +563,6 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
 
         let workgraph_dir = dir.to_path_buf();
 
-        // The wg config drives the conversational reply COMPOSER — the one-shot
-        // `claude` spawn that actually produces an agent's reply to a plain
-        // message. Loaded once here; each converse turn builds an
-        // `OneshotComposer` from a clone. Before this, a converse turn wrote the
-        // human message to the bound-session inbox and polled the outbox for a
-        // reply that only a live `wg nex` daemon could produce — none runs in the
-        // deployment, so every turn acked then TIMED OUT at 120s. Loading it may
-        // fail (no config); we log and fall back to the legacy poll path only
-        // then. See `notify::telegram_conversation::OneshotComposer`.
-        let wg_config = match crate::house::settings(&workgraph_dir) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                eprintln!(
-                    "[telegram] could not load wg config for the reply composer ({e:#}) — \
-                     converse turns will use the legacy session-outbox path"
-                );
-                None
-            }
-        };
-
         // The constellation split view's conversation pane reads this feed (the
         // casa gateway tails it and serves `GET /conversation`). We are the only
         // process holding the Telegram sockets, so we mirror every inbound GROUP
@@ -624,14 +604,16 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
         let mut pending_founding: std::collections::HashMap<String, PendingFounding> =
             std::collections::HashMap::new();
 
-        // Album coalescing for photo → shopping (task photo-to-shopping): the
-        // FIRST frame of a Telegram album (all frames share a `media_group_id`)
-        // fires ONE vision turn; every later frame of the same group is dropped
-        // here so six fridge photos never fire six turns/replies. A lone photo
-        // carries no group id and is never suppressed.
-        let mut answered_media_groups: HashSet<String> = HashSet::new();
+        // What came in while the photos of an album were being gathered.
+        let mut later: VecDeque<crate::notify::IncomingMessage> = VecDeque::new();
 
-        while let Some(mut msg) = rx.recv().await {
+        loop {
+            let next = match later.pop_front() {
+                Some(msg) => Some(msg),
+                None => rx.recv().await,
+            };
+            let Some(mut msg) = next else { break };
+
             // Fix #0 — the bot-loop guard, FIRST (before dedupe, feed mirror,
             // commands, and election). The family bots run as group admins, so
             // each bot's poller RECEIVES the replies the OTHER bots send. A
@@ -661,24 +643,25 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
             // prior "None → process" contract. Button presses (action_id) carry
             // no message text to route and only ever reach the one bot whose
             // message held the button, so they are exempt.
-            if msg.action_id.is_none() {
-                if let (Some(cid), Some(date)) = (msg.chat_id.as_deref(), msg.sent_at) {
-                    let sender = msg.sender_id.as_deref().unwrap_or(msg.sender.as_str());
-                    let key = DedupeKey::from_content(cid, sender, date, &msg.body);
-                    if !dedupe.first_delivery(key) {
-                        println!(
-                            "[{}] {}",
-                            chrono::Utc::now().format("%H:%M:%S"),
-                            duplicate_drop_line(
-                                cid,
-                                sender,
-                                date,
-                                msg.message_id.as_deref().unwrap_or(""),
-                                &msg.body,
-                            ),
-                        );
-                        continue;
+            if !first_delivery(&dedupe, &msg) {
+                continue;
+            }
+
+            // Every photo of an album is a message of its own, and they come right after each other.
+            let mut album = vec![];
+            if let Some(id) = msg.media_group_id.clone() {
+                let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                while let Ok(Some(next)) = tokio::time::timeout_at(until, rx.recv()).await {
+                    if next.media_group_id.as_ref() != Some(&id) {
+                        later.push_back(next);
+                    } else if first_delivery(&dedupe, &next) {
+                        album.push(next);
                     }
+                }
+                // Only one of them has the words, and those say who is meant.
+                let words = |m: &crate::notify::IncomingMessage| !m.body.trim().is_empty();
+                if !words(&msg) && let Some(at) = album.iter().position(words) {
+                    std::mem::swap(&mut msg, &mut album[at]);
                 }
             }
 
@@ -1777,8 +1760,8 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                         // fridge and adjusts the pickup list. Two hard limits:
                         //  · images only from CONFIRMED humans — a stranger's photo
                         //    is never downloaded or fed to the model;
-                        //  · one turn per album — the first frame of a media group
-                        //    fires; later frames are dropped (no loops on albums).
+                        //  · one turn per album, with all its photos. One that comes
+                        //    much later finds the turn done and changes nothing.
                         if msg.photo_file_id.is_some() {
                             if !sender_is_confirmed_human(&workgraph_dir, &msg) {
                                 println!(
@@ -1788,23 +1771,13 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                                 );
                                 continue;
                             }
-                            if let Some(gid) = msg.media_group_id.as_deref() {
-                                if !answered_media_groups.insert(gid.to_string()) {
-                                    println!(
-                                        "[{}] album frame (group {}) — already answering, dropped",
-                                        chrono::Utc::now().format("%H:%M:%S"),
-                                        gid,
-                                    );
-                                    continue;
-                                }
-                            }
+                            album.insert(0, msg.clone());
                             match handle_photo_shopping_turn(
                                 &workgraph_dir,
-                                &msg,
+                                &album,
                                 &plan,
                                 &channels,
                                 &route_config,
-                                wg_config.as_ref(),
                             )
                             .await
                             {
@@ -1860,7 +1833,6 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                             ReplyScope::Private
                         };
                         let family_delivery_owned = family_delivery.clone();
-                        let wg_config_owned = wg_config.clone();
                         // Hand the coalescer + admitted agent into the spawn so it
                         // marks the reply *sent* when it finishes — ending the
                         // pending turn so the next follow-up is a new turn (BUG 2).
@@ -1873,21 +1845,14 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                                 delivery_scope,
                                 GuardPolicy::AlreadyGuarded,
                             );
-                            // The composer is the fix: it drives a bounded one-shot
-                            // `claude` turn so the reply COMPLETES (or fails fast into
-                            // the "glitched" follow-up) instead of the open-loop hang.
-                            let composer = wg_config_owned
-                                .map(convo::OneshotComposer::from_config);
-                            let composer_ref = composer
-                                .as_ref()
-                                .map(|c| c as &dyn convo::ReplyComposer);
+                            let composer = convo::OneshotComposer::new(&dir_owned);
                             match convo::run_conversation_turn(
                                 &dir_owned,
                                 &plan,
                                 &human_message,
                                 &request_id,
                                 timing,
-                                composer_ref,
+                                Some(&composer),
                                 &sink,
                             )
                             .await
@@ -4079,16 +4044,14 @@ pub fn run_web_inbound(
                 let request_id =
                     web_inbound_request_id(reply_chat, &bot.bot_id, &physical_turn_key);
                 let timing = convo::AckTiming::from_env();
-                let wg_config = crate::house::settings(workgraph_dir).ok();
-                let composer = wg_config.map(convo::OneshotComposer::from_config);
-                let composer_ref = composer.as_ref().map(|c| c as &dyn convo::ReplyComposer);
+                let composer = convo::OneshotComposer::new(workgraph_dir);
                 let out = convo::run_conversation_turn(
                     workgraph_dir,
                     &plan,
                     body,
                     &request_id,
                     timing,
-                    composer_ref,
+                    Some(&composer),
                     &sink,
                 )
                 .await?;
@@ -4324,6 +4287,26 @@ fn compose_family_reply(
 // same duplicate again, did the report-back land) all still work.
 
 /// The listener's duplicate-drop line.
+/// Whether we have not seen this message on another bot's queue; says so in the log if we have.
+fn first_delivery(seen: &DedupeSet, msg: &crate::notify::IncomingMessage) -> bool {
+    // A tap on a button reaches one bot only.
+    let (None, Some(chat), Some(date)) = (&msg.action_id, &msg.chat_id, msg.sent_at) else {
+        return true;
+    };
+    let sender = msg.sender_id.as_ref().unwrap_or(&msg.sender);
+    let what = match &msg.file_unique_id {
+        Some(file) => format!("{}\n{file}", msg.body),
+        None => msg.body.clone(),
+    };
+    let first = seen.first_delivery(DedupeKey::from_content(chat, sender, date, &what));
+    if !first {
+        let id = msg.message_id.as_deref().unwrap_or("");
+        let line = duplicate_drop_line(chat, sender, date, id, &msg.body);
+        println!("[{}] {line}", chrono::Utc::now().format("%H:%M:%S"));
+    }
+    first
+}
+
 fn duplicate_drop_line(
     chat_id: &str,
     sender: &str,
@@ -4857,6 +4840,7 @@ mod tests {
             media_group_id: None,
             voice_file_id: None,
             voice_mime: None,
+            file_unique_id: None,
         }
     }
 
@@ -5458,6 +5442,7 @@ mod tests {
             media_group_id: None,
             voice_file_id: None,
             voice_mime: None,
+            file_unique_id: None,
         }
     }
 

@@ -1,6 +1,7 @@
 """The program that keeps a house running."""
 import json
 import os
+import time
 
 from house import HouseTest, run
 
@@ -41,11 +42,19 @@ class Keeper(HouseTest):
     def test_wg_comes_back_however_it_went_away(self):
         self.open_the_house()
         self.casa("engine", "stop")
-        self.until("it is back after a stop", self.is_up)
+        self.until("it is back after a stop", lambda: self.programs("service daemon"))
         for pid, _ in self.programs("service"):
             self.kill(pid)
-        self.assertFalse(self.is_up())
-        self.until("it is back after a crash", self.is_up)
+        self.assertEqual(self.programs("service"), [])
+        self.until("it is back after a crash", lambda: self.programs("service daemon"))
+
+    def test_a_restart_while_the_keeper_looks(self):
+        self.open_the_house()
+        end = time.monotonic() + 17  # it looks every 15 seconds
+        while time.monotonic() < end:
+            restarted = self.casa("engine", "restart")
+            self.assertEqual(restarted.returncode, 0, restarted.stderr)
+        self.assertNotIn("the engine:", (self.dir / "keeper.log").read_text())
 
     def test_after_a_power_cut(self):
         self.assertEqual(self.casa("engine", "start").returncode, 0)

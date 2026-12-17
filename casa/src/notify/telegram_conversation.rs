@@ -42,7 +42,7 @@
 //!   send channel.
 
 use crate::graph::HouseholdTask;
-use crate::house::{House, again, questions};
+use crate::house::{House, again, claude, questions};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -56,7 +56,6 @@ use async_trait::async_trait;
 use crate::agency::TelegramBindingMap;
 use crate::chat;
 use crate::chat_sessions;
-use crate::config::Config;
 use crate::notify::grounding;
 use crate::notify::lifecycle;
 use crate::notify::ownership;
@@ -1812,39 +1811,27 @@ pub trait ReplyComposer: Send + Sync {
     ) -> Result<String>;
 }
 
-/// Production composer: a **one-shot** LLM turn via
-/// [`crate::service::llm::run_model_oneshot`] (which shells out to the `claude`
-/// CLI in `--print --output-format json` non-interactive mode, prompt on stdin
-/// with EOF, wrapped in the platform timeout, Claude-Code env stripped, `[auth]`
-/// OAuth injected — see `call_claude_cli`). This is the exact spawn the task
-/// asked to drive: non-interactive, self-authenticating, and time-bounded, so
-/// it either returns the answer or fails fast with the child's stderr.
+/// The composer of a real house: one question to the model, see [`claude::answer`]. It either returns
+/// the answer or fails with the reason.
 pub struct OneshotComposer {
-    config: Config,
-    model_spec: String,
-    timeout_secs: u64,
+    wg: PathBuf,
+    model: String,
+    limit: Duration,
 }
 
 impl OneshotComposer {
-    /// Build from the merged workgraph config. The model spec and per-call
-    /// timeout are env-tunable without a rebuild:
-    /// - `WG_TELEGRAM_COMPOSE_MODEL` (default `claude:haiku` — fast, cheap,
-    ///   self-authenticating CLI, right-sized for a short family-chat reply)
+    /// The model and the time it gets can be set in the environment:
+    /// - `WG_TELEGRAM_COMPOSE_MODEL` (default `claude:haiku`, which is right for a short reply)
     /// - `WG_TELEGRAM_COMPOSE_TIMEOUT_SECS` (default 90)
-    pub fn from_config(config: Config) -> Self {
-        let model_spec = std::env::var("WG_TELEGRAM_COMPOSE_MODEL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "claude:haiku".to_string());
-        let timeout_secs = std::env::var("WG_TELEGRAM_COMPOSE_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(90);
+    pub fn new(wg: &Path) -> Self {
+        let set = |name| std::env::var(name).ok().map(|v| v.trim().to_string());
+        let model = set("WG_TELEGRAM_COMPOSE_MODEL").filter(|model| !model.is_empty());
+        let limit = set("WG_TELEGRAM_COMPOSE_TIMEOUT_SECS").and_then(|secs| secs.parse().ok());
+        let model = model.unwrap_or_else(|| "haiku".into());
         Self {
-            config,
-            model_spec,
-            timeout_secs,
+            wg: wg.into(),
+            model: model.trim_start_matches("claude:").into(),
+            limit: Duration::from_secs(limit.filter(|secs| *secs > 0).unwrap_or(90)),
         }
     }
 }
@@ -2308,58 +2295,31 @@ impl ReplyComposer for OneshotComposer {
         writer: &str,
         human_message: &str,
     ) -> Result<String> {
-        let config = self.config.clone();
-        let model = self.model_spec.clone();
-        let timeout = self.timeout_secs;
+        let (model, limit) = (self.model.clone(), self.limit);
         let dir = workgraph_dir.to_path_buf();
         let [session, agent, writer, message] =
             [session_ref, agent_id, writer, human_message].map(str::to_string);
-        // `run_model_oneshot` is synchronous and spawns+waits a child CLI, so it
-        // must run on a blocking thread rather than stalling the async runtime.
-        // The prompt may wait as well, for the shopping list.
-        let result = tokio::task::spawn_blocking(move || {
+        // It waits for a program, so it must not hold up the async runtime. The prompt may wait as
+        // well, for the shopping list.
+        tokio::task::spawn_blocking(move || {
             let prompt = build_compose_prompt(&dir, &session, &agent, &writer, &message);
-            crate::service::llm::run_model_oneshot(&config, &model, &prompt, timeout)
+            claude::answer(&dir, &prompt, &model, limit)
         })
         .await
-        .context("compose task panicked")??;
-        let text = result.text.trim().to_string();
-        if text.is_empty() {
-            anyhow::bail!("compose model returned an empty reply");
-        }
-        Ok(text)
+        .context("compose task panicked")?
     }
 }
 
-/// The same one-shot spawn, but with attached images — the `photo-to-shopping`
-/// vision turn. Reuses this composer's model/timeout (so the vision model is
-/// tunable via `WG_TELEGRAM_COMPOSE_MODEL`, which must resolve to a Claude CLI
-/// model for images to attach). The prompt is built by the caller
-/// ([`super::telegram_photo::build_vision_prompt`]); we only spawn the model.
+/// The same with pictures. Claude looks at a file that the prompt mentions as `@<path>`, see
+/// [`super::telegram_photo::build_vision_prompt`].
 #[async_trait]
 impl super::telegram_photo::VisionComposer for OneshotComposer {
-    async fn compose_vision(
-        &self,
-        prompt: &str,
-        image_paths: &[std::path::PathBuf],
-    ) -> Result<String> {
-        let config = self.config.clone();
-        let model = self.model_spec.clone();
-        let timeout = self.timeout_secs;
-        let prompt = prompt.to_string();
-        let images = image_paths.to_vec();
-        let result = tokio::task::spawn_blocking(move || {
-            crate::service::llm::run_model_oneshot_with_images(
-                &config, &model, &prompt, &images, timeout,
-            )
-        })
-        .await
-        .context("vision compose task panicked")??;
-        let text = result.text.trim().to_string();
-        if text.is_empty() {
-            anyhow::bail!("vision compose model returned an empty reply");
-        }
-        Ok(text)
+    async fn compose_vision(&self, prompt: &str, _images: &[PathBuf]) -> Result<String> {
+        let (dir, prompt) = (self.wg.clone(), prompt.to_string());
+        let (model, limit) = (self.model.clone(), self.limit);
+        tokio::task::spawn_blocking(move || claude::answer(&dir, &prompt, &model, limit))
+            .await
+            .context("vision compose task panicked")?
     }
 }
 
@@ -2850,6 +2810,7 @@ fn amend_origin_task(
 /// Persist the guarded fallback before transport so a failed send/edit can
 /// reuse the same canonical bytes on a same-key retry without invoking the
 /// composer again.
+#[allow(clippy::too_many_arguments)]
 async fn persist_and_deliver_glitch(
     workgraph_dir: &Path,
     session_ref: &str,
@@ -2858,8 +2819,9 @@ async fn persist_and_deliver_glitch(
     sink: &TurnDeliverySink<'_>,
     ack_mid: Option<&str>,
     family_roster: &grounding::FamilyVoiceRoster,
+    line: &str,
 ) -> Result<()> {
-    let reply = grounding::enforce_family_voice(&glitch_line(), family_roster);
+    let reply = grounding::enforce_family_voice(line, family_roster);
     if let Err(error) = chat::append_outbox_ref(workgraph_dir, session_ref, &reply, request_id) {
         // If an acknowledgement already landed, release its in-flight claim so
         // a later same-key attempt can resume and replace it after storage
@@ -3134,6 +3096,7 @@ async fn run_composed_turn(
                             sink,
                             ack_mid.as_deref(),
                             &family_roster,
+                            &claude::sorry(workgraph_dir, &e).unwrap_or_else(glitch_line),
                         )
                         .await?;
                         return Ok(TurnOutcome::Glitched { acked });
@@ -3191,6 +3154,7 @@ async fn run_composed_turn(
                         sink,
                         ack_mid.as_deref(),
                         &family_roster,
+                        &glitch_line(),
                     )
                     .await?;
                     return Ok(TurnOutcome::Glitched { acked });

@@ -102,9 +102,8 @@ pub struct PhotoLimits {
     pub max_dimension: u64,
     /// Largest allowed file size, in bytes.
     pub max_file_size: u64,
-    /// Most images we will feed a single (album) turn — an album with more
-    /// frames than this is truncated to the first `max_images` (and the drop is
-    /// surfaced by the caller, never silent).
+    /// Most images we will feed a single (album) turn. Telegram puts no more
+    /// than ten into one.
     pub max_images: usize,
 }
 
@@ -112,12 +111,11 @@ impl Default for PhotoLimits {
     fn default() -> Self {
         // Telegram itself caps bot downloads at 20 MB, so that is the hard file
         // ceiling; the dimension cap rejects absurd/decompression-bomb inputs
-        // while comfortably clearing any phone photo. Eight frames is plenty for
-        // "a few shelves of the fridge".
+        // while comfortably clearing any phone photo.
         Self {
             max_dimension: 12_000,
             max_file_size: 20 * 1024 * 1024,
-            max_images: 8,
+            max_images: 10,
         }
     }
 }
@@ -893,6 +891,7 @@ mod tests {
             media_group_id: media_group_id.map(|s| s.to_string()),
             voice_file_id: None,
             voice_mime: None,
+            file_unique_id: None,
         }
     }
 

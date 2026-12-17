@@ -17,12 +17,3 @@ pub mod engine_ext;
 pub mod graph;
 pub mod house;
 pub mod notify;
-
-/// `worksgood::service`, with the vision one-shot Casa needs alongside its `llm` calls.
-pub mod service {
-    pub use worksgood::service::*;
-    pub mod llm {
-        pub use crate::engine_ext::run_model_oneshot_with_images;
-        pub use worksgood::service::llm::*;
-    }
-}

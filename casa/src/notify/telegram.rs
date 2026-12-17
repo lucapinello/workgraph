@@ -1246,6 +1246,7 @@ pub fn decode_update(update: &serde_json::Value, channel_tag: &str) -> Option<In
             // A button press carries no audio recording.
             voice_file_id: None,
             voice_mime: None,
+            file_unique_id: None,
         });
     }
 
@@ -1316,6 +1317,7 @@ pub fn decode_update(update: &serde_json::Value, channel_tag: &str) -> Option<In
             media_group_id: None,
             voice_file_id: None,
             voice_mime: None,
+            file_unique_id: None,
         });
     }
 
@@ -1359,6 +1361,15 @@ pub fn decode_update(update: &serde_json::Value, channel_tag: &str) -> Option<In
             Some(v) => (Some(v.file_id), v.mime_type),
             None => (None, None),
         };
+
+        let file_unique_id = ["photo", "voice", "audio", "video_note"]
+            .iter()
+            .find_map(|kind| {
+                let file = message.get(kind)?;
+                // A photo comes in several sizes, the largest at the end.
+                let file = file.as_array().map_or(Some(file), |sizes| sizes.last())?;
+                Some(file.get("file_unique_id")?.as_str()?.to_string())
+            });
 
         let reply_to = message
             .get("reply_to_message")
@@ -1419,6 +1430,7 @@ pub fn decode_update(update: &serde_json::Value, channel_tag: &str) -> Option<In
             reply_to_bot,
             has_bot_command,
             photo_file_id,
+            file_unique_id,
             media_group_id,
             voice_file_id,
             voice_mime,
@@ -2162,11 +2174,13 @@ agent_id = "nora"
                 "caption_entities": [ { "type": "mention", "offset": 0, "length": 22 } ],
                 "photo": [
                     { "file_id": "thumb", "width": 90, "height": 60, "file_size": 900 },
-                    { "file_id": "biggest", "width": 1280, "height": 720, "file_size": 90000 }
+                    { "file_id": "biggest", "file_unique_id": "this-photo",
+                      "width": 1280, "height": 720, "file_size": 90000 }
                 ]
             }
         });
         let msg = decode_update(&update, "telegram:bruno").unwrap();
+        assert_eq!(msg.file_unique_id.as_deref(), Some("this-photo"));
         assert_eq!(
             msg.photo_file_id.as_deref(),
             Some("biggest"),

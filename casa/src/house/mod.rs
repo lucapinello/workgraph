@@ -7,6 +7,7 @@
 //! depends on nothing but WG's public surface.
 
 pub mod again;
+pub mod brain;
 pub mod claude;
 pub mod engine;
 pub mod helper;
@@ -21,7 +22,7 @@ pub mod wording;
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
@@ -109,22 +110,29 @@ pub fn settings(wg: &Path) -> Result<Config> {
     Config::load(wg).context("the settings in .wg/config.toml")
 }
 
-/// Let this process, and everything it starts, find the files, the programs and the sign-in of this
-/// house.
+/// What the helpers of this house think with.
+pub fn brain(wg: &Path) -> Result<brain::Brain> {
+    brain::Brain::of(&settings(wg)?, wg)
+}
+
+/// Let this process, and everything it starts, find the files, the programs, the clock and the model
+/// of this house.
 ///
 /// The bots' settings are looked for from the folder we are in, so that has to be the house folder
 /// wherever the command was typed.
 ///
 /// Casa is often started by the system, with next to nothing on the `PATH`, while `claude` lives in
-/// somebody's home. A sign-in stored in `.wg/config.toml` has to be handed on too, because WG does
-/// not read that file any more (see [`engine`]).
+/// somebody's home. A server is often set to another clock than the family's.
 ///
 /// Claude runs in its safe mode. Otherwise every helper gets what the owner set up for themselves,
-/// such as their mail and their files, and reads the notes for developers in the code folder.
+/// such as their mail and their files, and reads the notes for developers in the code folder. And it
+/// is nobody's session, even if somebody started the house while talking to Claude.
+///
+/// `chat`: see [`brain::Brain::settle_in`].
 ///
 /// # Safety
 /// It changes the environment, so it must run before the process starts a second thread.
-pub unsafe fn settle_in(wg: &Path) {
+pub unsafe fn settle_in(wg: &Path, chat: bool) {
     if let Some(root) = wg.parent().filter(|_| wg.join("graph.jsonl").exists()) {
         let _ = std::env::set_current_dir(root);
     }
@@ -152,15 +160,25 @@ pub unsafe fn settle_in(wg: &Path) {
         .filter(|p| seen.insert(p.clone()));
     let path = std::env::join_paths(path).unwrap_or(now);
 
-    let sign_in = settings(wg)
-        .ok()
-        .and_then(|s| s.auth.resolve_claude_oauth_token());
+    let clock = wg.parent().and_then(household::time_zone);
     // SAFETY: the caller promises that no other thread is running.
     unsafe {
         std::env::set_var("PATH", path);
         std::env::set_var("CLAUDE_CODE_SAFE_MODE", "1");
-        if let Some(sign_in) = sign_in {
-            std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", sign_in);
+        for session in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+            "CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH",
+        ] {
+            std::env::remove_var(session);
+        }
+        if let Some(clock) = clock {
+            std::env::set_var("TZ", clock);
+        }
+        // Without one, WG is not started, and `engine::start` says why.
+        if let Ok(brain) = brain(wg) {
+            brain.settle_in(chat);
         }
     }
 }
@@ -207,6 +225,15 @@ pub(crate) fn run_within(
     command: &mut Command,
     limit: Duration,
 ) -> Result<(Option<i32>, String, String)> {
+    tell_within(command, "", limit)
+}
+
+/// The same for a command that reads `input`.
+pub(crate) fn tell_within(
+    command: &mut Command,
+    input: &str,
+    limit: Duration,
+) -> Result<(Option<i32>, String, String)> {
     fn drain(from: impl Read + Send + 'static) -> JoinHandle<String> {
         std::thread::spawn(move || {
             let mut bytes = vec![];
@@ -215,11 +242,15 @@ pub(crate) fn run_within(
         })
     }
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("could not be started")?;
+    let mut to = child.stdin.take().context("no input")?;
+    let input = input.to_string();
+    // On its own, because the command may say something before it has read everything.
+    std::thread::spawn(move || to.write_all(input.as_bytes()));
     let out = drain(child.stdout.take().context("no output")?);
     let err = drain(child.stderr.take().context("no error output")?);
     let until = Instant::now() + limit;
@@ -343,6 +374,9 @@ mod tests {
             (exit, out.as_str(), err.as_str()),
             (Some(3), "out\n", "err\n")
         );
+        let long = "x".repeat(1_000_000);
+        let heard = tell_within(&mut Command::new("cat"), &long, Duration::from_secs(20));
+        assert_eq!(heard.unwrap().1, long);
         let began = Instant::now();
         assert!(sh("exec sleep 30", 100).is_err());
         assert!(began.elapsed() < Duration::from_secs(10));

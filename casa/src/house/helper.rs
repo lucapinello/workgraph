@@ -96,7 +96,11 @@ fn with_patience(
             }
             None => {
                 eprintln!("[casa] could not reach Claude ({error}); the keeper will try later");
-                Reach::update(house, |r| r.lost(trouble, error, task, Utc::now()))?;
+                let now = Utc::now();
+                Reach::update(house, |r| {
+                    r.lost(trouble, error, now);
+                    r.wait(task, now);
+                })?;
                 return Ok(TRY_LATER);
             }
         }

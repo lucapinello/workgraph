@@ -3,13 +3,11 @@
 //! Each of these was once an edit inside WG's own source. They use only its public API, so
 //! they can live here instead.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use worksgood::agency::human_binding::{TelegramBinding, TelegramBindingMap};
 use worksgood::chat::{ChatMessage, outbox_path_ref};
-use worksgood::config::Config;
-use worksgood::service::llm::{LlmCallResult, run_model_oneshot};
 
 /// The lookups the family listener needs beyond WG's own.
 pub trait BindingLookup {
@@ -52,45 +50,6 @@ impl BindingLookup for TelegramBindingMap {
                 .eq_ignore_ascii_case(bare)
         })
     }
-}
-
-/// One-shot model call that attaches local images: the vision path for photo-to-shopping.
-///
-/// The `claude` CLI reads files referenced as `@<path>` in the prompt, so this is Claude-only;
-/// any other route is refused rather than silently dropping the photo. With no images this is
-/// exactly [`run_model_oneshot`]. Paths are never logged.
-pub fn run_model_oneshot_with_images(
-    config: &Config,
-    model_spec: &str,
-    prompt: &str,
-    image_paths: &[PathBuf],
-    timeout_secs: u64,
-) -> Result<LlmCallResult> {
-    if image_paths.is_empty() {
-        return run_model_oneshot(config, model_spec, prompt, timeout_secs);
-    }
-    if !model_spec.starts_with("claude:") {
-        bail!(
-            "vision (image) one-shot needs the Claude CLI, but the model is {model_spec:?}; \
-             set WG_TELEGRAM_COMPOSE_MODEL to a claude model"
-        );
-    }
-    run_model_oneshot(
-        config,
-        model_spec,
-        &build_image_prompt(prompt, image_paths),
-        timeout_secs,
-    )
-}
-
-/// Append `@<abs-path>` mentions so the CLI attaches each image whatever its cwd.
-fn build_image_prompt(prompt: &str, image_paths: &[PathBuf]) -> String {
-    let mut out = format!("{prompt}\n\nImages to look at:\n");
-    for p in image_paths {
-        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        out.push_str(&format!("@{}\n", abs.display()));
-    }
-    out
 }
 
 /// Replace one session outbox message's family-visible text by id.
@@ -212,15 +171,6 @@ mod tests {
     fn a_plan_row_finds_its_person_whatever_the_case() {
         assert_eq!(map().find_by_name_ci("ana").unwrap().agent_id, "human-ana");
         assert!(map().find_by_name_ci("an").is_none());
-    }
-
-    #[test]
-    fn a_photo_is_refused_rather_than_dropped_on_a_non_claude_route() {
-        let photo = [PathBuf::from("/nope.jpg")];
-        let err = run_model_oneshot_with_images(&Config::default(), "codex:x", "p", &photo, 1)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Claude"), "{err}");
     }
 
     #[test]

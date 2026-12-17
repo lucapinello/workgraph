@@ -1,16 +1,22 @@
-//! What "we could not reach Claude" looks like, and which jobs are waiting for it to pass.
+//! Asking Claude, or whichever model answers for it (see [`super::brain`]): what "we could not reach
+//! it" looks like, and which jobs are waiting for that to pass.
 //!
 //! The messages in the tests come from one house's own history: of 8,791 helper runs, 154 ended in
 //! an error, and about 148 of those were a lost sign-in, a spending limit or a dropped connection.
 //! Each had been recorded as the task failing, and a recurring job that "failed" never ran again.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::{House, read_state, update_state};
+use super::brain::Brain;
+use super::{House, read_state, tell_within, update_state};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -19,6 +25,8 @@ pub enum Trouble {
     SignIn,
     /// The account reached a spending or usage limit.
     Limit,
+    /// The model that was chosen is gone, or no helper can work with it.
+    Model,
     /// The network or the service. Passes by itself.
     Connection,
 }
@@ -38,13 +46,22 @@ impl Trouble {
             "api error: 401",
         ]) {
             Some(Self::SignIn)
+        } else if says(&["not your usage limit"]) {
+            Some(Self::Connection)
         } else if says(&[
             "usage limit",
             "spend limit",
-            "hit your limit",
             "credit balance",
-        ]) {
+            "out of usage",
+            "out of extra usage",
+            "usage credits",
+            "key limit exceeded",
+            "api error: 402",
+        ]) || (says(&["hit your ", "reached your "]) && says(&["limit"]))
+        {
             Some(Self::Limit)
+        } else if says(&["issue with the selected model", "does not support tools"]) {
+            Some(Self::Model)
         } else if m.starts_with("api error") {
             // These reject the request itself; asking again would be refused again.
             let refused = ["400", "403", "404", "413", "422"];
@@ -63,7 +80,97 @@ impl Trouble {
     }
 }
 
-/// What the house knows about reaching Claude. Helpers write it, the keeper acts on it.
+/// Claude said this instead of doing what it was asked.
+#[derive(Debug)]
+pub struct Refused {
+    pub trouble: Option<Trouble>,
+    pub said: String,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Claude refused: {}", self.said)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Ask for one answer and wait for it. A failure that Claude itself reports is a [`Refused`].
+pub fn ask(model: &str, prompt: &str, limit: std::time::Duration) -> Result<String> {
+    let mut claude = Command::new("claude");
+    // It would go on for minutes, and somebody is waiting to hear what is wrong.
+    claude.env("CLAUDE_CODE_MAX_RETRIES", "2");
+    claude.args(["--print", "--output-format", "json"]).args([
+        "--permission-mode",
+        "bypassPermissions",
+        "--model",
+        model,
+    ]);
+    let (_, said, errors) = tell_within(&mut claude, prompt, limit).context("Claude")?;
+    let answer: Value = serde_json::from_str(said.trim())
+        .with_context(|| format!("Claude gave no answer: {}", errors.trim()))?;
+    let said = answer["result"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if answer["is_error"] == true {
+        let trouble = Trouble::in_error(&said);
+        return Err(Refused { trouble, said }.into());
+    }
+    ensure!(!said.is_empty(), "Claude gave an empty answer");
+    Ok(said)
+}
+
+/// [`ask`] for somebody in a chat. If it fails for a reason that only the owner can do something
+/// about, the keeper will tell them; [`sorry`] is for whoever is waiting.
+pub fn answer(wg: &Path, prompt: &str, model: &str, limit: std::time::Duration) -> Result<String> {
+    // Without the model that the family chose, nobody else is asked in its place.
+    super::brain(wg)?;
+    let answer = ask(model, prompt, limit);
+    let house = House::new(wg)?;
+    let noted = match &answer {
+        Ok(_) => Reach::read(&house).and_then(|reach| match reach.trouble {
+            Some(_) => Reach::update(&house, Reach::works),
+            None => Ok(()),
+        }),
+        Err(error) => match error.downcast_ref() {
+            Some(Refused {
+                trouble: Some(trouble),
+                said,
+            }) if trouble.needs_owner() => {
+                Reach::update(&house, |r| r.lost(*trouble, said, Utc::now()))
+            }
+            _ => Ok(()),
+        },
+    };
+    if let Err(error) = noted {
+        eprintln!("[casa] could not note how Claude is doing: {error:#}");
+    }
+    answer
+}
+
+/// Why there is no answer, for whoever is waiting for one, if it is anything that people can
+/// understand.
+pub fn sorry(wg: &Path, error: &anyhow::Error) -> Option<String> {
+    let brain = match super::brain(wg) {
+        Ok(brain) => brain,
+        Err(unusable) => return Some(format!("Sorry, I can't answer right now: {unusable}.")),
+    };
+    let trouble = error.downcast_ref::<Refused>()?.trouble?;
+    let next = match trouble {
+        Trouble::Connection => "Please try me again in a few minutes.",
+        Trouble::Limit => "Please try me again later.",
+        Trouble::SignIn | Trouble::Model => {
+            "Whoever looks after the house can put that right on the Settings page, under Brains."
+        }
+    };
+    let what = trouble.in_short(&brain);
+    Some(format!("Sorry, I can't answer right now. {what}. {next}"))
+}
+
+/// What the house knows about reaching Claude. Whoever asks it writes that down, and the keeper acts
+/// on it.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Reach {
     pub trouble: Option<Trouble>,
@@ -94,7 +201,7 @@ impl Reach {
         update_state(&house.state(FILE), change)
     }
 
-    /// A helper got through. Whatever is waiting can go again; the keeper sees to that.
+    /// Somebody got through. Whatever is waiting can go again; the keeper sees to that.
     pub fn works(&mut self) {
         self.trouble = None;
         self.since = None;
@@ -102,8 +209,8 @@ impl Reach {
         self.tries = 0;
     }
 
-    /// A helper could not get through, and `task` is still to be done.
-    pub fn lost(&mut self, trouble: Trouble, detail: &str, task: &str, now: DateTime<Utc>) {
+    /// Somebody could not get through.
+    pub fn lost(&mut self, trouble: Trouble, detail: &str, now: DateTime<Utc>) {
         if self.trouble != Some(trouble) {
             self.since = Some(now);
             self.tries = 0;
@@ -111,6 +218,10 @@ impl Reach {
         }
         self.trouble = Some(trouble);
         self.detail = detail.chars().take(300).collect();
+    }
+
+    /// `task` is still to be done.
+    pub fn wait(&mut self, task: &str, now: DateTime<Utc>) {
         self.waiting.entry(task.to_string()).or_insert(now);
     }
 
@@ -130,44 +241,91 @@ impl Reach {
         first.map(|(task, _)| task.clone()).into_iter().collect()
     }
 
-    /// The message the owner should get now, if any: once when it starts and once a day while it
-    /// lasts. A dropped connection usually passes, so that one waits two hours first.
-    pub fn news(&self, now: DateTime<Utc>) -> Option<String> {
+    /// The message the owner should get now, if any: once when it starts and once a day while work is
+    /// waiting. A dropped connection usually passes, so that one waits two hours first.
+    pub fn news(&self, brain: &Brain, now: DateTime<Utc>) -> Option<String> {
+        let name = brain.name;
         let Some(trouble) = self.trouble else {
-            return self.told_owner.map(|_| {
-                "Claude is working again. I'm catching up on what was waiting.".to_string()
-            });
+            return self
+                .told_owner
+                .map(|_| format!("{name} is working again. I'm catching up on what was waiting."));
         };
         let since = self.since.unwrap_or(now);
+        // With nothing to start again, nobody has tried since.
+        let only_once = self.waiting.is_empty();
         if self
             .told_owner
-            .is_some_and(|t| now - t < Duration::hours(24))
+            .is_some_and(|t| only_once || now - t < Duration::hours(24))
             || (!trouble.needs_owner() && now - since < Duration::hours(2))
         {
             return None;
         }
-        let what = match trouble {
-            Trouble::SignIn => {
+        let what = match (trouble, name) {
+            (Trouble::SignIn, "Claude") => {
                 "The house can't sign in to Claude, so the helpers have stopped. On the house \
-                 computer, open a terminal, run `claude` and sign in. I'll carry on by myself as \
-                 soon as it works."
+                 computer, open a terminal, run `claude` and sign in. Or put a new token in on the \
+                 Settings page, under Brains."
+                    .into()
             }
-            Trouble::Limit => {
-                "Your Claude account has reached its limit, so the helpers have stopped. I'll \
-                 keep checking and carry on by myself when it opens up."
+            (Trouble::SignIn, _) => format!(
+                "{name} doesn't accept the house's key any more, so the helpers have stopped. Put \
+                 a new one in on the Settings page, under Brains."
+            ),
+            (Trouble::Limit, "Claude") => {
+                "Your Claude account has reached its limit, so the helpers have stopped.".into()
             }
-            Trouble::Connection => {
-                "The house hasn't been able to reach Claude for a while. If your internet is down, \
-                 there is nothing to do: I'll keep trying and carry on by myself."
-            }
+            (Trouble::Limit, _) => format!(
+                "Your account at {name} has no credit left or has reached its limit, so the \
+                 helpers have stopped."
+            ),
+            (Trouble::Model, _) => format!(
+                "The helpers can't use the model {} any more, so they have stopped. Choose another \
+                 one on the Settings page, under Brains.",
+                brain.model
+            ),
+            (Trouble::Connection, _) => match brain.at_home() {
+                Some(place) => format!(
+                    "The house hasn't been able to reach {name} at {place} for a while. Is that \
+                     computer on, and is {name} running there?"
+                ),
+                None => format!(
+                    "The house hasn't been able to reach {name} for a while. If your internet is \
+                     down, there is nothing to do."
+                ),
+            },
         };
-        Some(format!("{what}\n\nClaude said: {}", self.detail))
+        Some(format!(
+            "{what} I'll keep trying and carry on by myself as soon as it works.\n\nIt said: {}",
+            self.detail
+        ))
+    }
+}
+
+impl Trouble {
+    /// The same in a few words.
+    pub fn in_short(self, brain: &Brain) -> String {
+        let name = brain.name;
+        match self {
+            Self::SignIn if name == "Claude" => "The house is not signed in to Claude".into(),
+            Self::SignIn => format!("The key that the house has is not the right one for {name}"),
+            Self::Limit => format!("The account at {name} has reached its limit"),
+            Self::Model => format!("The helpers can't use the model {}", brain.model),
+            Self::Connection => match brain.at_home() {
+                Some(place) => format!("{name} can't be reached at {place}"),
+                None => format!("{name} can't be reached"),
+            },
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn brain(model: &str) -> Brain {
+        let own = format!("[models.default]\nmodel = \"{model}\"\n");
+        Brain::of(&toml::from_str(&own).unwrap(), std::path::Path::new(".")).unwrap()
+    }
 
     fn at(min: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_797_000_000, 0).unwrap() + Duration::minutes(min)
@@ -184,6 +342,19 @@ mod tests {
             (
                 Limit,
                 "You've hit your monthly spend limit · raise it at claude.ai/settings/usage",
+            ),
+            (Limit, "You've hit your session limit · resets 2pm"),
+            (
+                Limit,
+                "You've reached your Fable limit for this week. Switch models?",
+            ),
+            (
+                Limit,
+                "You're out of usage credits. /model to switch models.",
+            ),
+            (
+                Connection,
+                "API Error: Server is temporarily limiting requests (not your usage limit)",
             ),
             (
                 SignIn,
@@ -233,6 +404,113 @@ mod tests {
     }
 
     #[test]
+    fn recognises_how_other_models_refuse() {
+        use Trouble::*;
+        for (want, said) in [
+            (
+                SignIn,
+                "Failed to authenticate. API Error: 401 User not found.",
+            ),
+            (
+                Limit,
+                "API Error: 402 This request requires more credits, or fewer max_tokens.",
+            ),
+            (
+                Limit,
+                "API Error: 403 Key limit exceeded (total limit). Manage it using https://openrouter.ai/settings/keys",
+            ),
+            (
+                Model,
+                "There's an issue with the selected model (qwen3.5). It may not exist or you may not have access to it. Run --model to pick a different model.",
+            ),
+            (
+                Model,
+                "API Error: 400 registry.ollama.ai/library/gemma:2b does not support tools",
+            ),
+            (
+                Connection,
+                "API Error: Request rejected (429) · Rate limit exceeded: free-models-per-day",
+            ),
+            (
+                Connection,
+                "API Error: 500 llama runner process has terminated. This is a server-side issue",
+            ),
+            (
+                Connection,
+                "API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)",
+            ),
+        ] {
+            assert_eq!(Trouble::in_error(said), Some(want), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_owner_is_told_what_to_do_about_the_model_they_have() {
+        let news = |trouble, model: &str| {
+            let mut r = Reach::default();
+            r.lost(trouble, "no", at(0));
+            r.news(&brain(model), at(120)).unwrap()
+        };
+        let at_home = news(Trouble::Connection, "claude:ollama:qwen3.5");
+        assert!(
+            at_home.contains("Ollama at http://127.0.0.1:11434"),
+            "{at_home}"
+        );
+        assert!(news(Trouble::Connection, "claude:opus").contains("your internet is down"));
+        let gone = news(Trouble::Model, "claude:ollama:qwen3.5");
+        assert!(
+            gone.contains("the model qwen3.5") && gone.contains("Settings"),
+            "{gone}"
+        );
+        assert!(news(Trouble::SignIn, "claude:opus").contains("run `claude`"));
+        assert!(!news(Trouble::SignIn, "claude:ollama:qwen3.5").contains("Claude"));
+    }
+
+    #[test]
+    fn whoever_waits_in_a_chat_hears_why_there_is_no_answer() {
+        let house = tempfile::tempdir().unwrap();
+        let hears = |model: &str, said: &str| {
+            let settings = format!("[models.default]\nmodel = \"{model}\"\n");
+            std::fs::write(house.path().join("config.toml"), settings).unwrap();
+            let (trouble, said) = (Trouble::in_error(said), said.into());
+            sorry(house.path(), &Refused { trouble, said }.into()).unwrap_or_default()
+        };
+        for (model, said, want) in [
+            (
+                "claude:opus",
+                "Not logged in · Please run /login",
+                "The house is not signed in to Claude. Whoever looks after the house",
+            ),
+            (
+                "claude:opus",
+                "You've hit your session limit · resets 2pm",
+                "Please try me again later.",
+            ),
+            (
+                "claude:ollama:qwen3.5",
+                "API Error: Connection refused (ECONNREFUSED)",
+                "Ollama can't be reached at http://127.0.0.1:11434. Please try me again in a few",
+            ),
+            (
+                "codex:gpt-5",
+                "",
+                "the helpers are set to run on codex:gpt-5, and Casa can't do that",
+            ),
+        ] {
+            let heard = hears(model, said);
+            assert!(
+                heard.starts_with("Sorry, I can't answer right now"),
+                "{heard}"
+            );
+            assert!(heard.contains(want), "{heard}");
+        }
+        assert_eq!(
+            hears("claude:opus", "API Error: 400 prompt is too long"),
+            ""
+        );
+    }
+
+    #[test]
     fn a_failure_of_the_work_itself_is_not_an_outage() {
         for said in [
             "['[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use']",
@@ -248,8 +526,9 @@ mod tests {
     #[test]
     fn while_it_lasts_one_task_is_tried_at_growing_intervals_then_all_go() {
         let mut r = Reach::default();
-        r.lost(Trouble::SignIn, "Login expired", "weekly-plan", at(0));
-        r.lost(Trouble::SignIn, "Login expired", "review", at(1));
+        r.lost(Trouble::SignIn, "Login expired", at(0));
+        r.wait("weekly-plan", at(0));
+        r.wait("review", at(1));
         assert!(r.due(at(1)).is_empty(), "not straight away");
         assert_eq!(r.due(at(2)), ["weekly-plan"], "the one that waited longest");
         assert!(r.due(at(6)).is_empty());
@@ -263,26 +542,32 @@ mod tests {
 
     #[test]
     fn the_owner_hears_once_then_daily_then_when_it_is_over() {
-        let mut r = Reach::default();
-        assert_eq!(r.news(at(0)), None);
-        r.lost(Trouble::SignIn, "Login expired", "t", at(0));
-        assert!(r.news(at(0)).unwrap().contains("sign in"));
+        let (mut r, claude) = (Reach::default(), brain("claude:opus"));
+        assert_eq!(r.news(&claude, at(0)), None);
+        r.lost(Trouble::SignIn, "Login expired", at(0));
+        assert!(r.news(&claude, at(0)).unwrap().contains("sign in"));
         r.told_owner = Some(at(0));
-        assert_eq!(r.news(at(60 * 23)), None);
-        assert!(r.news(at(60 * 24)).is_some());
+        assert_eq!(r.news(&claude, at(60 * 24)), None, "only a chat, long ago");
+        r.wait("t", at(0));
+        assert_eq!(r.news(&claude, at(60 * 23)), None);
+        assert!(r.news(&claude, at(60 * 24)).is_some());
         r.works();
-        assert!(r.news(at(60 * 25)).unwrap().contains("working again"));
+        assert!(
+            r.news(&claude, at(60 * 25))
+                .unwrap()
+                .contains("working again")
+        );
         r.told_owner = None;
-        assert_eq!(r.news(at(60 * 26)), None);
+        assert_eq!(r.news(&claude, at(60 * 26)), None);
     }
 
     #[test]
     fn a_short_drop_in_the_connection_is_nobodys_problem() {
-        let mut r = Reach::default();
-        r.lost(Trouble::Connection, "ENOTFOUND", "t", at(0));
-        assert_eq!(r.news(at(119)), None);
-        assert!(r.news(at(120)).is_some());
-        r.lost(Trouble::Connection, "ENOTFOUND", "t", at(130));
+        let (mut r, claude) = (Reach::default(), brain("claude:opus"));
+        r.lost(Trouble::Connection, "ENOTFOUND", at(0));
+        assert_eq!(r.news(&claude, at(119)), None);
+        assert!(r.news(&claude, at(120)).is_some());
+        r.lost(Trouble::Connection, "ENOTFOUND", at(130));
         assert_eq!(r.since, Some(at(0)), "it is still the same outage");
     }
 }

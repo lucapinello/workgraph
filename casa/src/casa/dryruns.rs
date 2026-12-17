@@ -142,14 +142,7 @@ pub fn run_conversation_dryrun(
     }
 
     // Build the composer for whichever mode is active.
-    let real_composer = if compose {
-        Some(convo::OneshotComposer::from_config(
-            crate::house::settings(workgraph_dir)
-                .context("--compose needs a loadable wg config")?,
-        ))
-    } else {
-        None
-    };
+    let real_composer = compose.then(|| convo::OneshotComposer::new(workgraph_dir));
     let fixture_composer = composed_reply.map(|reply| FixtureComposer(reply.to_string()));
     let failing_composer = FailingComposer;
     let composer_ref: Option<&dyn convo::ReplyComposer> =

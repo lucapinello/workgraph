@@ -75,6 +75,14 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         claude: Vec<String>,
     },
+    /// Run the Claude program the way this house has it set up (the website calls this)
+    #[command(hide = true)]
+    Claude {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    /// Let the helpers' model do something small, to see whether it can work for them
+    TryModel,
     /// The chat sessions and the helper each one belongs to
     Sessions,
     /// Write to the person who looks after the house, in private

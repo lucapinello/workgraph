@@ -53,9 +53,12 @@ class Shopping(HouseTest):
         [list] = self.until("the list itself", lambda: self.heard("lemons"))
         self.assertNotIn("Milk", list.text)
 
-    def test_a_photo(self):
-        says = "The lemons are there. I put eggs on the list.\nSHOPPING_UPDATE: have=[lemons]; need=[eggs]"
+    def the_photo_shows(self, have, need):
+        says = f"The {have} are there. I put {need} on the list.\nSHOPPING_UPDATE: have=[{have}]; need=[{need}]"
         (self.dir / "claude-says").write_text(json.dumps(says))
+
+    def test_a_photo(self):
+        self.the_photo_shows(have="lemons", need="eggs")
         self.open_the_house("listen")
         self.telegram.sends(SAM, BEN, photo=b"a picture of the fridge")
         [answer] = self.until("Ben answers", lambda: self.heard("eggs"))
@@ -68,6 +71,17 @@ class Shopping(HouseTest):
         self.website.refuses = True
         self.telegram.sends(SAM, BEN, photo=b"another one")
         self.until("Ben admits it", lambda: self.heard("couldn't change the shopping list"))
+
+    def test_photos_sent_together(self):
+        self.the_photo_shows(have="lemons", need="eggs")
+        self.open_the_house("listen")
+        self.telegram.sends_album(SAM, BEN, b"the fridge", b"the pantry", words="What else?")
+        self.until("Ben answers", lambda: self.heard("eggs"))
+        self.a_round_later()
+        self.assertEqual(len(self.heard("eggs")), 1, "one answer for all of them")
+        [told] = self.told("chat")
+        self.assertIn("What else?", told)
+        self.assertEqual(told.count("Attached photo: @"), 2)
 
     def test_a_voice_message(self):
         self.website.hears = "add oat milk to the shopping list"

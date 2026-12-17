@@ -11,20 +11,45 @@
 //! `load_telegram_config` (upstream's), plus `project_root` and `human_agent_id_set`,
 //! shared Casa helpers still awaiting a home of their own.
 
-use crate::notify::NotificationChannel;
 use crate::notify::ownership;
 use crate::notify::telegram::{TelegramChannel, TelegramConfig};
 use crate::notify::telegram_conversation::durable_telegram_digest_v1;
 use crate::notify::telegram_group::{
     Election, elect_responders_with_owner_map, parse_at_mention_tokens,
 };
+use crate::notify::telegram_photo::PhotoDownloader;
+use crate::notify::{IncomingMessage, NotificationChannel};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 
 use crate::casa::reply_delivery::{FamilyReplyDelivery, GuardPolicy, ReplyScope};
 use crate::commands::telegram::{human_agent_id_set, load_telegram_config, project_root};
-/// Run one photo → shopping-list vision turn end-to-end for an inbound photo
+use crate::house::claude;
+
+/// Each photo can only be fetched by the bot that it reached, and the photos of one album may have
+/// reached us through different ones.
+struct TheirOwnBots<'a> {
+    channels: &'a [TelegramChannel],
+    photos: &'a [IncomingMessage],
+}
+
+#[async_trait]
+impl PhotoDownloader for TheirOwnBots<'_> {
+    async fn download(&self, file_id: &str, dest: &Path) -> Result<()> {
+        let mut photos = self.photos.iter();
+        let photo = photos.find(|p| p.photo_file_id.as_deref() == Some(file_id));
+        let bot = photo.and_then(|photo| {
+            let mut bots = self.channels.iter();
+            bots.find(|bot| bot.channel_type() == photo.channel)
+        });
+        let bot = bot.context("no bot of ours got this photo")?;
+        bot.download(file_id, dest).await
+    }
+}
+
+/// Run one photo → shopping-list vision turn end-to-end for an inbound photo,
+/// or the photos of an album, with the one that says something first,
 /// that has ELECTED to a persona (task `photo-to-shopping`). Downloads the image
 /// with the RECEIVING bot's token (the `file_id` is bot-specific), reads the
 /// current shopping list from the gateway, runs the vision compose turn grounded
@@ -34,22 +59,18 @@ use crate::commands::telegram::{human_agent_id_set, load_telegram_config, projec
 /// gentle note on any error so the family never sees a hang.
 pub(crate) async fn handle_photo_shopping_turn(
     workgraph_dir: &Path,
-    msg: &crate::notify::IncomingMessage,
+    photos: &[IncomingMessage],
     plan: &crate::notify::telegram_conversation::ConversationPlan,
     channels: &[TelegramChannel],
     route_config: &TelegramConfig,
-    wg_config: Option<&worksgood::config::Config>,
 ) -> Result<()> {
     use crate::notify::grounding;
     use crate::notify::telegram_conversation as convo;
     use crate::notify::telegram_photo as photo;
 
-    let turn = match photo::coalesce_album(std::slice::from_ref(msg))
-        .into_iter()
-        .next()
-    {
-        Some(t) => t,
-        None => return Ok(()), // not a photo (shouldn't happen — caller gated)
+    let turn = photo::coalesce_album(photos).into_iter().next();
+    let (Some(msg), Some(turn)) = (photos.first(), turn) else {
+        return Ok(()); // not a photo (shouldn't happen — caller gated)
     };
 
     let route = plan.route();
@@ -66,30 +87,7 @@ pub(crate) async fn handle_photo_shopping_turn(
     );
     let physical_turn_key = telegram_photo_turn_key(msg);
 
-    // No model config → we can't run vision. Acknowledge gracefully rather than
-    // going silent, and invite the human to say what they need in words. This
-    // family-visible fallback is journaled too, so a dispatcher refire cannot
-    // post it twice.
-    let Some(cfg) = wg_config else {
-        run_photo_shopping_occurrence(
-            workgraph_dir,
-            &physical_turn_key,
-            &route.bot_id,
-            &route.chat_id,
-            &family_roster,
-            &sink,
-            || async {
-                Ok(
-                    "Got your photo! I can't read pictures right now — tell me what you need and I'll update the list."
-                        .to_string(),
-                )
-            },
-        )
-        .await?;
-        return Ok(());
-    };
-
-    let composer = convo::OneshotComposer::from_config(cfg.clone());
+    let composer = convo::OneshotComposer::new(workgraph_dir);
     let persona_summary = plan
         .session_ref()
         .and_then(|s| convo::read_session_summary(workgraph_dir, s));
@@ -103,15 +101,8 @@ pub(crate) async fn handle_photo_shopping_turn(
         &family_roster,
         &sink,
         || async {
-            // The photo `file_id` is only valid for the bot that received it,
-            // so a NEW occurrence downloads via THAT bot's channel. Keep this
-            // lookup and scratch creation inside the mutation closure: an
-            // `applied` delivery retry must not need image inputs or create
-            // fresh temporary state.
-            let receiving = channels
-                .iter()
-                .find(|channel| channel.channel_type() == msg.channel)
-                .with_context(|| format!("no channel matches receiving bot {:?}", msg.channel))?;
+            // Inside the mutation closure: an `applied` delivery retry must not need image
+            // inputs or create fresh temporary state.
             let scratch = std::env::temp_dir().join(format!(
                 "casa-photo-{}-{}",
                 msg.message_id.as_deref().unwrap_or("na"),
@@ -122,7 +113,7 @@ pub(crate) async fn handle_photo_shopping_turn(
                 &turn,
                 persona_summary.as_deref(),
                 &photo::PhotoLimits::default(),
-                receiving,
+                &TheirOwnBots { channels, photos },
                 &composer,
                 &gateway,
                 &family_roster,
@@ -130,7 +121,18 @@ pub(crate) async fn handle_photo_shopping_turn(
             )
             .await;
             let _ = std::fs::remove_dir_all(&scratch);
-            Ok(outcome?.reply_text)
+            Ok(match outcome {
+                Ok(outcome) => outcome.reply_text,
+                Err(error) => {
+                    let what = crate::notify::telegram::redact_bot_token(&format!("{error:#}"));
+                    eprintln!("[casa] a photo could not be read: {what}");
+                    claude::sorry(workgraph_dir, &error).unwrap_or_else(|| {
+                        "Sorry, I couldn't make anything of that photo. Tell me what you need and \
+                         I'll update the list."
+                            .into()
+                    })
+                }
+            })
         },
     )
     .await?;
@@ -706,8 +708,8 @@ pub fn run_photo_replay(
 /// `media_group_id`, while its caption and timestamp may differ by frame. Key
 /// albums by that group id so a listener restart on a later frame cannot run a
 /// second vision mutation. A lone photo uses the cross-bot-stable Telegram
-/// fields (chat, stable sender, sent-at second, and caption); bot-scoped
-/// `file_id` and transport-local `message_id` are deliberately excluded.
+/// fields (chat, stable sender, sent-at second, caption and the photo's own id);
+/// bot-scoped `file_id` and transport-local `message_id` are deliberately excluded.
 fn telegram_photo_turn_key(message: &crate::notify::IncomingMessage) -> String {
     let sender = message
         .sender_id
@@ -726,9 +728,10 @@ fn telegram_photo_turn_key(message: &crate::notify::IncomingMessage) -> String {
         ),
         None => {
             let sent_at = message.sent_at.unwrap_or(i64::MIN).to_string();
+            let photo = message.file_unique_id.as_deref().unwrap_or("");
             durable_telegram_digest_v1(
                 "telegram-photo-physical-turn",
-                &[chat_id, sender, "single", &sent_at, &message.body],
+                &[chat_id, sender, "single", &sent_at, &message.body, photo],
             )
         }
     };
@@ -764,6 +767,7 @@ mod tests {
             media_group_id: None,
             voice_file_id: None,
             voice_mime: None,
+            file_unique_id: None,
         }
     }
 
@@ -835,6 +839,9 @@ mod tests {
             telegram_photo_turn_key(&cross_bot_refire),
             "bot-scoped photo handles must not split one physical turn",
         );
+        let mut another = first.clone();
+        another.file_unique_id = Some("another-photo".to_string());
+        assert_ne!(first_key, telegram_photo_turn_key(&another));
 
         // Every frame of one album is one mutation occurrence even when only a
         // later frame is seen after restart.

@@ -5,8 +5,15 @@
 case "$*" in *--version*) echo "0.0.0 (a stand-in)"; exit ;; esac
 told="$E2E/told/${WG_TASK_ID:-chat}.$$"
 cat > "$told"
-if [ -z "$WG_TASK_ID" ]; then echo "{\"result\":$(cat "$E2E/claude-says")}"; exit; fi
-{ echo "arguments: $*"; echo "folder: $PWD"; env | grep -E '^(CASA|CLAUDE|WG)_' | sort; } > "$told.how"
+if [ -z "$WG_TASK_ID" ]; then
+  # Asked to copy a word, it does: that is how the house finds out whether a model can use its tools.
+  files="$(sed -n 's/^Read the file \(.*\) and write the word in it to the new file \(.*\), .*/\1 \2/p' "$told")"
+  [ -z "$files" ] || cp $files
+  said="$(cat "$E2E/claude-says" 2>/dev/null || echo "\"$(cat ${files% *})\"")"
+  echo "{\"result\":$said,\"is_error\":$([ -f "$E2E/refuses" ] && echo true || echo false)}"
+  exit
+fi
+{ echo "arguments: $*"; echo "folder: $PWD"; env | grep -E '^((ANTHROPIC|CASA|CLAUDE|WG)_|TZ=)' | sort; } > "$told.how"
 
 say() { echo "{\"type\":\"$1\",\"session_id\":\"made-up-$$\",$2}"; }
 say system '"subtype":"init","model":"made-up","tools":["Bash"]'

@@ -20,6 +20,8 @@ pub struct Household {
 #[serde(default)]
 pub struct Family {
     pub point_of_contact: Option<String>,
+    /// Such as "Europe/Rome", when the computer is set to another one.
+    pub timezone: Option<String>,
     pub members: Vec<String>,
     pub meal_planning: Meals,
     pub training: Training,
@@ -49,6 +51,13 @@ impl Household {
             Err(e) => Err(e).context("could not read household.toml"),
         }
     }
+}
+
+/// The family's clock, if they named one that this computer knows.
+pub fn time_zone(root: &Path) -> Option<String> {
+    let zone = Household::load(root).ok()?.household.timezone?;
+    let known = Path::new("/usr/share/zoneinfo").join(&zone).is_file();
+    (known && !zone.starts_with('/')).then_some(zone)
 }
 
 impl Meals {

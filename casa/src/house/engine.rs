@@ -1,5 +1,6 @@
 //! The stock WG service of one house: its settings, starting it, stopping it.
 
+use std::fs::File;
 use std::path::Path;
 use std::process::Command;
 
@@ -7,7 +8,9 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use worksgood::config::Config;
 
-use super::{House, running, stop_all};
+use super::brain::Brain;
+use super::claude::Reach;
+use super::{House, lock, running, stop_all};
 
 /// What a helper is told. It replaces WG's own instructions, which are for programmers: commit,
 /// push, and write to people in the group.
@@ -29,40 +32,31 @@ fn prepare(house: &House) -> Result<()> {
         worksgood::atomic_file::write_atomic(path, text)
             .with_context(|| format!("could not write {}", path.display()))
     };
-    write(&house.root.join("worksgood.toml"), for_wg(&own)?)?;
+    let brain = Brain::of(&own, &house.wg)?;
+    write(&house.root.join("worksgood.toml"), for_wg(&own, &brain)?)?;
     write(&house.wg.join("executors/claude.toml"), launcher(&program)?)
 }
 
 const MADE_BY_CASA: &str = "# Casa writes this file each time it starts WG. Changes here do not \
 last;\n# the household's own settings are in .wg/config.toml.\n";
 
-/// What the helpers run on: the one that was chosen on the setup page or under Settings. Houses
-/// from before may have it only in one of the two other places.
-fn model(own: &Config) -> Result<&str> {
-    let chosen = own.models.default.as_ref().and_then(|m| m.model.as_deref());
-    let places = [
-        chosen,
-        own.coordinator.model.as_deref(),
-        Some(&own.agent.model),
-    ];
-    let mut named = places.into_iter().flatten().filter(|m| !m.is_empty());
-    let model = named.next().unwrap_or("claude:sonnet");
-    ensure!(
-        model.starts_with("claude:"),
-        "the helpers are set to run on {model}, but this Casa runs them on Claude only; choose a \
-         Claude model on the Settings page, under Brains"
-    );
-    Ok(model)
-}
+/// How much of the disk has to be free for a helper to start. What they write is small.
+pub const ROOM: u64 = 1 << 30;
 
-fn for_wg(own: &Config) -> Result<String> {
-    let model = model(own)?;
+fn for_wg(own: &Config, brain: &Brain) -> Result<String> {
+    let model = brain.for_wg();
+    // One computer does one thing after the other; two at a time would both take too long.
+    let most = if brain.at_home().is_some() {
+        1
+    } else {
+        own.coordinator.max_agents
+    };
     let settings = json!({
         "schema_version": 1,
         "agent": { "model": model },
         "dispatcher": {
             "model": model,
-            "max_agents": own.coordinator.max_agents,
+            "max_agents": most,
             "agent_timeout": own.coordinator.agent_timeout,
             "archive_retention_days": own.coordinator.archive_retention_days,
             "poll_interval": 5,
@@ -72,6 +66,23 @@ fn for_wg(own: &Config) -> Result<String> {
             "coordinator_agent": false,
             // Waiting for Claude is the keeper's job.
             "on_provider_failure": "continue",
+            // WG expects that a helper may compile software, and starts nobody unless 24 GB and an eighth
+            // of the disk are free. On most family computers that is never.
+            "resource_management": {
+                "disk_warning_bytes": ROOM,
+                "disk_pause_build_bytes": ROOM,
+                "disk_hard_refuse_bytes": ROOM,
+                "disk_resume_hysteresis_bytes": 0,
+                "disk_warning_percent": 0.0,
+                "disk_pause_build_percent": 0.0,
+                "disk_hard_refuse_percent": 0.0,
+                "disk_resume_hysteresis_percent": 0.0,
+                "estimated_build_bytes": 0,
+                "estimated_build_heavy_bytes": 0,
+                "build_link_test_safety_bytes": 0,
+                // Each time it also counts the files of the house.
+                "disk_scan_interval_seconds": 600,
+            },
         },
         // A household has no use for scores, and each one is another paid run.
         "agency": {
@@ -102,10 +113,11 @@ fn launcher(program: &Path) -> Result<String> {
     Ok(format!("{MADE_BY_CASA}\n{}", toml::to_string(&launcher)?))
 }
 
-pub fn is_running(house: &House) -> Result<bool> {
+/// What WG says about itself. `None` when it isn't running.
+pub fn status(house: &House) -> Result<Option<Value>> {
     let said = house.wg(&["--json", "service", "status"])?;
     let status: Value = serde_json::from_str(&said).context("`wg service status` gave no JSON")?;
-    Ok(status["status"] == "running" && is_there(house)?)
+    Ok((status["status"] == "running" && is_there(house)?).then_some(status))
 }
 
 /// WG takes any program for its service that has the number it wrote down. After a power cut that may be
@@ -126,6 +138,29 @@ fn made_for() -> Option<&'static str> {
 /// Safe to call when it already runs. WG puts its own supervisor around the service, so a crash is
 /// repaired without us; the keeper covers a reboot, or the supervisor itself going away.
 pub fn start(house: &House) -> Result<()> {
+    let _alone = alone(house)?;
+    start_alone(house)
+}
+
+/// Stop the service and everything that would bring it back.
+pub fn stop(house: &House) -> Result<()> {
+    let _alone = alone(house)?;
+    stop_alone(house)
+}
+
+pub fn restart(house: &House) -> Result<()> {
+    let _alone = alone(house)?;
+    stop_alone(house)?;
+    start_alone(house)
+}
+
+/// One after the other. The keeper starts WG when it sees it stopped, also in the middle of a restart,
+/// and of two that start it at the same time WG refuses one.
+fn alone(house: &House) -> Result<Option<File>> {
+    lock(&house.state("engine.lock"), true)
+}
+
+fn start_alone(house: &House) -> Result<()> {
     let found = house.wg(&["--version"])?;
     let found = found.split_whitespace().last().unwrap_or("unknown");
     let needed = made_for().context("no version")?;
@@ -140,7 +175,9 @@ pub fn start(house: &House) -> Result<()> {
     if !is_there(house)? {
         forget(&house.wg.join("service/state.json"))?;
     }
-    house.wg(&["service", "start"]).map(drop)
+    house.wg(&["service", "start"])?;
+    // Whoever starts the house may just have put right what work was waiting for.
+    Reach::update(house, |r| r.next_try = None)
 }
 
 fn forget(file: &Path) -> Result<()> {
@@ -167,12 +204,10 @@ fn forget_the_old_place(house: &House) -> Result<()> {
     forget(&git.join("wg-control-plane/identity.json"))
 }
 
-/// Stop the service and everything that would bring it back.
-///
 /// `wg service stop` refuses on a Mac: v0.2.0 identifies a process by its start time, which it can
 /// only read on Linux. The service shuts down cleanly when its supervisor is asked to, so do that.
-pub fn stop(house: &House) -> Result<()> {
-    if is_running(house)? && house.wg(&["service", "stop"]).is_err() {
+fn stop_alone(house: &House) -> Result<()> {
+    if status(house)?.is_some() && house.wg(&["service", "stop"]).is_err() {
         stop_all(house, "service supervise")?;
     }
     stop_all(house, "service daemon")
@@ -181,6 +216,7 @@ pub fn stop(house: &House) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use worksgood::disk_sentinel::{DiskLevel, MountSpace, assess_mounts, assess_projected_build};
     use worksgood::project_config::validate_project_payload;
 
     #[test]
@@ -188,8 +224,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let own = "[dispatcher]\nmodel = \"claude:sonnet\"\nmax_agents = 2\n\
                    [auth]\nclaude_code_oauth_token = \"secret\"\n";
-        std::fs::write(dir.path().join("config.toml"), own).unwrap();
-        let made = for_wg(&Config::load(dir.path()).unwrap()).unwrap();
+        let made = |own: &str| {
+            std::fs::write(dir.path().join("config.toml"), own).unwrap();
+            let own = Config::load(dir.path()).unwrap();
+            for_wg(&own, &Brain::of(&own, dir.path()).unwrap()).unwrap()
+        };
+        let at_home = made(&format!(
+            "{own}[models.default]\nmodel = \"claude:ollama:qwen3\"\n"
+        ));
+        assert!(at_home.contains("max_agents = 1\n"), "{at_home}");
+        let made = made(own);
         assert!(!made.contains("secret"));
         let mut made: toml::Value = made.parse().unwrap();
         assert_eq!(made["dispatcher"]["model"].as_str(), Some("claude:sonnet"));
@@ -203,26 +247,26 @@ mod tests {
     }
 
     #[test]
-    fn the_helpers_run_on_what_the_family_chose() {
-        let of = |text: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("config.toml"), text).unwrap();
-            model(&Config::load(dir.path()).unwrap()).map(String::from)
+    fn a_nearly_full_disk_is_no_reason_to_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = Config::load(dir.path()).unwrap();
+        let made = for_wg(&own, &Brain::of(&own, dir.path()).unwrap()).unwrap();
+        let cfg = toml::from_str::<Config>(&made).unwrap();
+        let cfg = cfg.coordinator.resource_management;
+        let starts = |free_bytes| {
+            let total_bytes = 1_000 * ROOM;
+            let disk = [MountSpace {
+                path: "/".into(),
+                mount_id: "1".into(),
+                total_bytes,
+                free_bytes,
+                free_percent: 100.0 * free_bytes as f64 / total_bytes as f64,
+                probes: vec![],
+            }];
+            let (level, _) = assess_mounts(&disk, &cfg, Some(DiskLevel::HardRefuse));
+            level == DiskLevel::Healthy && assess_projected_build(&disk, &cfg, 0, 0).allowed
         };
-        let older = "[agent]\nmodel = \"claude:opus\"\n[dispatcher]\nmodel = \"claude:haiku\"\n";
-        let chosen = |m: &str| format!("{older}[models.default]\nmodel = \"{m}\"\n");
-        assert_eq!(of(&chosen("claude:sonnet")).unwrap(), "claude:sonnet");
-        assert_eq!(of(older).unwrap(), "claude:haiku");
-        assert_eq!(
-            of("[agent]\nmodel = \"claude:opus\"\n").unwrap(),
-            "claude:opus"
-        );
-        assert_eq!(of("").unwrap(), "claude:sonnet");
-        let other = of(&chosen("nex:ollama:qwen3")).unwrap_err().to_string();
-        assert!(
-            other.contains("nex:ollama:qwen3") && other.contains("Settings"),
-            "{other}"
-        );
+        assert!(starts(2 * ROOM) && !starts(ROOM));
     }
 
     #[test]
