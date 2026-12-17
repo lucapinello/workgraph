@@ -131,7 +131,9 @@ fn ask(house: &House, task: &Task, now: DateTime<Utc>) -> Result<()> {
         let token = |c: crate::graph::TaskChoice| (button_token(&task.id, &c.key), c.label);
         Answer::Buttons(buttons.into_iter().map(token).collect())
     };
-    let sent = people::write_to(house, &who, &task.title, &answer)?;
+    // Whoever asks is also the one who writes.
+    let asks = tasks::left_by(task).and_then(|from| tasks::helper_for(house, Some(from)));
+    let sent = people::write_to(house, &who, asks.as_deref(), &task.title, &answer)?;
     update_state(&house.state(FILE), |b: &mut Book| {
         let sent = Some(sent);
         b.insert(task.id.clone(), Asked { at: now, sent });

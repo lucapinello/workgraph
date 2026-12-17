@@ -2,7 +2,7 @@
 import datetime
 import json
 
-from house import BEN, BOT, GROUP, KIM, SAM, HouseTest
+from house import ADA, BEN, BOT, GROUP, KIM, SAM, HouseTest
 
 
 class Questions(HouseTest):
@@ -45,6 +45,19 @@ class Questions(HouseTest):
         [told] = self.told(f"{asking}-answered")
         self.assertIn("lemon cake and two chairs", told)
         self.assertIn("Make it so.", told, "what the house does with an answer")
+
+    def test_whoever_asks_also_writes(self):
+        asks = 'RUN: casa-wg add "Are you home on {0}?" --id {0} --assign Sam --confirm'
+        self.add("Are you home on Sunday?", "--assign", "Sam")
+        self.assertEqual(self.asked("Sunday").bot, BEN, "the one Sam knows")
+        self.add("Plan Monday", "-d", asks.format("Monday"), "--assign", "ada")
+        self.assertEqual(self.asked("Monday").bot, ADA)
+        self.telegram.strangers = {ADA}
+        self.add("Plan Tuesday", "-d", asks.format("Tuesday"), "--assign", "ada")
+        question = self.asked("Tuesday")
+        self.assertEqual(question.bot, BEN, "Sam has never written to Ada")
+        self.telegram.taps(question, "Looks good")
+        self.until_done("Tuesday")
 
     def test_one_answered_in_passing(self):
         asking = self.add("Ada here - what should we bring on Sunday?", "--assign", "Sam")

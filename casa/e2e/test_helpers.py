@@ -54,6 +54,13 @@ class Helpers(HouseTest):
         self.until_done("friday")
         self.assertEqual(self.task("friday")["agent"], self.helper("ada"))
 
+    def test_a_mistake_leaves_nothing_behind(self):
+        cake = lambda *more: self.casa("add", "Buy the cake", "--id", "cake", *more)
+        self.assertIn('no task called "candles"', cake("--after", "candles").stderr)
+        self.assertIn('is called "Zoe"', cake("--assign", "Zoe").stderr)
+        self.assertEqual(cake("--after", "").stdout.strip(), "cake", "after nothing")
+        self.until_done("cake")
+
     def test_handing_on_to_a_person_and_to_another_helper(self):
         cake = 'casa-wg add "Order the cake" --id cake --assign Sam --confirm'
         # Not how they are asked to do it, but how they know it from elsewhere.

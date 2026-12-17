@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use worksgood::graph::{CompletionContract, CompletionDisposition, Status, Task, WorkGraph};
 
@@ -48,6 +48,18 @@ pub fn too_late(task: &Task, now: DateTime<Utc>) -> bool {
     until
         .or(started.map(|t| t + Duration::days(2)))
         .is_some_and(|until| now > until)
+}
+
+/// Find what is wrong with a task before any of it is written down. WG would leave half of it there,
+/// and the next try could not have the same id.
+pub fn check(house: &House, task: &NewTask) -> Result<()> {
+    let graph = house.graph()?;
+    for id in &task.after {
+        let known = graph.get_task(id).is_some();
+        ensure!(known, "there is no task called {id:?} to wait for");
+    }
+    let whose = task.whose.as_deref();
+    whose.map_or(Ok(()), |who| people::somebody(house, who).map(drop))
 }
 
 /// Create a household task. It stays a draft, which WG does not start, until [`release`].

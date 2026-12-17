@@ -107,10 +107,12 @@ pub struct Sent {
     pub message: String,
 }
 
-/// Write to a person in their own chat: from the bot they know, or else the point of contact's.
+/// Write to a person in their own chat: from the helper with this id, or else from the bot they know,
+/// or else from the point of contact's.
 pub fn write_to(
     house: &House,
     person: &TelegramBinding,
+    from: Option<&str>,
     text: &str,
     answer: &Answer,
 ) -> Result<Sent> {
@@ -118,9 +120,11 @@ pub fn write_to(
     let config = NotifyConfig::load_from(&house.wg.join("notify.toml"))?;
     let mut bots = TelegramChannel::all_from_notify_config(&config)?;
     let first = point_of_contact(house);
-    bots.sort_by_key(|b| {
+    bots.sort_by_cached_key(|b| {
+        let helper = || somebody(house, b.agent_id()?).ok().map(|helper| helper.id);
+        let theirs = from.is_some_and(|from| helper().as_deref() == Some(from));
         let known = person.bot_id.as_deref() == Some(b.bot_id());
-        (!known, b.agent_id() != first.as_deref())
+        (!theirs, !known, b.agent_id() != first.as_deref())
     });
 
     let mut body = json!({ "chat_id": chat, "text": text });
@@ -153,7 +157,7 @@ pub fn write_to(
 }
 
 pub fn tell_owner(house: &House, text: &str) -> Result<()> {
-    write_to(house, &owner(house)?, text, &Answer::None).map(drop)
+    write_to(house, &owner(house)?, None, text, &Answer::None).map(drop)
 }
 
 /// A group id is negative, and a bot cannot open a chat by @name.

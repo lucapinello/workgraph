@@ -15,6 +15,7 @@ class Telegram:
         self.sent = []
         self.refuses = None  # (code, reason) while it refuses everything
         self.refused = 0
+        self.strangers = set()  # the bots nobody has written to yet; those may only write to groups
         self._updates = defaultdict(list)
         self._files = {}
         self._number = 0
@@ -31,13 +32,16 @@ class Telegram:
                 size = int(self.headers.get("content-length") or 0)
                 asked = json.loads(self.rfile.read(size) or "{}")
                 _, bot, method = self.path.split("/")
-                if telegram.refuses:
+                bot = bot[len("bot"):].split(":")[0]
+                refuses = telegram.refuses
+                if bot in telegram.strangers and not str(asked.get("chat_id", "-")).startswith("-"):
+                    refuses = 403, "Forbidden: bot can't initiate conversation with a user"
+                if refuses:
                     telegram.refused += 1
-                    code, reason = telegram.refuses
+                    code, reason = refuses
                     answer = {"ok": False, "error_code": code, "description": reason}
                 else:
-                    answer = telegram._answer(bot[len("bot"):].split(":")[0], method, asked)
-                    answer = {"ok": True, "result": answer}
+                    answer = {"ok": True, "result": telegram._answer(bot, method, asked)}
                 self.answer(json.dumps(answer).encode())
 
             do_GET = do_POST
