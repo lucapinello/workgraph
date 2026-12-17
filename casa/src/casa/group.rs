@@ -65,6 +65,7 @@ pub async fn run_group_collective(
     feed_path: &Path,
     human_message: &str,
     sender: &str,
+    entry: crate::notify::telegram_conversation::Entry,
     physical_turn_key: &str,
 ) -> Result<()> {
     use crate::notify::telegram_conversation as convo;
@@ -107,7 +108,7 @@ pub async fn run_group_collective(
             &member.channel_type(),
             target,
             sender,
-            convo::Entry::GroupElected,
+            entry,
         );
 
         if matches!(plan, convo::ConversationPlan::Converse { .. }) {
@@ -204,6 +205,7 @@ pub async fn run_group_discussion(
     feed_path: &Path,
     human_message: &str,
     sender: &str,
+    entry: crate::notify::telegram_conversation::Entry,
     physical_turn_key: &str,
 ) -> Result<()> {
     use crate::notify::grounding;
@@ -230,7 +232,7 @@ pub async fn run_group_discussion(
             &member.channel_type(),
             target,
             sender,
-            convo::Entry::GroupElected,
+            entry,
         );
         if let convo::ConversationPlan::Converse {
             session_ref,
@@ -257,6 +259,7 @@ pub async fn run_group_discussion(
             feed_path,
             human_message,
             sender,
+            entry,
             physical_turn_key,
         )
         .await;

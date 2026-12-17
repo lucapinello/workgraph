@@ -67,7 +67,7 @@ class Surroundings(HouseTest):
         self.assertIn("OpenRouter needs a key", self.casa("keeper", "status").stdout)
 
     def test_the_website_asks_claude_the_same_way(self):
-        (self.dir / "claude-says").write_text('"Why did the egg hide?"')
+        self.claude_will_say("Why did the egg hide?")
         said = self.casa("claude", "--print", "--output-format", "json", "--model", "haiku")
         self.assertEqual(json.loads(said.stdout)["result"], "Why did the egg hide?")
 
@@ -85,9 +85,9 @@ class Surroundings(HouseTest):
 
     def test_whether_a_model_can_work(self):
         self.assertIn("Claude works", self.casa("try-model").stdout)
-        (self.dir / "claude-says").write_text('"I am a model and have no hands."')
+        self.claude_will_say("I am a model and have no hands.")
         self.assertIn("can't use the tools", self.casa("try-model").stderr)
-        (self.dir / "claude-says").write_text('"API Error: 402 This requires more credits."')
+        self.claude_will_say("API Error: 402 This requires more credits.")
         (self.dir / "refuses").touch()
         self.assertIn("has reached its limit", self.casa("try-model").stderr)
 

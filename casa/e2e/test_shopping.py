@@ -1,6 +1,5 @@
 """What the helpers do with the shopping list, which is on the website of the house."""
 import datetime
-import json
 
 from house import ADA, BEN, GROUP, SAM, HouseTest
 from website import Website
@@ -42,7 +41,7 @@ class Shopping(HouseTest):
         self.assertEqual(len(self.heard("lemons", GROUP)), 1)
 
     def test_what_is_on_the_list(self):
-        (self.dir / "claude-says").write_text(json.dumps("Just the fruit."))
+        self.claude_will_say("Just the fruit.")
         self.open_the_house("listen")
         self.telegram.writes(SAM, ADA, "what's on the shopping list?")
         self.until("Ada answers", lambda: self.heard("just the fruit"))
@@ -55,7 +54,7 @@ class Shopping(HouseTest):
 
     def the_photo_shows(self, have, need):
         says = f"The {have} are there. I put {need} on the list.\nSHOPPING_UPDATE: have=[{have}]; need=[{need}]"
-        (self.dir / "claude-says").write_text(json.dumps(says))
+        self.claude_will_say(says)
 
     def test_a_photo(self):
         self.the_photo_shows(have="lemons", need="eggs")

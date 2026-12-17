@@ -54,7 +54,7 @@ class Questions(HouseTest):
         self.assertNotIn(asking, told("Kim").stdout, "nobody asked Kim")
 
         says = f"Lovely, thank you!\nANSWER [{asking}]: a lemon cake"
-        (self.dir / "claude-says").write_text(json.dumps(says))
+        self.claude_will_say(says)
         self.telegram.writes(SAM, BEN, "I'll make a lemon cake for Sunday")
         self.until_done(asking, f"{asking}-answered")
         self.assertIn("a lemon cake", self.told(f"{asking}-answered")[0])
@@ -94,13 +94,43 @@ class Questions(HouseTest):
         known = self.root / ".wg/agency/bindings/telegram.yaml"
         people = known.read_text().replace(f"'{KIM}'", "kim_l")
         known.write_text(people.replace("confirmed: false", "confirmed: true"))
-        (self.dir / "claude-says").write_text('"Hello Kim!"')
+        self.claude_will_say("Hello Kim!")
         self.add("Kim, are you in?", "--assign", "Kim")
         self.a_round_later()
         self.assertEqual(self.telegram.sent, [], "a bot can't write to a name")
         self.telegram.writes(KIM, BEN, "good morning", at_name="Kim_L")
         asked = lambda: [m for m in self.telegram.to(KIM) if "are you in" in m.text]
         self.until("Kim gets the question", asked)
+
+
+class AtTheFamilysTablet(HouseTest):
+    """It hangs in the kitchen, and nobody has to sign in there to use it."""
+
+    def asks(self, text):
+        self.asks_on_the_website(text, who="Kitchen")
+        return self.telegram.to(GROUP)[-1].text
+
+    def test_they_are_answered(self):
+        self.claude_will_say("Pasta tonight.")
+        self.assertEqual(self.asks("Ben, what's for dinner?"), "Pasta tonight.")
+        self.assertIn("it could be any of them", self.told("chat")[0])
+
+        self.open_the_house("listen")
+        self.claude_will_say("Let me see.\nTASK_CREATE: find a cake for Saturday")
+        self.assertIn("Let me see.", self.asks("Ben, find us a cake for Saturday"))
+        so_far = len(self.telegram.to(GROUP))
+        news = lambda: [m.text for m in self.telegram.to(GROUP)[so_far:]]
+        self.assertIn("cake", self.until("they hear how it went", news)[0])
+
+    def test_a_reminder_from_there_is_for_everybody(self):
+        self.assertIn("remind everybody", self.asks("remind me tomorrow at 9am to call the vet"))
+        kept = json.loads((self.root / ".casa/reminders-adhoc.json").read_text())["reminders"]
+        self.assertEqual([r["recipient"] for r in kept], [""])
+        self.assertIn("all the vet", self.asks("what reminders do we have?"))
+
+    def test_what_is_somebodys_own_is_not_told_there(self):
+        self.asks_on_the_website("remind me tomorrow at 9am to hide the present", who="Sam")
+        self.assertNotIn("present", self.asks("what reminders do we have?"))
 
 
 class NotEverybodyHasABot(HouseTest):
@@ -117,7 +147,7 @@ class NotEverybodyHasABot(HouseTest):
     def test_the_others_speak_for_the_one_who_has_none(self):
         in_two_minutes = datetime.datetime.now() + datetime.timedelta(minutes=2)
         self.plan(in_two_minutes, "⏰ Put the bins out")  # Ada's, like the whole calendar
-        (self.dir / "claude-says").write_text(json.dumps("Only the bins."))
+        self.claude_will_say("Only the bins.")
         self.open_the_house("listen")
         self.telegram.writes(SAM, BEN, "what's on the calendar today?", group=GROUP)
         heard = lambda word: [m.bot for m in self.telegram.to(GROUP) if word in m.text]
@@ -126,7 +156,7 @@ class NotEverybodyHasABot(HouseTest):
         self.assertEqual({m.bot for m in self.telegram.sent}, {BEN}, "the family's next helper")
 
     def test_on_the_website_each_of_them_answers(self):
-        (self.dir / "claude-says").write_text(json.dumps("Slowly, and not too far."))
+        self.claude_will_say("Slowly, and not too far.")
         self.open_the_house()
         self.asks_on_the_website("Ada, how do I begin to run?", "--owner", "ada")
         self.assertEqual(self.on_the_website("Slowly"), ["ada"])
@@ -141,7 +171,7 @@ class NoGroupYet(HouseTest):
         super().setUp()
         bots = self.root / ".wg/notify.toml"
         bots.write_text(bots.read_text().replace(f'chat_id = "{GROUP}"\n', ""))
-        (self.dir / "claude-says").write_text(json.dumps("Pasta with lemon."))
+        self.claude_will_say("Pasta with lemon.")
 
     def test_they_are_answered_where_they_write(self):
         self.open_the_house("listen")

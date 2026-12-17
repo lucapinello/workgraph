@@ -73,6 +73,9 @@ pub enum Entry {
     Direct,
     /// A name/mention/reply-elected group message (`Election::One`).
     GroupElected,
+    /// Written on the website, which lets nobody write who is not of the family: somebody who is signed
+    /// in, or whoever stands at the family's own tablet.
+    Website,
 }
 
 impl Entry {
@@ -80,6 +83,7 @@ impl Entry {
         match self {
             Entry::Direct => "1:1",
             Entry::GroupElected => "group-elected",
+            Entry::Website => "website",
         }
     }
 }
@@ -489,7 +493,7 @@ pub fn sender_is_confirmed(workgraph_dir: &Path, sender: &str) -> bool {
 /// (e.g. `"Theo"`), or empty when the sender resolves to no known name. Used to
 /// stamp a conversationally-created task's origin and to answer that person's
 /// "are they done yet?".
-fn requester_display_name(workgraph_dir: &Path, sender: &str) -> String {
+pub fn requester_display_name(workgraph_dir: &Path, sender: &str) -> String {
     let agency_dir = workgraph_dir.join("agency");
     match TelegramBindingMap::load(&agency_dir) {
         Ok(map) => map
@@ -498,6 +502,12 @@ fn requester_display_name(workgraph_dir: &Path, sender: &str) -> String {
             .unwrap_or_default(),
         Err(_) => String::new(),
     }
+}
+
+/// Whether this is the name of somebody in the family. The website also has one for their tablet.
+fn names_somebody(workgraph_dir: &Path, name: &str) -> bool {
+    let map = TelegramBindingMap::load(&workgraph_dir.join("agency"));
+    map.is_ok_and(|map| map.bindings.iter().any(|person| person.name == name))
 }
 
 /// Decide what to do with a plain message that routed to a single agent.
@@ -532,7 +542,7 @@ pub fn plan_conversation(
         chat_id: reply_chat.to_string(),
     };
 
-    if !sender_is_confirmed(workgraph_dir, sender) {
+    if entry != Entry::Website && !sender_is_confirmed(workgraph_dir, sender) {
         return ConversationPlan::Onboard { route, entry };
     }
 
@@ -542,10 +552,13 @@ pub fn plan_conversation(
     // sessionless rather than guessing from mutable display metadata.
     let session_ref = canonical_agent_id(workgraph_dir, &agent_id)
         .and_then(|session_key| chat_sessions::session_for_agent(workgraph_dir, &session_key));
-    let requester = requester_display_name(workgraph_dir, sender);
+    let mut requester = requester_display_name(workgraph_dir, sender);
+    if requester.is_empty() && entry == Entry::Website {
+        requester = sender.to_string(); // the name that the family's tablet has
+    }
     let channel = match entry {
         Entry::Direct => crate::graph::OriginChannel::TelegramDirect,
-        Entry::GroupElected => crate::graph::OriginChannel::TelegramGroup,
+        Entry::GroupElected | Entry::Website => crate::graph::OriginChannel::TelegramGroup,
     };
     match session_ref {
         Some(session_ref) => ConversationPlan::Converse {
@@ -2178,9 +2191,14 @@ fn build_compose_prompt_at(
         }
     }
 
-    if !writer.is_empty() {
+    if names_somebody(workgraph_dir, writer) {
         prompt.push_str(&format!(
             "The message below is from {writer}, so \"I\", \"me\" and \"my\" in it mean {writer}.\n"
+        ));
+    } else if !writer.is_empty() {
+        prompt.push_str(&format!(
+            "The message below was written at home under the name \"{writer}\". Unless one of the family \
+             is called that, it is the tablet they share, and it could be any of them.\n"
         ));
     }
     prompt.push_str(&format!("Message: {}\n\nYour reply:", human_message.trim()));
@@ -2727,10 +2745,10 @@ fn create_origin_task(
         .naive_local()
         .format("%Y-%m-%dT%H:%M:%S")
         .to_string();
-    let who = if origin.requester.is_empty() {
-        "a family member"
-    } else {
+    let who = if names_somebody(workgraph_dir, &origin.requester) {
         &origin.requester
+    } else {
+        "a family member"
     };
     crate::graph::edit(workgraph_dir, |graph| {
         let id = lifecycle::derive_task_id(title, |cand| graph.get_node(cand).is_some());
@@ -8629,6 +8647,7 @@ domains = ["calendar", "coordination", "shopping"]
         std::fs::create_dir_all(&wg).unwrap();
         let uuid = create_session(&wg, SessionKind::Interactive, &[], None).unwrap();
         bind_agent(&wg, "otto", &uuid).unwrap();
+        confirm_human(&wg, "111", "human-theo", "otto");
         let turn = |id: &str, says: &str, hears: Option<&str>| {
             chat::append_inbox_ref(&wg, &uuid, says, id).unwrap();
             if let Some(reply) = hears {

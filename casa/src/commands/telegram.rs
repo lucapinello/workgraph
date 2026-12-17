@@ -1355,6 +1355,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                             &feed_path,
                             body,
                             &auth_sender,
+                            crate::notify::telegram_conversation::Entry::GroupElected,
                             &telegram_physical_turn_key(&msg),
                         )
                         .await
@@ -1375,6 +1376,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                             &feed_path,
                             body,
                             &auth_sender,
+                            crate::notify::telegram_conversation::Entry::GroupElected,
                             &telegram_physical_turn_key(&msg),
                         )
                         .await
@@ -1607,8 +1609,8 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
 
                         // Reminder-intent short-circuit: "Otto remind me Thursday
                         // to defrost the trout" registers a scheduled nudge and
-                        // confirms in one line — no session round-trip. Only a
-                        // confirmed human triggers it (else onboarding runs first).
+                        // confirms in one line — no session round-trip. Only somebody
+                        // of the family triggers it (else onboarding runs first).
                         //
                         // CANCELLATION IS CHECKED FIRST: "cancel the reminder about
                         // the dentist" carries the reminder verb and would otherwise
@@ -1621,61 +1623,42 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                         // nothing — and ahead of the cancel lane, because "did you
                         // cancel my dentist reminder?" carries the cancel verb and
                         // would otherwise be answered by actually cancelling it.
-                        let short_circuit = try_reminder_readback(
-                            &workgraph_dir,
-                            &auth_sender,
-                            &msg.sender,
-                            &route_body,
-                            reminder_now,
-                        )
-                        .map(|reply| ("reminder-read", reply))
-                        .or_else(|| {
-                            try_cancel_reminder(
-                                &workgraph_dir,
-                                &auth_sender,
-                                &msg.sender,
-                                &route_body,
-                                reminder_now,
-                            )
-                            .map(|reply| ("reminder-cancel", reply))
-                        })
-                        .or_else(|| {
-                            try_register_reminder(
-                                &workgraph_dir,
-                                &auth_sender,
-                                &msg.sender,
-                                &route_body,
-                                reminder_now,
-                            )
-                            .map(|reply| ("reminder", reply))
-                        })
-                        // SHOPPING-LANGUAGE short-circuit (task
-                        // engine-shopping-language). A list mutation typed into the
-                        // family GROUP used to reach only the composer here — so a
-                        // removal never removed, a nonsense item was confirmed as
-                        // understood, and "don't add it yet" could still be written.
-                        // The closed shopping lane now owns those turns on this path
-                        // too, exactly as it already did for web-inbound and voice
-                        // notes: it writes, or it ASKS, and it never fabricates.
-                        .or_else(|| {
-                            try_shopping_language(
-                                &workgraph_dir,
-                                &auth_sender,
-                                &msg.sender,
-                                &route_body,
-                                reminder_now.date(),
-                            )
-                        })
-                        // CAPABILITY short-circuit (task
-                        // capability-answer-no-invented-work, live-cert C011). "What
-                        // kinds of things can you help with?" is a social act with a
-                        // deterministic answer, and routing it through the composer is
-                        // what produced a 22.6-second reply carrying a phantom promise
-                        // correction plus a task for work nobody asked for. Answered
-                        // from the configured household instead: instant, one voice,
-                        // nothing created. Checked LAST so a lane-specific ask, a
-                        // reminder or a list mutation still owns its turn.
-                        .or_else(|| try_capability_answer(&workgraph_dir, &route_body));
+                        let from_family =
+                            who_writes(&workgraph_dir, &auth_sender, &msg.sender, false);
+                        let short_circuit = from_family
+                            .and_then(|writer| {
+                                let (dir, body, now) = (&workgraph_dir, &route_body, reminder_now);
+                                let read = try_reminder_readback(dir, &writer, body, now);
+                                read.map(|reply| ("reminder-read", reply))
+                                    .or_else(|| {
+                                        let reply = try_cancel_reminder(dir, body, now)?;
+                                        Some(("reminder-cancel", reply))
+                                    })
+                                    .or_else(|| {
+                                        let reply =
+                                            try_register_reminder(dir, &writer, body, now)?;
+                                        Some(("reminder", reply))
+                                    })
+                                    // SHOPPING-LANGUAGE short-circuit (task
+                                    // engine-shopping-language). A list mutation typed into
+                                    // the family GROUP used to reach only the composer here —
+                                    // so a removal never removed, a nonsense item was
+                                    // confirmed as understood, and "don't add it yet" could
+                                    // still be written. The closed shopping lane owns those
+                                    // turns on this path too, as for web-inbound and voice
+                                    // notes: it writes, or it ASKS, and it never fabricates.
+                                    .or_else(|| try_shopping_language(dir, body, now.date()))
+                            })
+                            // CAPABILITY short-circuit (task
+                            // capability-answer-no-invented-work, live-cert C011). "What
+                            // kinds of things can you help with?" is a social act with a
+                            // deterministic answer, and routing it through the composer is
+                            // what produced a 22.6-second reply carrying a phantom promise
+                            // correction plus a task for work nobody asked for. Answered
+                            // from the configured household instead: instant, one voice,
+                            // nothing created. Checked LAST so a lane-specific ask, a
+                            // reminder or a list mutation still owns its turn.
+                            .or_else(|| try_capability_answer(&workgraph_dir, &route_body));
                         if let Some((short_circuit_lane, confirmation)) = short_circuit {
                             let owner_map =
                                 ownership::OwnerMap::load(&project_root(&workgraph_dir));
@@ -1919,18 +1902,35 @@ fn try_confirm_binding(workgraph_dir: &Path, sender: &str, body: &str) -> Option
     Some(name)
 }
 
+/// Who wrote this, by their name in the family, for an answer that needs no helper. `None` is somebody
+/// the family doesn't know yet. The website lets only the family write, so there it is always one of
+/// them: an empty name is their own tablet, where nobody has to say who they are.
+fn who_writes(
+    workgraph_dir: &Path,
+    sender: &str,
+    shown: &str,
+    on_the_website: bool,
+) -> Option<String> {
+    use worksgood::agency::TelegramBindingMap;
+    let people = TelegramBindingMap::load(&workgraph_dir.join("agency")).unwrap_or_default();
+    let person = people.find_by_identity(Some(sender), Some(shown));
+    match person.filter(|person| person.confirmed) {
+        Some(person) => Some(person.name.clone()),
+        None => on_the_website.then(String::new),
+    }
+}
+
 /// Detect a "remind me …" request in a plain conversational turn, register it as
 /// an ad-hoc reminder, and return the one-line family-voice confirmation.
 ///
 /// Returns `None` — leaving the message to the normal composer — when the text is
-/// not a reminder request, when it carries no time expression, or when the sender
-/// is not a confirmed human (an unconfirmed sender must still onboard first). The
-/// registered reminder lands in `<root>/.casa/reminders-adhoc.json`, which the
-/// scheduler tick (`wg telegram remind`) later fires exactly once.
+/// not a reminder request or carries no time expression. The registered reminder
+/// lands in `<root>/.casa/reminders-adhoc.json`, which the scheduler tick
+/// (`wg telegram remind`) later fires exactly once. `writer` is from [`who_writes`]:
+/// "remind me" from the family's own tablet is for everybody.
 fn try_register_reminder(
     workgraph_dir: &Path,
-    sender: &str,
-    sender_display: &str,
+    writer: &str,
     body: &str,
     now: chrono::NaiveDateTime,
 ) -> Option<String> {
@@ -1947,22 +1947,17 @@ fn try_register_reminder(
         .owner_for_domain(ownership::Domain::Coordination)
         .unwrap_or_default()
         .to_string();
-    // The sender must be a confirmed human.
-    let known = |person: &&worksgood::agency::TelegramBinding| person.confirmed;
-    let writer = bindings
-        .find_by_identity(Some(sender), Some(sender_display))
-        .filter(known)?;
-    let people: Vec<_> = bindings.bindings.iter().filter(known).collect();
+    let people: Vec<_> = bindings.bindings.iter().filter(|p| p.confirmed).collect();
     let names: Vec<_> = people.iter().map(|person| person.name.as_str()).collect();
-    let whom = reminder::for_whom(body, &writer.name, &names)?;
+    let whom = reminder::for_whom(body, writer, &names)?;
 
     let path = AdHocStore::path(&root);
     let mut store = AdHocStore::load(&path);
     let mut added = false;
     for name in &whom {
         let mut intent = intent.clone();
-        if !name.is_empty() && *name != writer.name {
-            intent.text += &format!(" ({} asked me to remind you)", writer.name);
+        if ![name.as_str(), writer].contains(&"") && name != writer {
+            intent.text += &format!(" ({writer} asked me to remind you)");
         }
         let person = people.iter().find(|person| person.name == *name);
         let bot = person.and_then(|person| person.bot_id.clone());
@@ -1973,14 +1968,14 @@ fn try_register_reminder(
         eprintln!("Failed to persist ad-hoc reminder: {e}");
         return None;
     }
-    if whom == [writer.name.as_str()] {
+    if !writer.is_empty() && whom == [writer] {
         return Some(intent.confirmation);
     }
     let whom: Vec<_> = whom
         .iter()
         .map(|name| match name.as_str() {
             "" => "everybody",
-            name if name == writer.name => "you",
+            name if name == writer => "you",
             name => name,
         })
         .collect();
@@ -2002,33 +1997,21 @@ fn try_register_reminder(
 /// ([`crate::notify::shopping_language`]), so both halves cannot drift.
 ///
 /// Returns `None` — leaving the turn to the composer, exactly as before — when the turn
-/// is not a shopping mutation, when the sender is not a confirmed human (onboarding runs
-/// first), or when there is no plan to edit. Meal edits and reminders are untouched: only
-/// `shopping-*` operations and the shopping ASK lanes are short-circuited here.
+/// is not a shopping mutation, or when there is no plan to edit. Meal edits and reminders
+/// are untouched: only `shopping-*` operations and the shopping ASK lanes are
+/// short-circuited here.
 fn try_shopping_language(
     workgraph_dir: &Path,
-    sender: &str,
-    sender_display: &str,
     body: &str,
     today: chrono::NaiveDate,
 ) -> Option<(&'static str, String)> {
     use crate::notify::fast_lane::{self, Classification, FastLaneResult};
-    use worksgood::agency::TelegramBindingMap;
 
     // Is this a shopping turn at all? Classify FIRST (pure, no I/O) so a normal
     // conversational message costs nothing here.
     match fast_lane::classify(body, today) {
         Classification::FastLane(op) if op.kind_label().starts_with("shopping-") => {}
         Classification::Ask { .. } => {}
-        _ => return None,
-    }
-
-    // Same gate as the reminder short-circuits: only a confirmed human may change the
-    // family's list directly.
-    let agency_dir = workgraph_dir.join("agency");
-    let bindings = TelegramBindingMap::load(&agency_dir).unwrap_or_default();
-    match bindings.find_by_identity(Some(sender), Some(sender_display)) {
-        Some(b) if b.confirmed => {}
         _ => return None,
     }
 
@@ -2093,18 +2076,16 @@ fn try_capability_answer(workgraph_dir: &Path, body: &str) -> Option<(&'static s
 /// asker's own reminders, rendered deterministically. Zero writes, one reply.
 ///
 /// Returns `None` — leaving the turn exactly as it was — when the text is not a
-/// reminder read, or when the sender is not a confirmed human. The unconfirmed
-/// case matters for privacy as much as onboarding: without a resolved identity
-/// there is no one to scope the answer to, and an unscoped answer would disclose
-/// another member's reminder.
+/// reminder read. On the family's own tablet (an empty `writer`, see [`who_writes`])
+/// only what is for everybody is read out: an unscoped answer would disclose another
+/// member's reminder.
 ///
 /// Checked BEFORE [`try_cancel_reminder`] and [`try_register_reminder`] on
 /// purpose: "did you cancel my dentist reminder?" is a QUESTION carrying a cancel
 /// verb, and the cancel lane would otherwise answer it by actually cancelling.
 fn try_reminder_readback(
     workgraph_dir: &Path,
-    sender: &str,
-    sender_display: &str,
+    writer: &str,
     body: &str,
     now: chrono::NaiveDateTime,
 ) -> Option<String> {
@@ -2116,10 +2097,6 @@ fn try_reminder_readback(
 
     let agency_dir = workgraph_dir.join("agency");
     let bindings = TelegramBindingMap::load(&agency_dir).unwrap_or_default();
-    let requester = match bindings.find_by_identity(Some(sender), Some(sender_display)) {
-        Some(b) if b.confirmed && !b.name.trim().is_empty() => b.name.clone(),
-        _ => return None,
-    };
     let members: Vec<String> = bindings
         .bindings
         .iter()
@@ -2129,7 +2106,7 @@ fn try_reminder_readback(
 
     let root = project_root(workgraph_dir);
     let owner_map = ownership::OwnerMap::load(&root);
-    let answer = reminder_readback::answer_for(&root, body, &requester, &members, &owner_map, now)?;
+    let answer = reminder_readback::answer_for(&root, body, writer, &members, &owner_map, now)?;
     // Same guard every deterministic family-facing reply passes through.
     let roster = grounding::load_family_voice_roster(&root, workgraph_dir);
     Some(grounding::enforce_family_voice(&answer, &roster))
@@ -2152,24 +2129,12 @@ fn try_reminder_readback(
 /// plan too and stands down unless the ad-hoc row is the ONLY candidate anywhere.
 fn try_cancel_reminder(
     workgraph_dir: &Path,
-    sender: &str,
-    sender_display: &str,
     body: &str,
     now: chrono::NaiveDateTime,
 ) -> Option<String> {
     use crate::notify::reminder::{self, AdHocStore};
-    use worksgood::agency::TelegramBindingMap;
 
     let req = reminder::parse_reminder_cancel(body)?;
-
-    // Same gate as registration: only a confirmed human can change the schedule.
-    let agency_dir = workgraph_dir.join("agency");
-    let bindings = TelegramBindingMap::load(&agency_dir).unwrap_or_default();
-    match bindings.find_by_identity(Some(sender), Some(sender_display)) {
-        Some(b) if b.confirmed => {}
-        _ => return None,
-    }
-
     let root = project_root(workgraph_dir);
 
     // ONE unambiguous target across both surfaces, or nothing goes. A plan row in
@@ -3025,9 +2990,8 @@ pub(crate) fn load_feed_persona_catalog(project_root: &Path) -> casa_feed::Perso
 /// Telegram path: first the direct identity match (numeric id or `@handle`),
 /// then a web-friendly match on the binding's display `name` or its agency
 /// `agent_id` (`human-theo`). We return the binding's `telegram_user` so the
-/// verbatim downstream lookup recognizes the confirmed human. An unresolved
-/// sender falls back to its raw form (handled exactly as an unbound human —
-/// the onboarding line, never a crash).
+/// verbatim downstream lookup recognizes the confirmed human. Another name stays
+/// as it is: the family's own tablet writes under the one that it has.
 fn resolve_web_sender(workgraph_dir: &Path, sender: &str) -> String {
     use worksgood::agency::TelegramBindingMap;
     let agency_dir = workgraph_dir.join("agency");
@@ -3216,10 +3180,10 @@ async fn run_web_fast_lane_occurrence(
     // already on file — answered here, from disk, scoped to the person asking,
     // writing nothing. It is journaled exactly like a safety-lane ASK so the one
     // deterministic reply cannot double-post, and it never mints a graph node.
+    let writer = who_writes(workgraph_dir, auth_sender, auth_sender, true).unwrap_or_default();
     let readback = try_reminder_readback(
         workgraph_dir,
-        auth_sender,
-        auth_sender,
+        &writer,
         message,
         crate::casa::plan_edits::web_fast_lane_now(today),
     );
@@ -3277,8 +3241,7 @@ async fn run_web_fast_lane_occurrence(
                         // goes where "remind me …" on Telegram goes.
                         let Some(reply) = try_register_reminder(
                             workgraph_dir,
-                            auth_sender,
-                            auth_sender,
+                            &writer,
                             message,
                             crate::casa::plan_edits::web_fast_lane_now(today),
                         ) else {
@@ -3946,76 +3909,74 @@ pub fn run_web_inbound(
     // round-tripped through the real plan parser before we confirm; anything
     // outside the closed set (or a compound ask like "…and rebalance the week")
     // returns Fallback and drops through to the full election pipeline below,
-    // exactly as today. Only a confirmed human may trigger a direct write.
-    if convo::sender_is_confirmed(workgraph_dir, &auth_sender) {
-        let today = chrono::Local::now().date_naive();
-        let (bot_id, chat) = fast_lane_reply_target(&election, &config, &owner_map, &target);
-        let persona = convo::agent_for_bot(&config, &bot_id);
-        // The occurrence helper guards the reply before journaling it. Delivery
-        // must preserve those exact canonical bytes on an `applied` retry.
-        let sink = family_delivery.wrap(
-            convo::BotReplySink::new(config.clone()),
-            ReplyScope::Group,
-            GuardPolicy::AlreadyGuarded,
-        );
-        let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
-        match rt.block_on(run_web_fast_lane_occurrence(
-            workgraph_dir,
-            &project_root(workgraph_dir),
-            message,
-            today,
-            owner_map.owner_for_domain(ownership::Domain::Calendar),
-            &physical_turn_key,
-            &bot_id,
-            &chat,
-            &auth_sender,
-            &persona,
-            &family_delivery.family_roster,
-            &sink,
-        ))? {
-            WebFastLaneDispatch::PassedThrough => {}
-            WebFastLaneDispatch::Handled {
-                outcome,
-                resumed_delivery,
-                already_delivered,
-            } => {
-                let phase = if already_delivered {
-                    "already delivered"
-                } else if resumed_delivery {
-                    "stored delivery resumed"
-                } else {
-                    "applied"
-                };
-                println!(
-                    "[{}] fast-lane {} {} for {} -> {} ({})",
-                    chrono::Utc::now().format("%H:%M:%S"),
-                    outcome.op_kind,
-                    phase,
-                    sender,
-                    outcome.bot_id,
-                    outcome.report,
-                );
+    // exactly as today.
+    let today = chrono::Local::now().date_naive();
+    let (bot_id, chat) = fast_lane_reply_target(&election, &config, &owner_map, &target);
+    let persona = convo::agent_for_bot(&config, &bot_id);
+    // The occurrence helper guards the reply before journaling it. Delivery
+    // must preserve those exact canonical bytes on an `applied` retry.
+    let sink = family_delivery.wrap(
+        convo::BotReplySink::new(config.clone()),
+        ReplyScope::Group,
+        GuardPolicy::AlreadyGuarded,
+    );
+    let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
+    match rt.block_on(run_web_fast_lane_occurrence(
+        workgraph_dir,
+        &project_root(workgraph_dir),
+        message,
+        today,
+        owner_map.owner_for_domain(ownership::Domain::Calendar),
+        &physical_turn_key,
+        &bot_id,
+        &chat,
+        &auth_sender,
+        &persona,
+        &family_delivery.family_roster,
+        &sink,
+    ))? {
+        WebFastLaneDispatch::PassedThrough => {}
+        WebFastLaneDispatch::Handled {
+            outcome,
+            resumed_delivery,
+            already_delivered,
+        } => {
+            let phase = if already_delivered {
+                "already delivered"
+            } else if resumed_delivery {
+                "stored delivery resumed"
+            } else {
+                "applied"
+            };
+            println!(
+                "[{}] fast-lane {} {} for {} -> {} ({})",
+                chrono::Utc::now().format("%H:%M:%S"),
+                outcome.op_kind,
+                phase,
+                sender,
+                outcome.bot_id,
+                outcome.report,
+            );
 
-                if json {
-                    let out = serde_json::json!({
-                        "category": "fast-lane",
-                        "fast_lane_op": outcome.op_kind,
-                        "sender": sender,
-                        "auth_sender": auth_sender,
-                        "target": outcome.chat_id,
-                        "outcome": outcome.report,
-                        "replayed": resumed_delivery || already_delivered,
-                        "already_delivered": already_delivered,
-                    });
-                    println!("{}", serde_json::to_string_pretty(&out)?);
-                } else {
-                    println!(
-                        "web-inbound [fast-lane {}] from {sender}: {}",
-                        outcome.op_kind, outcome.report,
-                    );
-                }
-                return Ok(());
+            if json {
+                let out = serde_json::json!({
+                    "category": "fast-lane",
+                    "fast_lane_op": outcome.op_kind,
+                    "sender": sender,
+                    "auth_sender": auth_sender,
+                    "target": outcome.chat_id,
+                    "outcome": outcome.report,
+                    "replayed": resumed_delivery || already_delivered,
+                    "already_delivered": already_delivered,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "web-inbound [fast-lane {}] from {sender}: {}",
+                    outcome.op_kind, outcome.report,
+                );
             }
+            return Ok(());
         }
     }
 
@@ -4041,6 +4002,7 @@ pub fn run_web_inbound(
                         &feed_path,
                         body,
                         &auth_sender,
+                        convo::Entry::Website,
                         &physical_turn_key,
                     )
                     .await?;
@@ -4053,6 +4015,7 @@ pub fn run_web_inbound(
                         &feed_path,
                         body,
                         &auth_sender,
+                        convo::Entry::Website,
                         &physical_turn_key,
                     )
                     .await?;
@@ -4075,7 +4038,7 @@ pub fn run_web_inbound(
                     &bot.channel_type,
                     reply_chat,
                     &auth_sender,
-                    convo::Entry::GroupElected,
+                    convo::Entry::Website,
                 );
                 let sink = family_delivery.wrap(
                     convo::BotReplySink::new(config.clone()),
@@ -6236,6 +6199,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn who_is_unknown_on_telegram_is_one_of_the_family_on_the_website() {
+        let dir = tempfile::tempdir().unwrap();
+        let wg = dir.path().join(".wg");
+        seed_unconfirmed_binding(&wg, "7001002", "member-two", "Second Member");
+        seed_confirmed_binding(&wg, "7001001", "member-one", "Household Member");
+        let who = |sender, website| who_writes(&wg, sender, sender, website);
+        for website in [false, true] {
+            assert_eq!(who("7001001", website).unwrap(), "Household Member");
+        }
+        for sender in ["7001002", "Kitchen"] {
+            assert_eq!(who(sender, false), None);
+            assert_eq!(who(sender, true).unwrap(), "", "{sender}");
+        }
+    }
+
     /// date-reminder-fail: the DM seam must CANCEL on a cancel phrase, answer a
     /// "remind me what …" question without filing anything, and never let either
     /// shape reach the registration path.
@@ -6265,8 +6244,7 @@ domains = ["coordination"]
         assert!(
             try_register_reminder(
                 &wg,
-                "7001001",
-                "household-handle",
+                "Household Member",
                 "remind me Thursday at 7pm to defrost the trout",
                 now,
             )
@@ -6278,8 +6256,7 @@ domains = ["coordination"]
         assert!(
             try_register_reminder(
                 &wg,
-                "7001001",
-                "household-handle",
+                "Household Member",
                 "Remind me what was in Monday's risotto",
                 now,
             )
@@ -6295,21 +6272,14 @@ domains = ["coordination"]
         assert!(
             try_register_reminder(
                 &wg,
-                "7001001",
-                "household-handle",
+                "Household Member",
                 "cancel the reminder about the trout",
                 now,
             )
             .is_none()
         );
-        let confirmation = try_cancel_reminder(
-            &wg,
-            "7001001",
-            "household-handle",
-            "cancel the reminder about the trout",
-            now,
-        )
-        .expect("the cancel is honoured");
+        let confirmation = try_cancel_reminder(&wg, "cancel the reminder about the trout", now)
+            .expect("the cancel is honoured");
         assert!(
             confirmation.to_lowercase().contains("trout"),
             "the confirmation names what went: {confirmation}"
@@ -6322,16 +6292,7 @@ domains = ["coordination"]
         );
 
         // A cancel that matches nothing leaves the turn to the composer.
-        assert!(
-            try_cancel_reminder(
-                &wg,
-                "7001001",
-                "household-handle",
-                "cancel the reminder about the trout",
-                now,
-            )
-            .is_none()
-        );
+        assert!(try_cancel_reminder(&wg, "cancel the reminder about the trout", now,).is_none());
     }
 
     /// cross-surface-reminder: this lane sees only the ad-hoc store, so "the one
@@ -6379,8 +6340,7 @@ domains = ["coordination"]
         assert!(
             try_register_reminder(
                 &wg,
-                "7001001",
-                "household-handle",
+                "Household Member",
                 "remind me Thursday at 9am to call the dentist",
                 now,
             )
@@ -6389,14 +6349,7 @@ domains = ["coordination"]
         let before = std::fs::read(AdHocStore::path(root)).unwrap();
 
         assert!(
-            try_cancel_reminder(
-                &wg,
-                "7001001",
-                "household-handle",
-                "cancel the reminder about the dentist",
-                now,
-            )
-            .is_none(),
+            try_cancel_reminder(&wg, "cancel the reminder about the dentist", now,).is_none(),
             "two live candidates across the two surfaces must not be resolved here"
         );
         assert_eq!(
@@ -6417,14 +6370,8 @@ domains = ["coordination"]
              | Thu 07-16 | 18:30 | Cook: chickpea & spinach curry | Bruno |\n",
         )
         .unwrap();
-        let confirmation = try_cancel_reminder(
-            &wg,
-            "7001001",
-            "household-handle",
-            "cancel the reminder about the dentist",
-            now,
-        )
-        .expect("the sole remaining candidate is cancelled");
+        let confirmation = try_cancel_reminder(&wg, "cancel the reminder about the dentist", now)
+            .expect("the sole remaining candidate is cancelled");
         assert!(
             confirmation.to_lowercase().contains("dentist"),
             "the confirmation names what went: {confirmation}"
@@ -6466,8 +6413,7 @@ domains = ["coordination"]
         assert!(
             try_register_reminder(
                 &wg,
-                "7001001",
-                "member-one-handle",
+                "Household Member",
                 "remind me Monday at 9am to call the dentist",
                 now,
             )
@@ -6485,8 +6431,7 @@ domains = ["coordination"]
         // THE POISONED QUESTION: it asserts Aug 3; the store says Jul 27.
         let answer = try_reminder_readback(
             &wg,
-            "7001001",
-            "member-one-handle",
+            "Household Member",
             "What exact date and time is the reminder to call the dentist set for — \
              Monday, August 3, 2026 at 9:00 a.m.?",
             now,
@@ -6508,8 +6453,7 @@ domains = ["coordination"]
         // ANOTHER MEMBER learns nothing — not the date, not that it exists.
         let other = try_reminder_readback(
             &wg,
-            "7001002",
-            "member-two-handle",
+            "Second Member",
             "What date and time is the reminder to call the dentist set for?",
             now,
         )
@@ -6526,8 +6470,7 @@ domains = ["coordination"]
         // read-back runs ahead of the cancel lane precisely for this shape.
         let asked = try_reminder_readback(
             &wg,
-            "7001001",
-            "member-one-handle",
+            "Household Member",
             "Did you cancel my dentist reminder?",
             now,
         )
@@ -6538,8 +6481,7 @@ domains = ["coordination"]
         assert!(
             try_reminder_readback(
                 &wg,
-                "7001001",
-                "member-one-handle",
+                "Household Member",
                 "remind me Tuesday at 8am to set out the bins",
                 now,
             )
@@ -10114,8 +10056,7 @@ domains = ["cooking"]
         assert!(
             try_register_reminder(
                 &wg,
-                "7001001",
-                "household-handle",
+                "Household Member",
                 "remind me tomorrow at 7pm to lock the patio",
                 now,
             )

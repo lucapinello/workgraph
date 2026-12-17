@@ -27,7 +27,7 @@ class Trouble(HouseTest):
 
     def test_somebody_asks_while_nobody_is_signed_in(self):
         (self.dir / "refuses").touch()
-        (self.dir / "claude-says").write_text('"Not logged in · Please run /login"')
+        self.claude_will_say("Not logged in · Please run /login")
         self.start("telegram", "listen")
         self.telegram.writes(SAM, BEN, "Any idea for a quick dinner?")
         answer, note = self.until("both are told", lambda: self.telegram.to(SAM)[:2][1:] and self.telegram.to(SAM))
@@ -37,7 +37,7 @@ class Trouble(HouseTest):
         self.assertIn("not signed in", self.casa("keeper", "status").stdout)
 
         (self.dir / "refuses").unlink()
-        (self.dir / "claude-says").write_text('"Pasta with lemons."')
+        self.claude_will_say("Pasta with lemons.")
         self.telegram.writes(SAM, BEN, "And now?")
         self.until("the owner hears that it is over", lambda: len(self.telegram.to(SAM)) == 4)
         self.assertIn("Pasta", self.telegram.to(SAM)[2].text)

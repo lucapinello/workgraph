@@ -1,6 +1,5 @@
 """What somebody hears who writes to a helper."""
 import datetime
-import json
 import time
 
 from house import ADA, BEN, GROUP, SAM, HouseTest
@@ -11,9 +10,6 @@ class Chat(HouseTest):
         super().setUp()
         self.plan(datetime.datetime.now() - datetime.timedelta(days=7), "Trip to Rome")
         self.open_the_house("listen")
-
-    def claude_will_say(self, text):
-        (self.dir / "claude-says").write_text(json.dumps(text))
 
     def test_a_week_without_a_plan(self):
         self.claude_will_say("Nobody has made a plan for this week yet.")

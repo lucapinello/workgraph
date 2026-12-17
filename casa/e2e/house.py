@@ -198,13 +198,17 @@ class HouseTest(unittest.TestCase):
     def casa(self, *args, **env):
         return run([CASA_WG, "--dir", self.root / ".wg", *args], {**self.env, **env}, self.root)
 
-    def asks_on_the_website(self, text, *how):
+    def asks_on_the_website(self, text, *how, who="Sam"):
         """Sam writes into the family's chat there, and the gateway hands it over like this."""
         turn = f"web-turn-{uuid.uuid4()}"
-        said = ("--sender", "Sam", "--message", text, "--default-owner", "ada", *how)
+        said = ("--sender", who, "--message", text, "--default-owner", "ada", *how)
         done = self.casa("telegram", "web-inbound", *said, WG_TURN_ID=turn)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
+
+    def claude_will_say(self, text):
+        """What it answers in a chat from now on."""
+        (self.dir / "claude-says").write_text(json.dumps(text))
 
     def wg(self, *args):
         return run([WG, *args], self.env, self.root)
