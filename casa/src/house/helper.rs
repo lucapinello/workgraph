@@ -112,7 +112,12 @@ fn once(house: &House, claude: &[String], extra: &[&str], prompt: &str) -> Resul
     let (program, args) = claude
         .split_first()
         .context("no helper program was given")?;
-    let mut child = Command::new(program)
+    // WG only says "claude", see `engine::launcher`.
+    let program = match program.as_str() {
+        "claude" => super::claude::program(),
+        another => another.into(),
+    };
+    let mut child = Command::new(&program)
         .args(args)
         .args(extra)
         .current_dir(&house.root)
@@ -120,7 +125,7 @@ fn once(house: &House, claude: &[String], extra: &[&str], prompt: &str) -> Resul
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .with_context(|| format!("could not start {program}"))?;
+        .with_context(|| format!("could not start {}", program.display()))?;
 
     // Fed from a thread: a long task and a long answer must not wait for each other.
     let mut stdin = child.stdin.take().context("helper has no input")?;

@@ -1,7 +1,7 @@
 """What a family can choose around the helpers: the model they think with, and the clock."""
 import json
 
-from house import HouseTest
+from house import HERE, HouseTest
 
 AT_HOME = """
 [models.default]
@@ -70,6 +70,18 @@ class Surroundings(HouseTest):
         (self.dir / "claude-says").write_text('"Why did the egg hide?"')
         said = self.casa("claude", "--print", "--output-format", "json", "--model", "haiku")
         self.assertEqual(json.loads(said.stdout)["result"], "Why did the egg hide?")
+
+    def test_the_claude_program_that_the_house_was_given(self):
+        # Another one is on the PATH all the same.
+        given = self.dir / "which-they-chose"
+        given.write_text(f'#!/bin/sh\necho "$1" >> "$E2E/given"\nexec "{HERE}/claude" "$@"\n')
+        given.chmod(0o755)
+        self.env["CASA_CLAUDE_BIN"] = str(given)
+        self.assertIn("Claude works", self.casa("try-model").stdout)
+        self.casa("claude", "--version")
+        self.open_the_house()
+        self.until_done(self.add("Say hello"))
+        self.assertEqual((self.dir / "given").read_text().split(), ["--print", "--version", "--print"])
 
     def test_whether_a_model_can_work(self):
         self.assertIn("Claude works", self.casa("try-model").stdout)

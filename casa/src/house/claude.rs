@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
@@ -95,9 +95,17 @@ impl fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The Claude program: the one that this house was given or, without one, the first on the PATH.
+pub fn program() -> PathBuf {
+    let given = std::env::var_os("CASA_CLAUDE_BIN").map(PathBuf::from);
+    given
+        .filter(|program| program.is_file())
+        .unwrap_or_else(|| "claude".into())
+}
+
 /// Ask for one answer and wait for it. A failure that Claude itself reports is a [`Refused`].
 pub fn ask(model: &str, prompt: &str, limit: std::time::Duration) -> Result<String> {
-    let mut claude = Command::new("claude");
+    let mut claude = Command::new(program());
     // It would go on for minutes, and somebody is waiting to hear what is wrong.
     claude.env("CLAUDE_CODE_MAX_RETRIES", "2");
     claude.args(["--print", "--output-format", "json"]).args([

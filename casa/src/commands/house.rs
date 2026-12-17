@@ -13,7 +13,7 @@ use crate::graph::{TaskChoice, choice_tag};
 use crate::house::claude::Reach;
 use crate::house::jobs::{self, Jobs};
 use crate::house::tasks::{self, NewTask};
-use crate::house::{House, brain, engine, helper, keeper, people};
+use crate::house::{House, brain, claude, engine, helper, keeper, people};
 
 pub fn run(wg_dir: &Path, command: Commands, as_json: bool) -> Result<()> {
     let house = House::new(wg_dir)?;
@@ -97,7 +97,7 @@ pub fn run(wg_dir: &Path, command: Commands, as_json: bool) -> Result<()> {
         Commands::Helper { claude } => std::process::exit(helper::run(&house, &claude)?),
         Commands::Claude { arguments } => {
             brain(&house.wg)?;
-            return Err(Command::new("claude").args(arguments).exec())
+            return Err(Command::new(claude::program()).args(arguments).exec())
                 .context("could not start claude");
         }
         Commands::TryModel => {
