@@ -1,6 +1,6 @@
 # The engine that Casa houses download, for the four kinds of computer we support: each archive is
-# made on its own kind (casa/release.sh) and all four come from one commit. Started by hand only, and
-# it publishes nothing unless asked to.
+# made on its own kind (casa/release.sh), a made-up house has to live on it, and all four come from one
+# commit. Started by hand only, and it publishes nothing unless asked to.
 name: casa-engine
 on:
   workflow_dispatch:
@@ -29,6 +29,11 @@ jobs:
       - run: cargo test --locked
         working-directory: casa
       - run: casa/release.sh ${{ matrix.target }} dist
+      - name: A whole made-up house on what was just built
+        run: |
+          tar -xzf dist/casa-engine-*.tar.gz -C "$RUNNER_TEMP" --strip-components 1
+          export PATH="$RUNNER_TEMP:$PATH" CASA_WG_BIN="$RUNNER_TEMP/casa-wg"
+          python3 -m unittest discover casa/e2e -v
       - uses: actions/upload-artifact@v5
         with:
           name: ${{ matrix.target }}
