@@ -10,7 +10,9 @@ use crate::casa::reply_delivery::{
 };
 use crate::commands::telegram::load_telegram_config;
 use crate::commands::telegram::project_root;
-use crate::house::{House, again};
+use crate::graph::Task;
+use crate::house::{House, again, people, tasks};
+use crate::notify::casa_feed::PersonaCatalog;
 use crate::notify::lifecycle::{LifecycleEvent, LifecycleFire};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -166,22 +168,12 @@ pub(crate) fn lifecycle_result_rearms(
     fires.map(rearm_entry).collect()
 }
 
-/// The persona name(s) doing a task's work, for the "on it" line: the task's
-/// assignee display name when it reads like a plain roster name (not an agent
-/// content-hash), else the origin persona so the line still names a voice.
-pub(crate) fn lifecycle_workers(task: &crate::graph::Task) -> Vec<String> {
-    // The SAME family-voice gate the composer enforces (morning-taco-bugs): a
-    // raw worker id ("agent-2972"), task id, or content hash is not a speakable
-    // name, so the "on it" line falls back to the owning persona instead of
-    // leaking "Agent-2972 is on it 🍳" into the family group.
-    if let Some(a) = task
-        .assigned
-        .as_deref()
-        .filter(|a| crate::notify::lifecycle::is_family_safe_name(a))
-    {
-        return vec![a.to_string()];
-    }
-    Vec::new()
+/// Whose work it is, by the name the family knows. Often that is not the helper they asked.
+fn lifecycle_workers(house: &House, personas: &PersonaCatalog, task: &Task) -> Vec<String> {
+    let helper = task.agent.as_deref();
+    let helper = helper.and_then(|id| people::somebody(house, id).ok());
+    let name = helper.and_then(|helper| Some(personas.identity(&helper.name)?.0));
+    name.into_iter().collect()
 }
 
 /// The lifecycle report-back's delivery line. The event slug and task id are
@@ -429,7 +421,9 @@ pub fn run_lifecycle(
     } else {
         worksgood::WorkGraph::new()
     };
-    let given_up = House::new(workgraph_dir).and_then(|house| again::given_up(&house))?;
+    let house = House::new(workgraph_dir)?;
+    let given_up = again::given_up(&house)?;
+    let personas = PersonaCatalog::load(&root).unwrap_or_default();
     let mut inputs: Vec<LifecycleInput> = Vec::new();
     for task in graph.tasks() {
         if let Some(want) = task_id {
@@ -437,13 +431,12 @@ pub fn run_lifecycle(
                 continue;
             }
         }
-        // Workers doing the work, for the "Nora and Bruno are on it" line: the
-        // assignee display name when it reads as a name, else the origin persona.
-        let workers = lifecycle_workers(task);
+        let Some(origin) = tasks::asked_in(&graph, task) else {
+            continue;
+        };
+        let workers = lifecycle_workers(&house, &personas, task);
         let event = lifecycle::event_for_request(task, &graph, &given_up);
-        if let Some(input) = LifecycleInput::from_task(task, event, workers) {
-            inputs.push(input);
-        }
+        inputs.extend(LifecycleInput::from_task(task, origin, event, workers));
     }
 
     let log_path = FiredLog::path(&root);

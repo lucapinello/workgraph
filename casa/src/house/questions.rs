@@ -43,6 +43,11 @@ pub fn waits_for_person(task: &Task) -> bool {
     on.iter().any(|c| matches!(c, WaitCondition::HumanInput))
 }
 
+/// Whether the task is a question to a person, answered or not.
+pub fn is_one(task: &Task) -> bool {
+    since(task).is_some()
+}
+
 /// When WG started to wait for the person. `None` if this was never a question.
 fn since(task: &Task) -> Option<&str> {
     let parked = task

@@ -3770,6 +3770,39 @@ const PLACEMENT_PROPOSAL_WORDS: &[&str] = &[
     "would",
 ];
 
+/// Shopping and getting ready for a dish happen on another day than eating it: "pick up
+/// mozzarella for the pizza today" does not move the pizza to today.
+const ERRAND_PHRASES: &[&str] = &["pick up", "picking up"];
+const ERRAND_WORDS: &[&str] = &[
+    "buy",
+    "get",
+    "grab",
+    "skip",
+    "shop",
+    "shopping",
+    "store",
+    "supermarket",
+    "market",
+    "list",
+    "ingredients",
+    "freezer",
+    "fridge",
+    "defrost",
+    "thaw",
+    "soak",
+    "marinate",
+    "prep",
+    "dough",
+];
+
+/// A word of the dish's own name doesn't count, as in "clear-the-fridge frittata".
+fn is_errand(sentence: &str, dish: &str) -> bool {
+    let name = normalize(dish);
+    let mut words = ERRAND_WORDS.iter().filter(|w| !norm_has_word(&name, w));
+    words.any(|w| norm_has_word(sentence, w))
+        || ERRAND_PHRASES.iter().any(|cue| sentence.contains(cue))
+}
+
 /// A misplaced-placement claim: the dish, where the plan REALLY puts it, what the
 /// draft claimed instead, and the byte span of the offending sentence in the draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3987,7 +4020,7 @@ pub fn misplaced_week_claims(draft: &str, wc: &WeekContext) -> Vec<MisplacedWeek
             continue;
         }
         let (true_day, dish, true_slot) = *named[0];
-        if mentions_leftovers(&sentence.norm) {
+        if mentions_leftovers(&sentence.norm) || is_errand(&sentence.norm, dish) {
             continue;
         }
         let days = claimed_days_in(&sentence.norm, wc);
@@ -6714,6 +6747,26 @@ label = "Fallback Member"
         assert_eq!(
             fixed,
             format!("Roast them.\n\nSaturday's dinner is {dish}.\n\nOr mash them.")
+        );
+    }
+
+    #[test]
+    fn shopping_and_getting_ready_for_a_dish_does_not_move_it() {
+        let mut wc = parse_week_context(&c004_week_context());
+        let dish = "Quick homemade pizza after the concert".to_string();
+        wc.by_day.insert("saturday".to_string(), dish);
+        let is_fine = |reply| assert_eq!(misplaced_week_claims(reply, &wc), vec![], "{reply}");
+        is_fine(
+            "At today's stop after pickup, skip the pizza things and get about 150 g beef mince, \
+             3 taco shells or small tortillas, a little lettuce, a tomato, a bit of cheddar and a \
+             small jar of salsa.",
+        );
+        is_fine("Pick up a ball of mozzarella for the pizza today.");
+        is_fine("The mozzarella for the pizza is on today's list.");
+        is_fine("Make the pizza dough tonight, it likes a night in the fridge.");
+        assert_eq!(
+            misplaced_week_claims("Tonight's dinner is the pizza.", &wc).len(),
+            1
         );
     }
 

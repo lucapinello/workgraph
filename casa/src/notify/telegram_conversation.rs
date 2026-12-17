@@ -42,7 +42,7 @@
 //!   send channel.
 
 use crate::graph::HouseholdTask;
-use crate::house::{House, again, claude, questions};
+use crate::house::{House, again, claude, questions, tasks, website};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1689,7 +1689,8 @@ pub async fn send_canonical_reply_once(
     )
 }
 
-/// The "message" of an answer that goes to nobody's Telegram, because the family has no group there.
+/// The "message" of an answer that is on the website: the family has no group on Telegram, or it belongs
+/// into a chat there.
 const ON_THE_WEBSITE: &str = "website";
 
 /// Production sink: resolves `bot_id` against the config and sends via that
@@ -1744,6 +1745,10 @@ fn resolve_reply_bot<'a>(
 impl ReplySink for BotReplySink {
     async fn send(&self, bot_id: &str, chat_id: &str, text: &str) -> Result<Option<String>> {
         if chat_id.is_empty() {
+            return Ok(Some(ON_THE_WEBSITE.to_string()));
+        }
+        if website::is_chat(chat_id) {
+            website::say(chat_id, text).await?;
             return Ok(Some(ON_THE_WEBSITE.to_string()));
         }
         let bots = self.config.all_bots();
@@ -2095,9 +2100,11 @@ fn build_compose_prompt_at(
         "If the message is asking the family to actually DO something (change the week, \
          plan a meal, run an errand, book something), reply warmly that you're on it, then \
          on a FINAL separate line emit exactly one machine directive of the form \
-         `TASK_CREATE: <short imperative describing the work>`. It is stripped before the \
-         human sees your reply, so never mention it. Do NOT emit it for small talk, \
-         questions, or things you can answer directly.\n\n",
+         `TASK_CREATE: <short imperative describing the work>`. Whoever does it reads only \
+         that line, so put all of it there. If they decide on something other than what is \
+         planned, such as another dinner, begin with changing the plan. The line is stripped \
+         before the human sees your reply, so never mention it. Do NOT emit it for small \
+         talk, questions, or things you can answer directly.\n\n",
     );
     if let Ok(house) = House::new(workgraph_dir) {
         prompt.push_str(&questions::instructions(&questions::open(&house, writer)));
@@ -2722,7 +2729,7 @@ fn answer_status_from_graph(workgraph_dir: &Path, requester: &str) -> Option<Str
     let states: Vec<lifecycle::TaskState> = graph
         .tasks()
         .filter(|t| {
-            t.family_origin()
+            tasks::asked_in(&graph, t)
                 .map(|o| o.requester.eq_ignore_ascii_case(requester))
                 .unwrap_or(false)
         })
@@ -3532,7 +3539,10 @@ async fn finalize_composed_reply(
     // and only when the env carries a table — unset → no-op. MUST live here in the
     // ENGINE process: engine-composed replies write through the scoped family-reply sink
     // here, so the gateway's own never-claim-empty guard never sees them.
-    if let Some(raw) = week_context {
+    //
+    // Not when this turn has handed work on: then the family has just decided something, and
+    // the reply speaks of the week as it will be, not as the plan still has it.
+    if let Some(raw) = week_context.filter(|_| created.is_none()) {
         let wc = grounding::parse_week_context(&raw);
         let false_empty = grounding::false_empty_week_claims(&reply_text, &wc);
         if !false_empty.is_empty() {
@@ -8877,6 +8887,21 @@ domains = ["calendar", "coordination", "shopping"]
         // The scratch dir must outlive the caller's outbox assertions, so it is handed
         // back rather than dropped here (a dropped TempDir deletes the session).
         (delivered, dir, uuid)
+    }
+
+    /// Who has just changed the plan is not told how it was before.
+    #[tokio::test]
+    async fn a_reply_that_hands_on_a_change_of_the_plan_is_not_checked_against_it() {
+        let says = "Pizza goes to Sunday. Friday is the salmon, all set.";
+        let week = Some(pending_week_block());
+        let changes = format!("{says}\nTASK_CREATE: change the plan, pizza on Sunday");
+        let asks = "salmon on Friday is fine, and pizza on Sunday please";
+        let (heard, _dir, _) = delivered_with_pending_week("req-1", asks, &changes, week).await;
+        assert_eq!(heard, says);
+        let asks = "what's for dinner on Sunday?";
+        let (heard, _dir, _) = delivered_with_pending_week("req-2", asks, says, week).await;
+        assert!(heard.starts_with("Saturday's dinner is"), "{heard}");
+        assert!(heard.contains("still needs your OK"), "{heard}");
     }
 
     /// PENDING-DINNER GUARD ON THE REAL DELIVERY PATH (task engine-twin-grounding,

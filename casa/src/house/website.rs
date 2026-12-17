@@ -1,6 +1,10 @@
-//! The website of this house, as its engine uses it: to sign somebody in, and for the shopping list.
+//! The website of this house, as its engine uses it: to sign somebody in, for the shopping list, and to
+//! say something in a chat there.
 
-use reqwest::RequestBuilder;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use reqwest::{Client, RequestBuilder};
 
 const SECRET_HEADER: &str = "x-casa-auth-secret";
 const SECRET_FILE: &str = ".casa/auth-confirm.secret";
@@ -25,6 +29,23 @@ pub fn signed(request: RequestBuilder) -> RequestBuilder {
         Some(secret) => request.header(SECRET_HEADER, secret),
         None => request,
     }
+}
+
+/// Whether this is a chat with one helper on the website. It goes by the names of the two in it, like
+/// `sam__ada`; on Telegram every chat is a number.
+pub fn is_chat(id: &str) -> bool {
+    id.contains("__")
+}
+
+/// Say something in such a chat, as the helper in it.
+pub async fn say(chat: &str, text: &str) -> Result<()> {
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let said = serde_json::json!({ "thread": chat, "text": text });
+    let request = client.post(format!("{}/thread/note", url())).json(&said);
+    let answer = signed(request).send().await;
+    let status = answer.context("the website did not answer")?.status();
+    ensure!(status.is_success(), "the website did not take it: {status}");
+    Ok(())
 }
 
 fn secret() -> Option<String> {

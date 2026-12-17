@@ -17,6 +17,10 @@ const PERSONA: &str = "casa:persona=";
 const BOT: &str = "casa:bot=";
 const CHOICE: &str = "casa:choice=";
 
+/// The tag of a task that is a chat itself: somebody wrote to one of the helpers on the website, and the
+/// answer is all the work there is.
+const CHAT_TURN: &str = "casa-chat";
+
 /// Change the task list while nobody else can.
 ///
 /// Loading, changing and saving as three steps would undo whatever WG's own service did in
@@ -50,6 +54,9 @@ pub enum OriginChannel {
     TelegramGroup,
     /// The kiosk / web chat pane (`/conversation/send`).
     Web,
+    /// A chat with one helper on the website (`/thread/send`). The chat id is the website's own.
+    #[serde(rename = "web-1:1")]
+    WebDirect,
 }
 
 impl OriginChannel {
@@ -59,13 +66,19 @@ impl OriginChannel {
             OriginChannel::TelegramDirect => "telegram-1:1",
             OriginChannel::TelegramGroup => "telegram-group",
             OriginChannel::Web => "web",
+            OriginChannel::WebDirect => "web-1:1",
         }
     }
 
+    /// Whether only that person can read along.
+    pub fn is_private(self) -> bool {
+        matches!(self, Self::TelegramDirect | Self::WebDirect)
+    }
+
     fn from_label(label: &str) -> Option<Self> {
-        [Self::TelegramDirect, Self::TelegramGroup, Self::Web]
-            .into_iter()
-            .find(|c| c.label() == label)
+        use OriginChannel::*;
+        let mut all = [TelegramDirect, TelegramGroup, Web, WebDirect].into_iter();
+        all.find(|c| c.label() == label)
     }
 }
 
@@ -168,6 +181,7 @@ pub fn slugify_choice_key(label: &str) -> String {
 pub trait HouseholdTask: Sized {
     fn family_origin(&self) -> Option<TaskOrigin>;
     fn set_family_origin(&mut self, origin: &TaskOrigin);
+    fn is_chat_turn(&self) -> bool;
     fn choices(&self) -> Vec<TaskChoice>;
     fn set_choices(&mut self, choices: &[TaskChoice]);
 
@@ -206,6 +220,10 @@ impl HouseholdTask for Task {
         if let Some(bot) = &origin.bot_id {
             self.tags.push(format!("{BOT}{bot}"));
         }
+    }
+
+    fn is_chat_turn(&self) -> bool {
+        self.tags.iter().any(|t| t == CHAT_TURN)
     }
 
     fn choices(&self) -> Vec<TaskChoice> {

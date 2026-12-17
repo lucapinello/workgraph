@@ -12,6 +12,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use worksgood::graph::{CompletionContract, CompletionDisposition, Status, Task, WorkGraph};
 
 use super::{House, lock, people, questions, read_state, update_state};
+use crate::graph::{HouseholdTask, TaskOrigin};
 
 #[derive(Debug, Default, Clone)]
 pub struct NewTask {
@@ -163,6 +164,18 @@ pub fn left_by(task: &Task) -> Option<&str> {
     let tagged = task.tags.iter().find_map(|t| t.strip_prefix(FROM));
     let wgs_own = task.id.starts_with('.');
     tagged.or_else(|| task.origin.parent_task.as_deref().filter(|_| !wgs_own))
+}
+
+/// The chat a task was asked for in. A chat on the website is a task as well: that one is its own answer,
+/// but what its helper left behind was asked for there.
+pub fn asked_in(graph: &WorkGraph, task: &Task) -> Option<TaskOrigin> {
+    if task.is_chat_turn() || questions::is_one(task) {
+        return None;
+    }
+    task.family_origin().or_else(|| {
+        let from = graph.get_task(left_by(task)?)?;
+        from.family_origin().filter(|_| from.is_chat_turn())
+    })
 }
 
 /// Put a task in somebody's name.

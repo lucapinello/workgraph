@@ -10,7 +10,8 @@ class Website:
     def __init__(self, root):
         self.crossed_off = {"Lemons": False, "Milk": True}  # each thing on the list
         self.hears = ""  # what it makes of a voice message
-        self.refuses = False  # any change of the list
+        self.refuses = False  # whatever one wants of it
+        self.notes = []  # what the helpers said in somebody's chat with one of them
         self._changes = 0
         (root / ".casa").mkdir(exist_ok=True)
         (root / ".casa/auth-confirm.secret").write_text("only this house knows")
@@ -44,6 +45,11 @@ class Website:
     def _answer(self, path, body):
         if path == "/conversation/transcribe":
             return 200, {"ok": True, "text": self.hears}
+        if path == "/thread/note":
+            if self.refuses:
+                return 503, {"ok": False}
+            self.notes.append(json.loads(body))
+            return 200, {"ok": True}
         if path != "/shopping.json":
             change = json.loads(body)
             if self.refuses or change["weekToken"] != self._changes:

@@ -3,6 +3,7 @@ import datetime
 import time
 
 from house import ADA, BEN, GROUP, SAM, HouseTest
+from website import Website
 
 
 class Chat(HouseTest):
@@ -84,3 +85,27 @@ class Chat(HouseTest):
         self.telegram.taps(question, "Yes, six")
         self.until_done(asking, order)
         self.until("it is done", lambda: self.newest() == "Done! Find a cake for Saturday ✅")
+
+
+class ChatOnTheWebsite(HouseTest):
+    def test_whoever_asks_there_hears_there_how_it_went(self):
+        website = Website(self.root)
+        self.addCleanup(website.close)
+        self.env["CASA_GATEWAY_URL"] = website.url
+        website.refuses = True
+        self.open_the_house("listen")
+        (self.dir / "takes").write_text("45")
+        # The website makes a task of what Sam writes to Ada. The answer is its own matter.
+        chat = {"channel": "web-1:1", "chat": "sam__ada", "requester": "Sam", "persona": "ada"}
+        tags = [f"--tag=casa:{what}={value}" for what, value in chat.items()]
+        tacos = 'RUN: casa-wg add "Change Friday to tacos" --id tacos --assign Ben'
+        chat = self.add("tacos instead?", "--assign", "Ada", "--tag=casa-chat", *tags, "-d", tacos)
+        self.until("Ben is at it", lambda: self.status("tacos") == "in-progress")
+        self.a_round_later()
+        website.refuses = False
+        self.until_done(chat, "tacos", seconds=120)
+        said = lambda: [(note["thread"], note["text"]) for note in website.notes]
+        started, done = "Ben is on it 🍳", "Done! Change Friday to tacos ✅"
+        self.until("it is done", lambda: ("sam__ada", done) in said())
+        self.assertEqual(said(), [("sam__ada", started), ("sam__ada", done)])
+        self.assertEqual(self.telegram.to(SAM) + self.telegram.to(GROUP), [])

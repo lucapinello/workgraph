@@ -41,7 +41,6 @@
 //!   asks can't flood the chat. [`lifecycle_tick`] wires exactly-once firing (a
 //!   [`FiredLog`], keyed on `(task, event)`) to that pacing.
 
-use crate::graph::HouseholdTask;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
@@ -810,7 +809,7 @@ pub fn pending_fires(
 ) -> Vec<PendingFire> {
     let mut out = Vec::new();
     for task in graph.tasks() {
-        let Some(origin) = task.family_origin() else {
+        let Some(origin) = tasks::asked_in(graph, task) else {
             continue; // not conversational — nothing to report back
         };
         if origin.requester.trim().is_empty() {
@@ -869,16 +868,16 @@ pub struct LifecycleInput {
 }
 
 impl LifecycleInput {
-    /// Build the input for a task, or `None` when it is not origin-stamped or
-    /// owes no notification yet (`event`, from [`event_for_request`]). `workers` is
-    /// the persona name(s) doing the work (resolved by the caller from the task's
-    /// assignee, falling back to the origin persona).
+    /// Build the input for a task that was asked for in the chat `origin` (from
+    /// [`tasks::asked_in`]), or `None` when it owes no notification yet (`event`, from
+    /// [`event_for_request`]). `workers` are the helpers doing the work; without one it
+    /// is the helper of that chat.
     pub fn from_task(
         task: &Task,
+        origin: TaskOrigin,
         event: Option<LifecycleEvent>,
         workers: Vec<String>,
     ) -> Option<Self> {
-        let origin = task.family_origin()?;
         let event = event?;
         Some(Self {
             task_id: task.id.clone(),
@@ -1011,7 +1010,7 @@ pub fn dry_run_line(fire: &LifecycleFire) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::{LogEntry, Node, OriginChannel, WaitCondition, WaitSpec};
+    use crate::graph::{HouseholdTask, LogEntry, Node, OriginChannel, WaitCondition, WaitSpec};
 
     fn origin() -> TaskOrigin {
         TaskOrigin::new(
@@ -1072,7 +1071,8 @@ mod tests {
     }
 
     fn input_for(task: &Task, given_up: bool, workers: Vec<String>) -> Option<LifecycleInput> {
-        LifecycleInput::from_task(task, event_for_task(task, given_up), workers)
+        let event = event_for_task(task, given_up);
+        LifecycleInput::from_task(task, task.family_origin()?, event, workers)
     }
 
     fn state_of(task: &Task, given_up: bool) -> TaskState {
@@ -1157,6 +1157,33 @@ mod tests {
         let broke_off = the_carbonara(done, Status::Failed);
         assert_eq!(event(&broke_off, &[]), Some(Started), "it gets another try");
         assert_eq!(event(&broke_off, &["onto-the-list"]), Some(Failed));
+    }
+
+    #[test]
+    fn what_a_helper_leaves_behind_in_a_chat_on_the_website_was_asked_for_there() {
+        let sams = TaskOrigin::new(OriginChannel::WebDirect, "sam__otto", "Sam", "otto", None);
+        let mut chat = task_with("chat", Status::Done).with_family_origin(&sams);
+        chat.tags.push("casa-chat".into());
+        let left = |id: &str, by: &str| Task {
+            id: id.into(),
+            tags: vec![format!("{}{by}", tasks::FROM)],
+            ..Default::default()
+        };
+        let tacos = left("tacos", "chat");
+        let mut question = left("which-salsa", "chat");
+        question.log = vec![LogEntry {
+            timestamp: "2026-12-17T12:00:00Z".into(),
+            actor: None,
+            user: None,
+            message: "Agent parked: awaiting human input".into(),
+        }];
+        let shopping = left("shopping", "tacos");
+        let house = house_with(&[&chat, &tacos, &question, &shopping]);
+        let asked_in = |task| tasks::asked_in(&house, task);
+        assert_eq!(asked_in(&tacos), Some(sams));
+        assert_eq!(asked_in(&chat), None, "they have read the answer");
+        assert_eq!(asked_in(&question), None, "that goes to somebody else");
+        assert_eq!(asked_in(&shopping), None, "it is part of the tacos");
     }
 
     #[test]

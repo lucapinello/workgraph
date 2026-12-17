@@ -34,7 +34,8 @@ use anyhow::{Context, Result, bail};
 
 use super::telegram::{TelegramBotConfig, TelegramConfig};
 use super::telegram_conversation::canonical_agent_id;
-use crate::graph::{HouseholdTask, OriginChannel, Status, TaskOrigin, WorkGraph};
+use crate::graph::{HouseholdTask, Status, WorkGraph};
+use crate::house::tasks;
 
 /// One public persona record from the ordered project-local `[[agent]]` list.
 ///
@@ -372,9 +373,8 @@ pub fn agent_task_lines(graph: &WorkGraph, member: &StandupMember) -> (Vec<Strin
     let mut in_progress = Vec::new();
     let mut open = Vec::new();
     for task in graph.tasks() {
-        let alone = |o: TaskOrigin| o.channel == OriginChannel::TelegramDirect;
-        let private =
-            task.family_origin().is_some_and(alone) || task.tags.iter().any(|t| t == "casa-chat");
+        let asked_in = tasks::asked_in(graph, task);
+        let private = task.is_chat_turn() || asked_in.is_some_and(|o| o.channel.is_private());
         if private || member.helper.is_none() || task.agent != member.helper {
             continue;
         }
@@ -594,7 +594,9 @@ mod tests {
             &helper,
             &["casa:channel=telegram-1:1", "casa:chat=1"],
         );
-        add("answer", &helper, &["casa-chat"]);
+        let alone = ["casa:channel=web-1:1", "casa:chat=sam__ada", "casa-chat"];
+        add("answer", &helper, &alone);
+        add("surprise", &helper, &["casa:from=answer"]);
         add("ladder", &"b".repeat(64), &[]);
         let mut member = fixture_roster().remove(0);
         assert_eq!(agent_task_lines(&graph, &member), (vec![], vec![]));
