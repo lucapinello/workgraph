@@ -37,6 +37,7 @@ pub fn run(wg_dir: &Path, command: Commands, as_json: bool) -> Result<()> {
             }
             tag.extend(choices.iter().map(choice_tag));
             let from = std::env::var("WG_TASK_ID").ok();
+            let whose = assign.or_else(|| tasks::helper_for(&house, from.as_deref()));
             tag.extend(from.map(|task| format!("{}{task}", tasks::FROM)));
             let task = NewTask {
                 title,
@@ -44,7 +45,7 @@ pub fn run(wg_dir: &Path, command: Commands, as_json: bool) -> Result<()> {
                 details,
                 after,
                 tags: tag,
-                whose: assign,
+                whose,
                 model,
                 timeout,
                 ..NewTask::default()

@@ -2760,6 +2760,8 @@ fn create_origin_task(
                 origin.channel.label(),
             )),
             status: Status::Open,
+            // Whoever does it does it as the helper who promised it, with what they know.
+            agent: canonical_agent_id(workgraph_dir, &origin.persona),
             // Not a code change, so it must not wait for one (see `house::tasks`).
             completion_contract: CompletionContract::Report,
             created_at: Some(now.clone()),

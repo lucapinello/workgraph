@@ -32,6 +32,19 @@ class Helpers(HouseTest):
         self.assertIn("Ada looks after the coordination of this family.", told)
         self.assertIn("Thursday is always the long day.", told)
 
+    def test_they_can_say_what_they_are_doing(self):
+        (self.dir / "takes").write_text("20")
+        self.add("Look for the spare key", "--assign", "Ben")
+        busy = lambda: self.casa("telegram", "standup", "--dry-run").stdout
+        self.until("Ben says it", lambda: "right in the middle of look for the spare key" in busy())
+
+    def test_work_for_nobody_in_particular(self):
+        by_hand = self.add("Look for the spare key")
+        self.add("Plan the birthday", "--id", "party", "--assign", "Ben", "-d", 'RUN: casa-wg add "Buy balloons" --id own')
+        self.until_done(by_hand, "party", "own")
+        whose = {task: self.task(task)["agent"] for task in (by_hand, "own")}
+        self.assertEqual(whose, {by_hand: self.helper("ada"), "own": self.helper("ben")})
+
     def test_handing_on_to_a_person_and_to_another_helper(self):
         cake = 'casa-wg add "Order the cake" --id cake --assign Sam --confirm'
         # Not how they are asked to do it, but how they know it from elsewhere.
@@ -39,6 +52,7 @@ class Helpers(HouseTest):
         self.add("Plan the birthday", "-d", f"RUN: {cake}\nRUN: {balloons}")
         self.until_done("balloons", seconds=120)
         self.assertEqual(len(self.told("balloons")), 1, "it was started once")
+        self.assertEqual(self.task("balloons")["agent"], self.helper("ada"), "Ada looks after the house")
         self.until("Sam is asked", lambda: "Order the cake" in str(self.telegram.to(SAM)))
 
     def test_how_claude_is_started(self):

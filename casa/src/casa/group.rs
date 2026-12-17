@@ -146,7 +146,7 @@ pub async fn run_group_collective(
         // Fallback: no bound session (or unconfirmed sender) — an honest,
         // task-grounded in-voice line rather than silence.
         let (in_progress, open) = match &graph {
-            Some(g) => standup::agent_task_lines(g, member.agent_id()),
+            Some(g) => standup::agent_task_lines(g, member),
             None => (Vec::new(), Vec::new()),
         };
         let post = standup::render_conversational(member, &in_progress, &open);

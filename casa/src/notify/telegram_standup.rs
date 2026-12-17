@@ -33,7 +33,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use super::telegram::{TelegramBotConfig, TelegramConfig};
-use crate::graph::{Status, WorkGraph};
+use super::telegram_conversation::canonical_agent_id;
+use crate::graph::{HouseholdTask, OriginChannel, Status, TaskOrigin, WorkGraph};
 
 /// One public persona record from the ordered project-local `[[agent]]` list.
 ///
@@ -128,12 +129,13 @@ pub struct StandupMember {
     pub display_name: String,
     /// A single leading emoji for the post header, e.g. `"🥗"`.
     pub emoji: String,
+    /// What the tasks of this helper carry as their `agent`.
+    pub helper: Option<String>,
 }
 
 impl StandupMember {
-    /// The graph agent id whose tasks ground this persona's report. Uses the
-    /// bot's explicit `agent_id` binding when set, otherwise falls back to the
-    /// project-local household persona id.
+    /// Which helper this is. Uses the bot's explicit `agent_id` binding when set,
+    /// otherwise falls back to the project-local household persona id.
     pub fn agent_id(&self) -> &str {
         self.bot.agent_id.as_deref().unwrap_or(&self.persona_id)
     }
@@ -197,6 +199,7 @@ pub fn plan_roster(
             },
             display_name: persona.display_name.clone(),
             emoji: persona.emoji.clone(),
+            helper: None,
         }]);
     }
 
@@ -222,6 +225,7 @@ pub fn plan_roster(
             bot: bot.clone(),
             display_name: persona.display_name.clone(),
             emoji: persona.emoji.clone(),
+            helper: None,
         });
     }
     Ok(out)
@@ -233,7 +237,11 @@ pub fn load_project_roster(
     config: &TelegramConfig,
 ) -> Result<Vec<StandupMember>> {
     let personas = load_household_personas(project_root)?;
-    plan_roster(config, &personas)
+    let mut roster = plan_roster(config, &personas)?;
+    for member in &mut roster {
+        member.helper = canonical_agent_id(&project_root.join(".wg"), member.agent_id());
+    }
+    Ok(roster)
 }
 
 /// Render one persona's family-voice report from its live task lists.
@@ -358,13 +366,16 @@ fn lower_first(s: &str) -> String {
     }
 }
 
-/// Collect a persona's live task titles from the graph, split into
-/// (in_progress, open). Only tasks whose `assigned` equals `agent_id` count.
-pub fn agent_task_lines(graph: &WorkGraph, agent_id: &str) -> (Vec<String>, Vec<String>) {
+/// What a helper is doing and what is waiting for them: titles, as (in_progress, open).
+/// What somebody asked for in a chat of their own is not for everybody to hear.
+pub fn agent_task_lines(graph: &WorkGraph, member: &StandupMember) -> (Vec<String>, Vec<String>) {
     let mut in_progress = Vec::new();
     let mut open = Vec::new();
     for task in graph.tasks() {
-        if task.assigned.as_deref() != Some(agent_id) {
+        let alone = |o: TaskOrigin| o.channel == OriginChannel::TelegramDirect;
+        let private =
+            task.family_origin().is_some_and(alone) || task.tags.iter().any(|t| t == "casa-chat");
+        if private || member.helper.is_none() || task.agent != member.helper {
             continue;
         }
         match task.status {
@@ -383,7 +394,7 @@ pub fn plan_standup(graph: &WorkGraph, roster: &[StandupMember]) -> Vec<StandupP
     roster
         .iter()
         .map(|member| {
-            let (in_progress, open) = agent_task_lines(graph, member.agent_id());
+            let (in_progress, open) = agent_task_lines(graph, member);
             render_report(member, &in_progress, &open)
         })
         .collect()
@@ -427,7 +438,7 @@ pub fn plan_group_reply(graph: &WorkGraph, roster: &[StandupMember]) -> Vec<Stan
     roster
         .iter()
         .map(|member| {
-            let (in_progress, open) = agent_task_lines(graph, member.agent_id());
+            let (in_progress, open) = agent_task_lines(graph, member);
             render_conversational(member, &in_progress, &open)
         })
         .collect()
@@ -556,6 +567,40 @@ mod tests {
                 "telegram:voice-kappa"
             ]
         );
+    }
+
+    #[test]
+    fn says_what_they_are_at_but_not_what_is_private() {
+        let helper = "a".repeat(64);
+        let mut graph = WorkGraph::new();
+        let mut add = |id: &str, agent: &str, tags: &[&str]| {
+            graph.add_node(crate::graph::Node::Task(crate::graph::Task {
+                id: id.into(),
+                title: format!("Look for the {id}"),
+                status: Status::InProgress,
+                agent: Some(agent.into()),
+                assigned: Some("agent-7".into()), // the program at work, whoever it works for
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+                ..Default::default()
+            }));
+        };
+        add(
+            "key",
+            &helper,
+            &["casa:channel=telegram-group", "casa:chat=-1"],
+        );
+        add(
+            "present",
+            &helper,
+            &["casa:channel=telegram-1:1", "casa:chat=1"],
+        );
+        add("answer", &helper, &["casa-chat"]);
+        add("ladder", &"b".repeat(64), &[]);
+        let mut member = fixture_roster().remove(0);
+        assert_eq!(agent_task_lines(&graph, &member), (vec![], vec![]));
+        member.helper = Some(helper);
+        let key = vec!["Look for the key".to_string()];
+        assert_eq!(agent_task_lines(&graph, &member), (key, vec![]));
     }
 
     #[test]
@@ -703,6 +748,7 @@ emoji = "2"
             bot: bot("-100", None),
             display_name: "Nora".to_string(),
             emoji: "🥗".to_string(),
+            helper: None,
         };
         let post = render_report(
             &member,
@@ -721,6 +767,7 @@ emoji = "2"
             bot: bot("-100", None),
             display_name: "Otto".to_string(),
             emoji: "📋".to_string(),
+            helper: None,
         };
         let post = render_report(&member, &[], &[]);
         assert!(post.text.to_lowercase().contains("caught up"));
@@ -761,6 +808,7 @@ emoji = "2"
             bot: bot("-100", Some("agent-42")),
             display_name: "Nora".to_string(),
             emoji: "🥗".to_string(),
+            helper: None,
         };
         assert_eq!(member.agent_id(), "agent-42");
     }

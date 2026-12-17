@@ -166,18 +166,23 @@ fn pass_on(house: &House, id: &str, how: &Result<String>) -> Result<()> {
 /// Answers change the same plan that the helper who asked may still be writing, so it is one after
 /// the other.
 fn their_turn(house: &House, graph: &WorkGraph, question: &Task) -> Result<bool> {
-    let asked_by = question
-        .tags
-        .iter()
-        .find_map(|t| t.strip_prefix(tasks::FROM));
+    let asked_by = asked_by(question);
     let next_one = format!("{}-answered", question.id);
     for task in graph.tasks().filter(|t| t.id != next_one) {
-        let writes = asked_by == Some(&task.id) || task.tags.iter().any(|t| t == APPLIES);
+        let writes = asked_by == Some(task.id.as_str()) || task.tags.iter().any(|t| t == APPLIES);
         if writes && !again::has_ended(house, task)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// The task whose helper asked this.
+fn asked_by(question: &Task) -> Option<&str> {
+    question
+        .tags
+        .iter()
+        .find_map(|t| t.strip_prefix(tasks::FROM))
 }
 
 fn apply(house: &House, question: &Task, answer: &str, how: &str) -> NewTask {
@@ -191,8 +196,7 @@ fn apply(house: &House, question: &Task, answer: &str, how: &str) -> NewTask {
             question.title
         ),
         tags: vec![APPLIES.into()],
-        // Better done by anybody than by nobody.
-        whose: people::point_of_contact(house).filter(|who| people::somebody(house, who).is_ok()),
+        whose: tasks::helper_for(house, asked_by(question)),
         ..NewTask::default()
     }
 }

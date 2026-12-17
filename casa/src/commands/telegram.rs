@@ -2909,7 +2909,7 @@ async fn run_standup_for_scope(
 
     for member in &roster {
         let (in_progress, open) = match &graph {
-            Some(g) => standup::agent_task_lines(g, member.agent_id()),
+            Some(g) => standup::agent_task_lines(g, member),
             None => (Vec::new(), Vec::new()),
         };
         let post = standup::render_report(member, &in_progress, &open);
@@ -4362,7 +4362,7 @@ pub fn run_standup(workgraph_dir: &Path, chat_id: Option<&str>, dry_run: bool) -
             .iter()
             .map(|member| {
                 let (in_progress, open) = match &graph {
-                    Some(g) => standup::agent_task_lines(g, member.agent_id()),
+                    Some(g) => standup::agent_task_lines(g, member),
                     None => (Vec::new(), Vec::new()),
                 };
                 standup::render_report(member, &in_progress, &open)

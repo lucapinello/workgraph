@@ -124,6 +124,15 @@ pub fn create(house: &House, tasks: &[NewTask]) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// Who does it when nobody was named: the helper who left it there while at work on `from`, or else
+/// the one who speaks for the house. A helper without a name knows nothing of what the family told them.
+pub fn helper_for(house: &House, from: Option<&str>) -> Option<String> {
+    let graph = house.graph().ok()?;
+    let at_work = from.and_then(|task| graph.get_task(task)?.agent.clone());
+    let who = at_work.or_else(|| people::point_of_contact(house))?;
+    people::somebody(house, &who).ok().map(|who| who.id)
+}
+
 /// Put a task in somebody's name.
 fn give(house: &House, id: &str, who: &str) -> Result<()> {
     let who = people::somebody(house, who)?;
@@ -176,10 +185,10 @@ pub fn adopt(house: &House) -> Result<()> {
     for task in graph.tasks().filter(|t| is_code_change(t)) {
         let again = turned_away.contains(&task.id);
         let adopted = match task.status {
-            Status::Open if task.assigned.is_none() => house.wg(&["contract", &task.id, "report"]),
+            Status::Open if task.assigned.is_none() => make_ours(house, task),
             Status::Failed | Status::Incomplete if again => house
                 .wg(&["retry", &task.id])
-                .and_then(|_| house.wg(&["contract", &task.id, "report"])),
+                .and_then(|_| make_ours(house, task)),
             _ => continue,
         };
         if adopted.is_ok() && again {
@@ -187,9 +196,18 @@ pub fn adopt(house: &House) -> Result<()> {
                 ids.remove(&task.id);
             })?;
         }
-        result = result.and(adopted.map(drop));
+        result = result.and(adopted);
     }
     result
+}
+
+fn make_ours(house: &House, task: &Task) -> Result<()> {
+    let nobodys = task.agent.is_none() && task.exec.is_none();
+    if let Some(who) = nobodys.then(|| helper_for(house, None)).flatten() {
+        give(house, &task.id, &who)?;
+    }
+    // Now WG can start it.
+    house.wg(&["contract", &task.id, "report"]).map(drop)
 }
 
 /// Let the tasks go on that waited for a household task which is now done.

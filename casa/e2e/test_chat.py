@@ -62,3 +62,5 @@ class Chat(HouseTest):
         self.assertIn("on it 🍳", started)
         self.assertEqual(done, "Done! Find a cake for Saturday ✅")
         self.assertEqual(self.telegram.to(GROUP), [])
+        [told] = self.told("find-a-cake-for-saturday")
+        self.assertIn("looks after the", told, "whoever does it knows who they are")
