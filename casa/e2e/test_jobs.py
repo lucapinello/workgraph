@@ -1,4 +1,7 @@
 """The regular jobs of a house: commands, and plans with a step for each helper."""
+import re
+from concurrent.futures import ThreadPoolExecutor
+
 from house import SAM, HouseTest
 
 
@@ -114,6 +117,26 @@ after = ["dinners", "training", "yoga"]
         tasks = self.run_job("plan")
         self.until("the second attempt works out", lambda: self.last() == "done", 120)
         self.assertEqual(self.status(*tasks), ["done"] * 3)
+
+    def test_asked_for_twice_in_one_moment_it_is_begun_anew_each_time(self):
+        # Nobody works here, so it only shows which steps a run was given.
+        for _ in range(8):
+            one, other = self.run_job("plan"), self.run_job("plan")
+            self.assertFalse(set(one) & set(other), "the second run was handed the steps of the first")
+            self.assertEqual(self.status(*one), ["abandoned"] * 3)
+            self.assertEqual(self.status(*other), ["open"] * 3)
+            if re.search(r"-\d{6}-\d+-", other[0]):
+                return
+        self.skipTest("no two runs fell into the same second on this computer")
+
+    def test_asked_for_by_two_at_once_one_run_is_left(self):
+        with ThreadPoolExecutor() as both:
+            one, other = both.map(self.run_job, ["plan", "plan"])
+        self.assertFalse(set(one) & set(other))
+        self.assertEqual(sorted(self.status(*one, *other)), ["abandoned"] * 3 + ["open"] * 3)
+        self.assertEqual(len(set(self.status(*one))), 1, "a run is given up as a whole")
+        left = one if self.status(*one) == ["open"] * 3 else other
+        self.assertEqual(sorted(self.state("jobs")["plan"]["tasks"]), sorted(left), "and the house knows which one is left")
 
     def test_a_new_run_takes_the_place_of_one_that_got_stuck(self):
         (self.root / "second").touch()

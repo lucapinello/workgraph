@@ -24,7 +24,7 @@ use worksgood::graph::{Status, WorkGraph};
 use super::household::Household;
 use super::tasks::{self, NewTask};
 use super::wording::{self, Wording};
-use super::{House, ONE_COMMAND, again, read_state, run_within, update_state};
+use super::{House, ONE_COMMAND, again, lock, read_state, run_within, update_state};
 use crate::notify::ownership::{Domain, OwnerMap};
 
 /// One recurring job. Times are the house's own local time.
@@ -559,13 +559,18 @@ pub fn run_now<Tz: TimeZone>(
     job: &Job,
     now: &DateTime<Tz>,
 ) -> Result<Vec<String>> {
+    // Asked for twice at once, the second one finds what the first one made, and takes its place.
+    let _one_at_a_time = lock(&house.state("run-a-job.lock"), true)?;
     let mut book: Book = read_state(&house.state(FILE))?;
     let before = book.remove(&job.id).unwrap_or_default().tasks;
     let run = Run::of(house, &house.graph()?, &before)?;
     ensure!(!run.working, "{:?} is being done right now", job.title);
     make_way(house, &before)?;
     let day = now.date_naive();
-    let id = format!("{}-{day}-{}", job.id, now.time().format("%H%M%S"));
+    let stamp = format!("{}-{day}-{}", job.id, now.time().format("%H%M%S"));
+    let graph = house.graph()?;
+    let ids: Vec<_> = graph.tasks().map(|t| t.id.as_str()).collect();
+    let id = unused(&stamp, &ids);
     let tasks = mint(house, jobs, job, &id, day, now.to_utc() + job.late_ok())?;
     update_state(&house.state(FILE), |b: &mut Book| {
         let r = b.entry(job.id.clone()).or_default();
@@ -577,6 +582,23 @@ pub fn run_now<Tz: TimeZone>(
         r.paused = false;
     })?;
     Ok(tasks)
+}
+
+/// A name for a run that no task has yet. Asked for twice within a second, the second run would
+/// otherwise be handed the steps that the first one has just given up, and nothing would be done.
+fn unused(stamp: &str, ids: &[&str]) -> String {
+    let taken = |run: &str| {
+        let of_it = |id: &&str| {
+            id.strip_prefix(run)
+                .is_some_and(|more| more.is_empty() || more.starts_with('-'))
+        };
+        ids.iter().any(of_it)
+    };
+    let numbered = (2..).map(|n| format!("{stamp}-{n}"));
+    let mut names = std::iter::once(stamp.to_string()).chain(numbered);
+    names
+        .find(|run| !taken(run))
+        .expect("the numbers do not end")
 }
 
 /// Every job and how it stands, in the shape `wg cron --json` has, which Casa's screens read.
@@ -671,6 +693,27 @@ mod tests {
 
     fn t(s: &str) -> DateTime<FixedOffset> {
         DateTime::parse_from_rfc3339(s).unwrap()
+    }
+
+    #[test]
+    fn a_run_by_hand_gets_a_name_that_no_task_has() {
+        let stamp = "plan-2026-12-18-150000";
+        assert_eq!(unused(stamp, &[]), stamp);
+        assert_eq!(
+            unused(stamp, &["plan-2026-12-18-1500001", "plan-2026-12-18"]),
+            stamp
+        );
+        // Once more within the same second: the steps of the first run, or a job that is one task.
+        assert_eq!(
+            unused(stamp, &["plan-2026-12-18-150000-dinners"]),
+            format!("{stamp}-2")
+        );
+        assert_eq!(unused(stamp, &[stamp]), format!("{stamp}-2"));
+        let twice = [
+            "plan-2026-12-18-150000-dinners",
+            "plan-2026-12-18-150000-2-dinners",
+        ];
+        assert_eq!(unused(stamp, &twice), format!("{stamp}-3"));
     }
 
     const WORKING: Run = Run {
