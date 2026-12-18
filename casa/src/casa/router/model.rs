@@ -215,6 +215,7 @@ impl RouterConfig {
     pub fn from_toml(text: &str) -> Self {
         let mut cfg = Self::default();
         let mut in_router = false;
+        let mut asks_a_model = true;
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('[') {
@@ -227,13 +228,14 @@ impl RouterConfig {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            let v = v.trim().trim_matches('"').trim();
+            let v = value(v);
             match k.trim() {
-                "strategy" => {
-                    if let Some(k) = ModelKind::parse(v) {
-                        cfg.kind = k;
-                    }
-                }
+                // `pattern` is the ladder alone. A name nobody knows is no reason to ask whatever
+                // listens at the standard's address, so it means the same.
+                "strategy" => match ModelKind::parse(v) {
+                    Some(kind) => (cfg.kind, asks_a_model) = (kind, true),
+                    None => asks_a_model = false,
+                },
                 "endpoint" => cfg.endpoint = v.to_string(),
                 "api_key" => cfg.api_key = v.to_string(),
                 "enabled" => {
@@ -256,8 +258,24 @@ impl RouterConfig {
                 _ => {}
             }
         }
+        cfg.enabled &= asks_a_model;
         cfg
     }
+}
+
+/// What a line of the settings gives its key: without the quotes, and without a note behind it.
+/// A `#` between the quotes belongs to the value.
+fn value(written: &str) -> &str {
+    let written = written.trim();
+    for quote in ['"', '\''] {
+        if let Some(rest) = written.strip_prefix(quote) {
+            return rest.split_once(quote).map_or(rest, |(said, _)| said).trim();
+        }
+    }
+    written
+        .split_once('#')
+        .map_or(written, |(said, _)| said)
+        .trim()
 }
 
 /// Talks to one model endpoint. `None` from every method means "no answer" — never a guess.
@@ -757,6 +775,27 @@ mod tests {
         assert!(!c.enabled);
         assert_eq!(c.min_confidence, 0.8);
         assert_eq!(c.timeout, Duration::from_secs(3));
+        // What docs/48 shows can be pasted as it stands there, with its notes.
+        let noted = RouterConfig::from_toml(
+            "[router]\nstrategy       = \"lunaroute\"          # pattern | jev | gemma4 | lunaroute\nendpoint = 'https://x.example'\napi_key        = \"a#b\"   # remote only\nenabled        = true   # yes\nmin_confidence = 0.70                             # below this the model abstains\ntimeout_secs   = 5 # seconds\non_unavailable = \"pattern\"                        # the only legal value\n",
+        );
+        assert_eq!(noted.kind, ModelKind::LunaRoute);
+        assert_eq!(noted.endpoint, "https://x.example");
+        assert_eq!(noted.api_key, "a#b", "a # between the quotes is the key's");
+        assert!(noted.enabled);
+        assert_eq!(noted.min_confidence, 0.70);
+        assert_eq!(noted.timeout, Duration::from_secs(5));
+        // `pattern` asks no model, wherever the line stands, and neither does a name nobody knows.
+        for alone in [
+            "[router]\nstrategy = \"pattern\"\nenabled = true\n",
+            "[router]\nenabled = true\nendpoint = \"http://x:1\"\nstrategy = \"Pattern\"\n",
+            "[router]\nstrategy = \"lunarout\"\nenabled = true\n",
+        ] {
+            let alone = RouterConfig::from_toml(alone);
+            assert!(!alone.enabled);
+            assert!(ModelClient::new(alone).is_none());
+        }
+        assert!(RouterConfig::from_toml("[router]\nendpoint = \"http://x:1\"\n").enabled);
         // a different table must not leak into ours
         let other = RouterConfig::from_toml("[agent]\nstrategy = \"gemma4\"\n");
         assert_eq!(
