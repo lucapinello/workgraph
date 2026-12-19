@@ -31,7 +31,8 @@ mod context;
 mod model;
 pub use context::{build as build_context, last_word, recent_history};
 pub use model::{
-    HybridStrategy, ModelClient, ModelKind, RouterConfig, Unavailable, router_from_config,
+    Heard, HybridStrategy, Lacking, ModelClient, ModelKind, RouterConfig, Unavailable,
+    router_from_config, try_router,
 };
 
 use crate::notify::ownership::OwnerMap;

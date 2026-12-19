@@ -83,6 +83,15 @@ pub enum Commands {
     },
     /// Let the helpers' model do something small, to see whether it can work for them
     TryModel,
+    /// Ask the model that says who is meant where the wording of a message doesn't (docs/48)
+    ///
+    /// Without a message it is asked a few plain, made-up sentences: that says whether it answers
+    /// at all, and whether it tells them apart. With a message, what it makes of that message.
+    /// Nothing is sent to the family.
+    TryRouter {
+        /// A message as somebody of the family might write it
+        message: Option<String>,
+    },
     /// The chat sessions and the helper each one belongs to
     Sessions,
     /// Write to the person who looks after the house, in private

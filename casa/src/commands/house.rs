@@ -111,6 +111,10 @@ pub fn run(wg_dir: &Path, command: Commands, as_json: bool) -> Result<()> {
             }
             println!("{} works, with the model {}.", brain.name, brain.model);
         }
+        Commands::TryRouter { message } => println!(
+            "{}",
+            crate::casa::router::try_router(&house.root, message.as_deref())?
+        ),
         Commands::Sessions => print_sessions(&house)?,
         Commands::TellOwner { text } => people::tell_owner(&house, &text)?,
         Commands::Telegram { .. } | Commands::Feedback { .. } => bail!("not a house command"),

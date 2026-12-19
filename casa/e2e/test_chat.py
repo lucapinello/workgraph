@@ -3,6 +3,7 @@ import datetime
 import time
 
 from house import ADA, BEN, GROUP, SAM, HouseTest
+from model import ChatModel
 from website import Website
 
 
@@ -34,17 +35,17 @@ class Chat(HouseTest):
         self.assertEqual({m.text for m in self.telegram.to(SAM)}, {"Pasta tonight."})
         self.assertIn("Sam: what's for dinner?\nYou: Pasta tonight.\n", self.told("chat")[1])
 
-    def test_who_is_heard_in_the_group(self):
+    def says_in_the_group(self, text, by=None, answer="I heard that."):
+        """Sam writes in the group, where Kim reads it too."""
         answers = lambda: [(m.bot, m.text) for m in self.telegram.to(GROUP)]
+        expected = [*answers(), (by, answer)]
+        self.claude_will_say(answer)
+        self.telegram.writes(SAM, ADA, text, group=GROUP)
+        if by:
+            self.until(text, lambda: answers() == expected)
 
-        def says(text, by=None, answer="I heard that."):
-            """Sam writes in the group, where Kim reads it too."""
-            expected = [*answers(), (by, answer)]
-            self.claude_will_say(answer)
-            self.telegram.writes(SAM, ADA, text, group=GROUP)
-            if by:
-                self.until(text, lambda: answers() == expected)
-
+    def test_who_is_heard_in_the_group(self):
+        says = self.says_in_the_group
         says("maybe noodles")
         says("What's on today?", ADA, "Nothing today.")
         says("not bad")
@@ -52,6 +53,48 @@ class Chat(HouseTest):
         says("noodles", BEN, "Noodles it is.")
         self.assertIn("You: Fish or noodles?\n", self.told("chat")[-1])
         says("and with what?", BEN, "With lemon.")
+
+    def test_a_model_of_the_familys_choice_says_who_is_meant(self):
+        """Where the wording doesn't. Any server will do that speaks the chat-completions protocol."""
+        model = ChatModel(lambda message: "boiler" in message or "coffee" in message or "bins" in message)
+        self.addCleanup(model.close)
+        says = self.says_in_the_group
+        says("the boiler is making a weird noise at night")
+        says("What's on today?", ADA, "Nothing today.")
+        self.assertEqual(model.asked, [], "this house asks nobody yet")
+
+        with open(self.root / ".wg/config.toml", "a") as settings:
+            settings.write(
+                f'[router]\nstrategy = "chat"\nendpoint = "{model.url}"\n'
+                'model = "some/model"\napi_key = "a made-up key"\n'
+            )
+        says("the boiler is making that noise again", ADA, "Somebody should look at it.")
+        says("my back is killing me")
+        says("What's on tomorrow?", ADA, "Nothing tomorrow.")
+        self.assertEqual(
+            [message for *_, message in model.asked],
+            ["the boiler is making that noise again"] * 2 + ["my back is killing me"] * 2,
+            "each one twice, and never what the wording says by itself",
+        )
+        how = {(address, name, key) for address, name, key, _ in model.asked}
+        self.assertEqual(how, {("/v1/chat/completions", "some/model", "Bearer a made-up key")})
+
+        tried = self.casa("try-router")
+        self.assertEqual(
+            tried.stdout,
+            f"the model some/model at {model.url} is asked where the wording of a message"
+            " doesn't say who is meant, and it answers.\n",
+        )
+        one = self.casa("try-router", "tell us a joke")
+        self.assertIn("would have the house stay out of that (1.00).", one.stdout)
+
+        # The model is gone: the wording decides alone again, and the house says why.
+        model.close()
+        says("the boiler is at it again")
+        says("What's on on Sunday?", ADA, "Nothing on Sunday.")
+        gone = self.casa("try-router")
+        self.assertNotEqual(gone.returncode, 0)
+        self.assertIn("doesn't answer: it could not be reached.", gone.stderr)
 
     def test_a_piece_of_work(self):
         self.claude_will_say("Let me see.\nTASK_CREATE: find a cake for Saturday")
