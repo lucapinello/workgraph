@@ -176,8 +176,8 @@ pub struct RouterConfig {
     /// The name `strategy` gives when nobody knows it. Such a house asks no model.
     pub unknown_strategy: Option<String>,
     /// Whether a chat-completions server is told what the house knows: who works here, what it
-    /// remembers, this week's plan and the last turns of the chat. Unsaid, a server at home is
-    /// told and one on the internet is not. See [`RouterConfig::tells_what_the_house_knows`].
+    /// remembers, this week's plan and the last turns of the chat. Unsaid, it is told the message
+    /// alone. See [`RouterConfig::tells_what_the_house_knows`].
     pub context: Option<bool>,
 }
 
@@ -331,12 +331,15 @@ impl RouterConfig {
     /// Whether a chat-completions server gets, with a message, what the house knows about the
     /// family.
     ///
-    /// That makes it a better judge ("what's for dinner?" can't be judged without the plan), and on
-    /// a computer of the family's it costs nothing. A provider on the internet is another company:
-    /// it gets the message and the policy, as LunaRoute does, unless the house says `context =
-    /// true`. `jev` and `gemma4` are engines for a computer of one's own and are always told.
+    /// Only when the house says `context = true`. It looks as if it had to make a better judge,
+    /// and with a model that wasn't made for these blocks it made a worse one: in a house with a
+    /// real family's helpers and memory, `qwen2.5:7b` left 10 of 40 requests unanswered when it was
+    /// told the message alone and 16 when it was told what the house knows, the list of who works
+    /// here doing most of it (2026-12-19; no answer where nobody asked, either way). So the message
+    /// alone is what such a model gets, and nothing about the family leaves the house with it.
+    /// `jev` was made for these blocks; it and `gemma4` are always told.
     pub fn tells_what_the_house_knows(&self) -> bool {
-        self.context.unwrap_or_else(|| at_home(&self.endpoint))
+        self.context.unwrap_or(false)
     }
 
     /// The model that is asked, for the person who looks after the house.
@@ -514,42 +517,6 @@ fn briefing(context: Option<&super::ContextBlock>) -> String {
         }
     }
     instructions
-}
-
-/// Whether an address is this computer or one on the family's own network: by its number, or by a
-/// name that only such a network gives. A name with dots in it is taken to be on the internet.
-fn at_home(endpoint: &str) -> bool {
-    let rest = endpoint.trim();
-    let rest = rest.split_once("://").map_or(rest, |(_, rest)| rest);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-    let host = match host.strip_prefix('[') {
-        // An IPv6 number stands in brackets, with its colons.
-        Some(v6) => v6.split(']').next().unwrap_or(""),
-        None => host.rsplit_once(':').map_or(host, |(host, _port)| host),
-    };
-    let host = host.to_ascii_lowercase();
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => {
-            let [a, b, ..] = ip.octets();
-            // The last one is what a network of one's own computers over the internet gives.
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || (a == 100 && b & 0xc0 == 64)
-        }
-        Ok(std::net::IpAddr::V6(ip)) => {
-            let first = ip.segments()[0];
-            ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
-        }
-        Err(_) => {
-            !host.is_empty()
-                && (!host.contains('.')
-                    || [".local", ".localhost", ".lan", ".internal"]
-                        .iter()
-                        .any(|ending| host.ends_with(ending)))
-        }
-    }
 }
 
 /// The two choices a chat model is given, named as the policy names them.
@@ -1054,7 +1021,8 @@ pub fn router_from_config(root: &Path) -> Router {
 
 /// Sentences that every house takes the same way: the house has something to do about the first
 /// two and nothing about the last two. They are made up, so that trying a model tells it nothing
-/// about a family.
+/// about a family. They show whether a model can be asked and whether it is of any use; how good
+/// it is takes more sentences than these (docs/48 §3).
 const PLAIN: [(&str, bool); 4] = [
     ("we're out of coffee", true),
     ("can someone remind me about the bins tomorrow", true),
@@ -1121,43 +1089,58 @@ pub fn try_router(root: &Path, message: Option<&str>) -> anyhow::Result<String> 
         };
     }
 
-    let (mut wrong, mut unsure) = (Vec::new(), 0);
+    // What it would do wrong, in words; and how often it gets a plain request right, answers where
+    // nobody asked, or can't say.
+    let (mut wrong, mut heard, mut butts_in, mut unsure) = (Vec::new(), 0, 0, 0);
     for (plain, ours) in PLAIN {
         match client.hear(plain, Some(&knows)) {
             Heard::Nothing(why) => anyhow::bail!(
                 "{who} doesn't answer: {why}. So the wording of a message alone decides whether the house is meant (docs/48)."
             ),
-            Heard::Likely(p) if sure(p) >= bar => {
-                if (p >= 0.5) != ours {
-                    wrong.push(if ours {
-                        format!("stay out of \"{plain}\"")
-                    } else {
-                        format!("answer \"{plain}\"")
-                    });
+            Heard::Likely(p) if sure(p) >= bar => match (ours, p >= 0.5) {
+                (true, true) => heard += 1,
+                (true, false) => wrong.push(format!("stay out of \"{plain}\"")),
+                (false, true) => {
+                    butts_in += 1;
+                    wrong.push(format!("answer \"{plain}\""));
                 }
-            }
+                (false, false) => {}
+            },
             Heard::Torn | Heard::Likely(_) => unsure += 1,
         }
     }
-    if !wrong.is_empty() {
-        anyhow::bail!(
-            "{who} answers, but it would {}. So it is no help in telling who is meant (docs/48).",
-            wrong.join(" and ")
-        );
-    }
+    let not_sure = format!(
+        "it is not sure about {unsure} of {} plain sentences",
+        PLAIN.len()
+    );
     if unsure == PLAIN.len() {
         anyhow::bail!(
             "{who} answers, but it is sure about none of {unsure} plain sentences, so the wording of a message decides anyway (docs/48)."
         );
     }
+    // The one mistake that a family can't live with is an answer where nobody asked. And a model
+    // that never has the house answer changes nothing. Leaving one plain request is less than
+    // either: such a model still hears what the wording doesn't, and it is said below.
+    if butts_in > 0 || heard == 0 {
+        let does = match (wrong.is_empty(), unsure) {
+            (false, 0) => format!("it would {}", wrong.join(" and ")),
+            (false, _) => format!("it would {}, and {not_sure}", wrong.join(" and ")),
+            // Nothing wrong, and no request heard: it can't say about any of them.
+            (true, _) => format!("{not_sure}, and every request is among them"),
+        };
+        anyhow::bail!(
+            "{who} answers, but {does}. So it is no help in telling who is meant (docs/48)."
+        );
+    }
     let mut says = format!(
         "{who} is asked where the wording of a message doesn't say who is meant, and it answers"
     );
+    let mut though: Vec<String> = wrong.iter().map(|w| format!("it would {w}")).collect();
     if unsure > 0 {
-        says += &format!(
-            ", though it is not sure about {unsure} of {} plain sentences",
-            PLAIN.len()
-        );
+        though.push(not_sure);
+    }
+    if !though.is_empty() {
+        says += &format!(", though {}", though.join(" and "));
     }
     if from_shell {
         says += " — with the key of this shell (WG_ROUTER_API_KEY), which only a house started from here has";
@@ -1754,9 +1737,13 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_server_on_this_computer_is_sent_no_key_and_is_told_what_the_house_knows() {
+    fn a_chat_server_on_this_computer_is_sent_no_key_and_reads_the_house_before_the_message() {
         let (base, asked) = pretend_server(knows_its_job);
-        let client = ModelClient::new(chatting(&base, "")).unwrap();
+        let client = ModelClient::new(RouterConfig {
+            context: Some(true),
+            ..chatting(&base, "")
+        })
+        .unwrap();
         let knows = super::super::ContextBlock {
             roles: Some("ROLES: otto keeps the calendar".into()),
             clock: Some("NOW: saturday evening".into()),
@@ -1996,34 +1983,21 @@ mod tests {
         );
     }
 
-    /// What the house knows about the family stays at home unless the house says otherwise.
+    /// A model that wasn't made for it reads what the house knows as reasons to stay out (see
+    /// `tells_what_the_house_knows`), so it is told the message alone, wherever it runs.
     #[test]
-    fn a_chat_server_on_the_internet_is_told_the_message_and_not_what_the_house_knows() {
-        for (address, home) in [
-            ("http://127.0.0.1:11434", true),
-            ("http://localhost:1234/v1", true),
-            ("http://[::1]:8080", true),
-            ("http://192.168.1.20:8000/v1", true),
-            ("http://10.0.0.7:11434", true),
-            ("http://172.20.3.4", true),
-            ("http://100.101.102.103:11434", true),
-            ("http://[fd12:3456::1]:8080/v1", true),
-            ("http://nas:11434", true),
-            ("http://mini.local:11434", true),
-            ("http://host.docker.internal:11434", true),
-            ("https://api.openai.com/v1", false),
-            ("https://openrouter.ai/api/v1", false),
-            ("https://user:secret@gw.example.com:8443/v1", false),
-            ("http://8.8.8.8", false),
-            ("http://172.32.0.1", false),
-            ("http://100.128.0.1", false),
-            ("https://[2606:4700::1111]/v1", false),
-            ("https://local.example.com", false),
-            ("", false),
+    fn a_chat_server_is_told_what_the_house_knows_only_when_the_house_says_so() {
+        for address in [
+            "http://127.0.0.1:11434",
+            "http://192.168.1.20:8000/v1",
+            "http://mini.local:11434",
+            "https://api.openai.com/v1",
+            "https://openrouter.ai/api/v1",
         ] {
-            assert_eq!(at_home(address), home, "{address}");
-            let unsaid = chatting(address, "");
-            assert_eq!(unsaid.tells_what_the_house_knows(), home, "{address}");
+            assert!(
+                !chatting(address, "").tells_what_the_house_knows(),
+                "{address}"
+            );
             for said in [true, false] {
                 let says = RouterConfig {
                     context: Some(said),
@@ -2054,17 +2028,20 @@ mod tests {
             let asked = asked.lock().unwrap();
             asked_about(&asked[0]).0.to_string()
         };
-        let told = question_with(None);
+        for untold in [question_with(None), question_with(Some(false))] {
+            assert!(
+                !untold.contains("ROLES") && !untold.contains("PLAN"),
+                "{untold}"
+            );
+            assert!(
+                untold.starts_with(POLICY) && untold.contains("<<<\nthe bins go out tonight\n>>>")
+            );
+        }
+        let told = question_with(Some(true));
         assert!(
             told.contains("ROLES: otto") && told.contains("PLAN: monday pasta"),
-            "this computer is at home"
+            "{told}"
         );
-        let untold = question_with(Some(false));
-        assert!(
-            !untold.contains("ROLES") && !untold.contains("PLAN"),
-            "{untold}"
-        );
-        assert!(untold.starts_with(POLICY) && untold.contains("<<<\nthe bins go out tonight\n>>>"));
         let c = RouterConfig::from_toml("[router]\nstrategy = \"chat\"\ncontext = true\n");
         assert_eq!(c.context, Some(true));
         assert_eq!(
@@ -2291,11 +2268,51 @@ mod tests {
                 "the model some/model at {base} answers, but it would answer \"good night everyone\" and answer \"work has been mad lately\". So it is no help in telling who is meant (docs/48)."
             )
         );
+        // One answer where nobody asked is enough.
+        let (base, _) = pretend_server(|one| match asked_about(one).1.contains("good night") {
+            true => writes(letter_for(one, true)),
+            false => knows_its_job(one),
+        });
+        assert_eq!(
+            failed(&chat_house(&base, "")),
+            format!(
+                "the model some/model at {base} answers, but it would answer \"good night everyone\". So it is no help in telling who is meant (docs/48)."
+            )
+        );
         // It stays out of everything.
         let (base, _) = pretend_server(|one| writes(letter_for(one, false)));
         assert!(failed(&chat_house(&base, "")).contains(
-            "answers, but it would stay out of \"we're out of coffee\" and stay out of \"can someone remind me about the bins tomorrow\"."
+            "answers, but it would stay out of \"we're out of coffee\" and stay out of \"can someone remind me about the bins tomorrow\". So it is no help"
         ));
+        // It never has the house answer: it would leave one plain request and can't say about the
+        // other.
+        let (base, _) = pretend_server(|one| match asked_about(one).1 {
+            message if message.contains("coffee") => writes(letter_for(one, false)),
+            message if message.contains("bins") => writes("A"),
+            _ => knows_its_job(one),
+        });
+        assert_eq!(
+            failed(&chat_house(&base, "")),
+            format!(
+                "the model some/model at {base} answers, but it would stay out of \"we're out of coffee\", and it is not sure about 1 of 4 plain sentences. So it is no help in telling who is meant (docs/48)."
+            )
+        );
+        // It can't say about either request, and it is right about the rest.
+        let (base, _) = pretend_server(|one| {
+            match ["coffee", "bins"]
+                .iter()
+                .any(|w| asked_about(one).1.contains(w))
+            {
+                true => writes("A"),
+                false => knows_its_job(one),
+            }
+        });
+        assert_eq!(
+            failed(&chat_house(&base, "")),
+            format!(
+                "the model some/model at {base} answers, but it is not sure about 2 of 4 plain sentences, and every request is among them. So it is no help in telling who is meant (docs/48)."
+            )
+        );
         // It likes a letter.
         let (base, _) = pretend_server(|_| writes("B"));
         assert!(failed(&chat_house(&base, "")).ends_with(
@@ -2342,6 +2359,32 @@ mod tests {
             );
             assert_eq!(try_router(house.path(), Some("hello")).unwrap(), nobody);
         }
+    }
+
+    /// One plain request that it would leave is less help, and not none: it still has the house
+    /// answer where the wording alone would not, and it never has it answer where nobody asked.
+    #[test]
+    fn a_model_that_would_leave_one_plain_request_is_said_to_be() {
+        let leaves_the_bins = |one: &Asked| match asked_about(one).1.contains("bins") {
+            true => writes(letter_for(one, false)),
+            false => knows_its_job(one),
+        };
+        let (base, _) = pretend_server(leaves_the_bins);
+        assert_eq!(
+            try_router(chat_house(&base, "").path(), None).unwrap(),
+            format!(
+                "the model some/model at {base} is asked where the wording of a message doesn't say who is meant, and it answers, though it would stay out of \"can someone remind me about the bins tomorrow\"."
+            )
+        );
+        // And it can't say about a third sentence.
+        let (base, _) =
+            pretend_server(move |one| match asked_about(one).1.contains("mad lately") {
+                true => writes("B"),
+                false => leaves_the_bins(one),
+            });
+        assert!(try_router(chat_house(&base, "").path(), None).unwrap().ends_with(
+            "and it answers, though it would stay out of \"can someone remind me about the bins tomorrow\" and it is not sure about 1 of 4 plain sentences."
+        ));
     }
 
     #[test]
