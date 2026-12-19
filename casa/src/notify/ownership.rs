@@ -253,6 +253,32 @@ const SHOPPING_WORDS: &[&str] = &[
     "restock",
 ];
 
+/// Words by which an ask is about what food does to the body, the judgement of whoever plans
+/// the meals, also when no meal is named: "how many calories are in a glass of wine?". On
+/// the website such a question went to that helper already; written on Telegram it fell to
+/// the catch-all, and the helper who keeps the calendar answered it.
+///
+/// Only words that mean nothing else. "healthy" and "sugar" are not here: "is Kim healthy
+/// again?" and "we are out of sugar" are not about nutrition.
+const NUTRITION_WORDS: &[&str] = &[
+    "nutrition",
+    "nutritional",
+    "protein",
+    "calorie",
+    "calories",
+    "kcal",
+    "carb",
+    "carbs",
+    "vitamin",
+    "vitamins",
+    "diet",
+    "dietary",
+    "macro",
+    "macros",
+    "fibre",
+    "fiber",
+];
+
 /// Nouns that mark an ask as being about *food / a meal*. Presence of one makes
 /// the ask a meals domain (split into planning vs cooking below).
 const MEAL_WORDS: &[&str] = &[
@@ -545,6 +571,13 @@ pub fn classify_domain(ask: &str) -> Domain {
     // before the bare-dish rule so "plan pizza saturday" reaches the planner,
     // not the chef.
     if is_meal_plan_ask(&words) {
+        return Domain::MealPlanning;
+    }
+    // What food does to the body, with no meal named ("how many calories are in a glass of
+    // wine?"). After shopping, so "add protein bars to the shopping list" stays a matter of
+    // the list, and before the bare dish, so "how much protein is in carbonara?" is a
+    // question about the protein and not about the stove.
+    if has_any(&words, NUTRITION_WORDS) {
         return Domain::MealPlanning;
     }
     // A bare named dish ("pizza on Friday") — the kitchen's, so plain food
@@ -905,7 +938,7 @@ pub fn fingerprint(ask: &str, chat_id: &str) -> String {
 /// about the SAME domain, arriving this soon after the first ask AMENDS the task
 /// that ask created instead of spawning a sibling.
 ///
-/// 3 minutes, matching [`DEFAULT_CLARIFY_WINDOW_SECS`] — Theo's pizza burst
+/// 3 minutes — Theo's pizza burst
 /// spanned 14:27 → 14:29 ("pizza tomorrow night", "just mozzarella", "sorry just
 /// margherita…"), three corrective refinements of one intent that the exact-ask
 /// fingerprint could not collapse because each message said something *new*.
@@ -1234,11 +1267,13 @@ impl IntentLedger {
 // ---------------------------------------------------------------------------
 
 /// Default clarify window: a bare confirmation this many seconds after a voice
-/// asked a clarifying question still continues THAT exchange. 3 minutes — long
-/// enough for a human to read the question and tap "yes", short enough that an
-/// unrelated later "ok" doesn't get glued onto a stale ask. Overridable with
+/// asked a clarifying question still continues THAT exchange. 10 minutes, which is
+/// how long the website keeps a conversation with a helper going (its
+/// `ACTIVE_EXCHANGE_MS`): it was 3 here, so that between the third minute and the
+/// tenth "what about a peach?" still reached the helper who had just answered, and
+/// a plain "yes" to that helper's question reached somebody else. Overridable with
 /// `CASA_CLARIFY_WINDOW_SECS`.
-pub const DEFAULT_CLARIFY_WINDOW_SECS: i64 = 180;
+pub const DEFAULT_CLARIFY_WINDOW_SECS: i64 = 600;
 
 /// The short, self-contained confirmations that CONTINUE an open clarification
 /// rather than start a new ask. Matched against the WHOLE normalized message, so
@@ -1445,7 +1480,7 @@ impl ClarifyLedger {
 /// Anything left is a turn with no addressee and no subject of its own — meaningless
 /// except as a continuation, which is exactly why it inherits the open voice.
 ///
-/// The window ([`DEFAULT_CLARIFY_WINDOW_SECS`], 3 min) is the other guard: a fresh
+/// The window ([`DEFAULT_CLARIFY_WINDOW_SECS`], 10 min) is the other guard: a fresh
 /// question an hour later re-elects normally.
 pub fn followup_continuation(
     root: &Path,
@@ -1560,6 +1595,66 @@ mod tests {
             classify_domain("who is picking up the kids?"),
             Domain::Coordination
         );
+    }
+
+    /// On the website a question about nutrition went to the helper who plans the meals; on
+    /// Telegram, without a meal in it, to the helper who keeps the calendar.
+    #[test]
+    fn what_food_does_to_the_body_is_for_whoever_plans_the_meals() {
+        for ask in [
+            "how many calories are in a glass of wine?",
+            "give me some protein ideas for the kids",
+            "how much protein is in carbonara?",
+            "are we getting enough fibre?",
+        ] {
+            assert_eq!(classify_domain(ask), Domain::MealPlanning, "{ask}");
+        }
+        // The list, the stove and the gym keep what was theirs, with the same words nearby.
+        assert_eq!(
+            classify_domain("add protein bars to the shopping list"),
+            Domain::Shopping
+        );
+        assert_eq!(
+            classify_domain("how do I cook a dinner with more protein?"),
+            Domain::Cooking
+        );
+        assert_eq!(
+            classify_domain("how much protein after my gym session?"),
+            Domain::Workouts
+        );
+        // And words that only sound like it are nobody's in particular.
+        for ask in ["is Kim healthy again?", "we are out of sugar"] {
+            assert_eq!(classify_domain(ask), Domain::Coordination, "{ask}");
+        }
+    }
+
+    /// One number for how long a conversation with a helper goes on, here and on the website.
+    #[test]
+    fn a_yes_to_a_helpers_question_counts_as_long_as_the_website_keeps_the_conversation() {
+        assert_eq!(DEFAULT_CLARIFY_WINDOW_SECS, 10 * 60);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, chat) = (dir.path(), "-100200");
+        ClarifyLedger::open(
+            root,
+            chat,
+            "theo",
+            "ben",
+            "fish or noodles on Friday?",
+            1000,
+        )
+        .unwrap();
+        let after = |seconds: i64| {
+            clarify_continuation(
+                root,
+                chat,
+                "theo",
+                "yes",
+                1000 + seconds,
+                DEFAULT_CLARIFY_WINDOW_SECS,
+            )
+        };
+        assert_eq!(after(9 * 60).map(|ex| ex.voice), Some("ben".to_string()));
+        assert_eq!(after(11 * 60), None);
     }
 
     // ---- owner resolution ------------------------------------------------
