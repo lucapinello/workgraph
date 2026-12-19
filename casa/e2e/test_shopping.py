@@ -71,6 +71,20 @@ class Shopping(HouseTest):
         self.telegram.sends(SAM, BEN, photo=b"another one")
         self.until("Ben admits it", lambda: self.heard("couldn't change the shopping list"))
 
+    def test_a_photo_holds_nobody_up(self):
+        """While a helper looked at a photo, nobody else in the house was heard."""
+        self.the_photo_shows(have="lemons", need="eggs")
+        (self.dir / "looking-takes").write_text("25")
+        self.open_the_house("listen")
+        self.telegram.sends(SAM, BEN, photo=b"a picture of the fridge")
+        self.until("Ben is looking at it", lambda: self.told("chat"))
+        self.telegram.writes(SAM, ADA, "/shopping")
+        [the_list] = self.until("Ada has the list meanwhile", lambda: self.heard("lemons"), 15)
+        self.assertEqual(the_list.bot, ADA)
+        self.assertEqual(self.heard("eggs"), [], "and Ben is still looking")
+        [answer] = self.until("Ben answers", lambda: self.heard("eggs"), 60)
+        self.assertEqual(answer.bot, BEN)
+
     def test_photos_sent_together(self):
         self.the_photo_shows(have="lemons", need="eggs")
         self.open_the_house("listen")

@@ -54,8 +54,8 @@ impl PhotoDownloader for TheirOwnBots<'_> {
 /// with the RECEIVING bot's token (the `file_id` is bot-specific), reads the
 /// current shopping list from the gateway, runs the vision compose turn grounded
 /// in the elected persona's voice, applies the implied list changes through the
-/// SAME gateway endpoints the kiosk taps, and replies in-persona. Awaited inline
-/// (photos are infrequent; correctness over throughput) — it fails fast into the
+/// SAME gateway endpoints the kiosk taps, and replies in-persona. The listener runs
+/// it off its loop, and one photo turn at a time — it fails fast into the
 /// gentle note on any error so the family never sees a hang.
 pub(crate) async fn handle_photo_shopping_turn(
     workgraph_dir: &Path,

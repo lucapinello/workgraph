@@ -601,6 +601,9 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
         // What came in while the photos of an album were being gathered.
         let mut later: VecDeque<crate::notify::IncomingMessage> = VecDeque::new();
 
+        // Photos are looked at off this loop, and one after the other (see below).
+        let photo_turns = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+
         loop {
             let next = match later.pop_front() {
                 Some(msg) => Some(msg),
@@ -1750,27 +1753,43 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                                 continue;
                             }
                             album.insert(0, msg.clone());
-                            match handle_photo_shopping_turn(
-                                &workgraph_dir,
-                                &album,
-                                &plan,
-                                &channels,
-                                &route_config,
-                            )
-                            .await
-                            {
-                                Ok(()) => println!(
-                                    "[{}] photo-to-shopping turn from {} handled",
-                                    chrono::Utc::now().format("%H:%M:%S"),
-                                    msg.sender,
-                                ),
-                                Err(e) => eprintln!(
-                                    "[{}] photo-to-shopping turn from {} failed: {}",
-                                    chrono::Utc::now().format("%H:%M:%S"),
-                                    msg.sender,
-                                    crate::notify::telegram::redact_bot_token(&format!("{e:#}")),
-                                ),
-                            }
+                            // OFF THE POLL LOOP, like every other turn. A helper looks at a
+                            // photo for up to a minute and a half (five minutes with a model
+                            // at home), and this used to be awaited right here: until it was
+                            // done nobody in the house was heard, not even with "/shopping".
+                            // The photo turns themselves stay one after the other, because
+                            // each reads the list and then changes it.
+                            let dir_owned = workgraph_dir.clone();
+                            let cfg_owned = route_config.clone();
+                            let sender = msg.sender.clone();
+                            let in_turn = photo_turns.clone();
+                            tokio::spawn(async move {
+                                let _one_at_a_time = in_turn.lock().await;
+                                // A photo can only be fetched by the bot that it reached.
+                                let bots: Vec<TelegramChannel> = cfg_owned
+                                    .all_bots()
+                                    .into_iter()
+                                    .map(|(id, bot)| TelegramChannel::from_bot(id, bot))
+                                    .collect();
+                                let looked = handle_photo_shopping_turn(
+                                    &dir_owned, &album, &plan, &bots, &cfg_owned,
+                                );
+                                match looked.await {
+                                    Ok(()) => println!(
+                                        "[{}] photo-to-shopping turn from {} handled",
+                                        chrono::Utc::now().format("%H:%M:%S"),
+                                        sender,
+                                    ),
+                                    Err(e) => eprintln!(
+                                        "[{}] photo-to-shopping turn from {} failed: {}",
+                                        chrono::Utc::now().format("%H:%M:%S"),
+                                        sender,
+                                        crate::notify::telegram::redact_bot_token(&format!(
+                                            "{e:#}"
+                                        )),
+                                    ),
+                                }
+                            });
                             continue;
                         }
 
