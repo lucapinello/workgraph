@@ -305,9 +305,13 @@ pub fn audit_promise(reply: &str) -> PromiseAudit {
         }
     }
 
+    // What the reply asks OF THE PERSON is no commitment of the helper's, whatever verb it
+    // uses, so the two verb checks never see it.
+    let own = without_asks_of_the_person(&norm);
+
     // 3) An active, in-progress commitment verb.
     for p in ACTIVE_VERBS {
-        if contains_phrase(&norm, p) {
+        if contains_phrase(&own, p) {
             return action(p);
         }
     }
@@ -315,7 +319,7 @@ pub fn audit_promise(reply: &str) -> PromiseAudit {
     // 4) A first-person commitment opener paired with an action verb/object.
     if COMMIT_OPENERS.iter().any(|o| contains_phrase(&norm, o)) {
         for v in ACTION_VERBS {
-            if contains_phrase(&norm, v) {
+            if contains_phrase(&own, v) {
                 return action(v);
             }
         }
@@ -455,6 +459,34 @@ fn unconditional_clauses(norm: &str) -> Vec<String> {
         .collect()
 }
 
+/// The reply without what it asks of the person it answers: an action verb whose object is
+/// "me" ("tell me what you're thinking", "send me the recipe", "sending me the list would
+/// help"). That verb is the person's to do, so it can never be the helper's promise.
+///
+/// WHAT HAPPENED (a made-up house, 2026-12-17). Somebody confided in the cook: "don't tell …,
+/// but I'm planning a surprise dinner on Saturday". The answer was the right one, "Ooh, a
+/// secret dinner … Tell me what you're thinking and I'll help with recipes and timing." Its
+/// `i'll` and its `tell` made a promise of it, no task stood behind that promise, and so the
+/// house made one: "…'s got this one", "…'s on it", a question from a third helper, and at the
+/// end "Done! Follow up on chat request: don't tell … ✅", for a turn that had asked for nothing
+/// but silence.
+///
+/// "us" stays: "I'll book us a table" is a promise. Only "tell us", which no helper says of
+/// themselves, goes with the rest.
+fn without_asks_of_the_person(norm: &str) -> String {
+    let mut own = norm.to_string();
+    let asked = ACTION_VERBS
+        .iter()
+        .chain(ACTIVE_VERBS)
+        .map(|verb| format!("{verb} me"));
+    for phrase in asked.chain(["tell us".to_string()]) {
+        while let Some(at) = phrase_at(&own, &phrase) {
+            own.replace_range(at..at + phrase.len(), "");
+        }
+    }
+    own
+}
+
 fn action(matched: &str) -> PromiseAudit {
     PromiseAudit {
         kind: PromiseKind::Action,
@@ -491,8 +523,14 @@ pub(crate) fn normalize(s: &str) -> String {
 /// punctuation, emoji, string ends), so multi-word phrases like "set up" work
 /// too. `haystack` is expected already-[`normalize`]d.
 pub(crate) fn contains_phrase(haystack: &str, phrase: &str) -> bool {
+    phrase_at(haystack, phrase).is_some()
+}
+
+/// Where the first whole-phrase occurrence of `phrase` begins, by the boundaries of
+/// [`contains_phrase`].
+fn phrase_at(haystack: &str, phrase: &str) -> Option<usize> {
     if phrase.is_empty() {
-        return false;
+        return None;
     }
     let bytes = haystack.as_bytes();
     let mut start = 0;
@@ -502,11 +540,11 @@ pub(crate) fn contains_phrase(haystack: &str, phrase: &str) -> bool {
         let end = idx + phrase.len();
         let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
         if before_ok && after_ok {
-            return true;
+            return Some(idx);
         }
         start = idx + 1;
     }
-    false
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -553,8 +591,13 @@ pub fn fallback_task_title(human_message: &str, reply: &str) -> String {
         cleaned
     };
     let capped = cap_chars(&base, 120);
-    format!("Follow up on chat request: {capped}")
+    format!("{FALLBACK_TITLE_PREFIX}{capped}")
 }
+
+/// How the title of such a task begins. It is a title for the helpers: what the family
+/// hears when the work is done is what they asked for, without it
+/// ([`crate::notify::lifecycle::fallback_summary_from_title`]).
+pub const FALLBACK_TITLE_PREFIX: &str = "Follow up on chat request: ";
 
 /// The honest correction sent to the SAME chat when a promise could not be
 /// turned into an artifact even after a retry — never a silent drop, never a
@@ -747,6 +790,44 @@ mod tests {
         }
     }
 
+    /// The surprise dinner: what the reply asks of the person is nobody's promise.
+    #[test]
+    fn asking_the_person_for_more_is_no_promise() {
+        let confided = "don't tell Ada, but I'm planning a surprise dinner on Saturday";
+        let answer = "Ooh, a secret dinner, I love it. Saturday's wide open on the calendar, \
+                      so there's room for a proper cook. Tell me what you're thinking and I'll \
+                      help with recipes and timing. Your secret's safe with me.";
+        assert_eq!(audit_promise(answer), PromiseAudit::none());
+        assert_eq!(
+            audit_promise_in_turn(confided, answer),
+            PromiseAudit::none()
+        );
+        for reply in [
+            "Send me the recipe and I'll have a look.",
+            "I'll help with the timing. Just message me when you know the day.",
+            "Tell us what you fancy and I'll think about it.",
+            "Sending me the list would help, then I'll know what's missing.",
+            "Remind me which day that was? I'll look at the week.",
+        ] {
+            assert_eq!(audit_promise(reply), PromiseAudit::none(), "{reply:?}");
+        }
+        // What the helper says THEY will do is a promise as before, with the same words nearby.
+        for (reply, verb) in [
+            ("Tell me which day and I'll move it.", "move"),
+            (
+                "I'll tell Ben, and send me the recipe when you have it.",
+                "tell",
+            ),
+            ("Tell me the day. Adding it to the plan now.", "adding"),
+            ("I'll book us a table for seven.", "book"),
+            ("I'll send us all a note on Friday.", "send"),
+        ] {
+            let audit = audit_promise(reply);
+            assert_eq!(audit.kind, PromiseKind::Action, "{reply:?}");
+            assert_eq!(audit.matched.as_deref(), Some(verb), "{reply:?}");
+        }
+    }
+
     #[test]
     fn honest_decline_is_not_a_promise() {
         // An honest "I can't" is not a broken promise — no fallback owed.
@@ -806,6 +887,7 @@ mod tests {
         let t = fallback_task_title("add a green salad to Monday dinner", "Sure, on it!");
         assert!(t.contains("add a green salad to Monday dinner"), "{t}");
         assert!(t.starts_with("Follow up on chat request:"));
+        assert!(t.starts_with(FALLBACK_TITLE_PREFIX));
     }
 
     #[test]

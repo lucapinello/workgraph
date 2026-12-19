@@ -67,6 +67,16 @@ class Chat(HouseTest):
         [told] = self.told("find-a-cake-for-saturday")
         self.assertIn("looks after the", told, "whoever does it knows who they are")
 
+    def test_a_confidence_is_no_piece_of_work(self):
+        """The house once made a task of "Tell me what you're thinking and I'll help"."""
+        answer = "A secret dinner, lovely. Tell me what you're thinking and I'll help with the timing."
+        self.claude_will_say(answer)
+        self.telegram.writes(SAM, BEN, "don't tell Kim, but I'm planning a surprise dinner on Saturday")
+        self.until("Ben answers", lambda: self.telegram.to(SAM))
+        self.a_round_later()
+        self.assertEqual([m.text for m in self.telegram.to(SAM)], [answer])
+        self.assertNotIn("Follow up on chat request", (self.root / ".wg/graph.jsonl").read_text())
+
     def test_a_piece_of_work_with_a_question(self):
         self.claude_will_say("Let me see.\nTASK_CREATE: find a cake for Saturday")
         (self.dir / "takes").write_text("10")

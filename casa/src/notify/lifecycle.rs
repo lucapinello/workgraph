@@ -663,7 +663,12 @@ fn cap_summary(s: &str) -> String {
 pub fn fallback_summary_from_title(title: &str) -> Option<String> {
     let human = title.trim().replace('-', " ");
     let human = human.trim();
-    if human.is_empty() {
+    // A task the house made itself, because a helper promised and filed nothing, is titled
+    // for the helpers. The family hears what they asked for: "Done! Add a green salad to
+    // Monday dinner ✅", and no longer "Done! Follow up on chat request: add a green …".
+    let asked = human.strip_prefix(crate::notify::parity::FALLBACK_TITLE_PREFIX);
+    let human = asked.map_or(human, str::trim);
+    if human.is_empty() || (asked.is_some() && human == "chat request") {
         return None;
     }
     // FAMILY-VOICE GATE ON THE TITLE (see DEV_TICKET_SIGNALS). A title that reads like a
@@ -1680,6 +1685,33 @@ mod tests {
         assert_eq!(
             fallback_summary_from_title("Remind Kim on Friday to call the vet").unwrap(),
             "I'll remind Kim on Friday to call the vet"
+        );
+    }
+
+    /// A task the house made itself is titled for the helpers ("Follow up on chat request:
+    /// …"). The family heard that title read back: "Done! Follow up on chat request: add …".
+    #[test]
+    fn done_says_what_was_asked_for_and_not_the_title_of_a_task_the_house_made_itself() {
+        use crate::notify::parity::fallback_task_title;
+        let title = fallback_task_title("add a green salad to Monday dinner", "Sure, on it!");
+        let mut made = task_with("follow-up-on-chat-request", Status::Done);
+        made.title = title.clone();
+        assert_eq!(
+            summary_with_fallback(&made, LifecycleEvent::Done).as_deref(),
+            Some("Add a green salad to Monday dinner")
+        );
+        let done = render_line(
+            &origin(),
+            LifecycleEvent::Done,
+            &[],
+            fallback_summary_from_title(&title).as_deref(),
+            FailureShape::Final,
+        );
+        assert_eq!(done.unwrap(), "Done! Add a green salad to Monday dinner ✅");
+        // With nothing asked in words there is nothing to say back.
+        assert_eq!(
+            fallback_summary_from_title(&fallback_task_title("  ", "")),
+            None
         );
     }
 
