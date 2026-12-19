@@ -41,6 +41,22 @@ class Reminders(HouseTest):
         self.assertIn("Pack", pack.text)
         self.assertEqual(self.heard(SAM, "⏰"), [])
 
+    def test_somebody_else_takes_a_reminder_off(self):
+        """It used to be gone without a word to whoever was counting on it."""
+        people = self.root / ".wg/agency/bindings/telegram.yaml"
+        people.write_text(people.read_text().replace("confirmed: false", "confirmed: true"))
+        self.open_the_house("listen")
+        self.telegram.writes(SAM, ADA, "remind Kim tomorrow at 9am to bring the wine")
+        self.until("Ada promises", lambda: self.heard(SAM, "Will do — I'll remind Kim"))
+        self.telegram.writes(KIM, ADA, "cancel the reminder about the wine")
+        [said] = self.until("Kim reads that it is off", lambda: self.heard(KIM, "Cancelled"))
+        self.assertEqual(said.text, "Cancelled — Bring the wine ✓ I'm telling Sam that it's off.")
+        [note] = self.until("Sam is told", lambda: self.heard(SAM, "⏰"), 150)
+        self.assertEqual(note.text, "⏰ Kim cancelled the reminder you set for them: Bring the wine")
+        self.a_round_later()
+        self.assertEqual(len(self.heard(SAM, "⏰")), 1, "once")
+        self.assertEqual(self.heard(KIM, "⏰"), [], "and the reminder itself is off")
+
     def test_from_the_kitchen_screen_when_the_week_has_no_plan(self):
         self.asks_on_the_website("remind me tomorrow at 9am to call the vet")
         self.assertIn("Call the vet", self.casa("telegram", "remind", "--list").stdout)

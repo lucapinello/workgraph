@@ -751,6 +751,58 @@ pub fn intent_to_reminder(intent: &AdHocIntent, recipient: &str, bot: &str) -> R
     }
 }
 
+/// How a reminder that one person set for another ends. [`asked_by`] reads it back.
+pub const ASKED_BY_TAIL: &str = " asked me to remind you)";
+
+/// What a reminder says, and who set it for somebody else (nobody: whoever it is for set it).
+pub fn asked_by(text: &str) -> (&str, Option<&str>) {
+    let found = text
+        .strip_suffix(ASKED_BY_TAIL)
+        .and_then(|rest| rest.rsplit_once(" ("));
+    match found {
+        Some((what, who)) if !who.is_empty() => (what, Some(who)),
+        _ => (text, None),
+    }
+}
+
+/// The notes that say a reminder is off, for those it concerned other than `by`, who cancelled
+/// it: the person it was for, and the person who set it. They reach them at once and the way
+/// the reminder would have, so nobody goes on counting on something that is gone.
+///
+/// A reminder for everybody (no recipient) is cancelled where everybody reads it and needs none.
+pub fn cancelled_notes(cancelled: &Reminder, by: &str, now: NaiveDateTime) -> Vec<Reminder> {
+    let (what, set_by) = asked_by(&cancelled.text);
+    let by = by.trim();
+    let mut notes = Vec::new();
+    let mut tell = |whom: &str, text: String| {
+        if whom.is_empty() || by.is_empty() || whom == by {
+            return;
+        }
+        let intent = AdHocIntent {
+            due: now,
+            text,
+            confirmation: String::new(),
+        };
+        notes.push(intent_to_reminder(&intent, whom, &cancelled.bot));
+    };
+    tell(
+        &cancelled.recipient,
+        format!("{by} cancelled this reminder: {what}"),
+    );
+    if let Some(set_by) = set_by.filter(|who| *who != cancelled.recipient) {
+        let whose = match cancelled.recipient.as_str() {
+            "" => "everybody",
+            name if name == by => "them",
+            name => name,
+        };
+        tell(
+            set_by,
+            format!("{by} cancelled the reminder you set for {whose}: {what}"),
+        );
+    }
+    notes
+}
+
 // ---------------------------------------------------------------------------
 // Fail-closed guards: a read, a past day, and a cancellation (date-reminder-fail)
 // ---------------------------------------------------------------------------

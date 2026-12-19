@@ -1630,7 +1630,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                                 let read = try_reminder_readback(dir, &writer, body, now);
                                 read.map(|reply| ("reminder-read", reply))
                                     .or_else(|| {
-                                        let reply = try_cancel_reminder(dir, body, now)?;
+                                        let reply = try_cancel_reminder(dir, &writer, body, now)?;
                                         Some(("reminder-cancel", reply))
                                     })
                                     .or_else(|| {
@@ -1956,7 +1956,7 @@ fn try_register_reminder(
     for name in &whom {
         let mut intent = intent.clone();
         if ![name.as_str(), writer].contains(&"") && name != writer {
-            intent.text += &format!(" ({writer} asked me to remind you)");
+            intent.text += &format!(" ({writer}{}", reminder::ASKED_BY_TAIL);
         }
         let person = people.iter().find(|person| person.name == *name);
         let bot = person.and_then(|person| person.bot_id.clone());
@@ -2126,8 +2126,15 @@ fn try_reminder_readback(
 /// "the one match" it used to act on could be one of two live reminders, and the
 /// family got "Cancelled — …" for a reminder they still had. It now surveys the
 /// plan too and stands down unless the ad-hoc row is the ONLY candidate anywhere.
+///
+/// SOMEBODY ELSE'S REMINDER. This is said in a private chat, so nobody else reads the
+/// "Cancelled". Anybody of the family may still take any reminder off, as they may read each
+/// other's week; but a reminder that `writer` cancels for somebody else used to be gone
+/// without a word to the person who was counting on it. Now whoever it was for, and whoever
+/// set it, are told at once ([`reminder::cancelled_notes`]), and `writer` reads that they are.
 fn try_cancel_reminder(
     workgraph_dir: &Path,
+    writer: &str,
     body: &str,
     now: chrono::NaiveDateTime,
 ) -> Option<String> {
@@ -2153,11 +2160,21 @@ fn try_cancel_reminder(
         // dropping the wrong one.
         Ok(None) | Err(_) => return None,
     };
+    let notes = reminder::cancelled_notes(&cancelled, writer, now);
+    let told: Vec<_> = notes.iter().map(|note| note.recipient.clone()).collect();
+    for note in notes {
+        store.add(note);
+    }
     if let Err(e) = store.save(&path) {
         eprintln!("Failed to persist the reminder cancellation: {e}");
         return None;
     }
-    Some(format!("Cancelled — {} \u{2713}", cancelled.text))
+    let (what, _) = reminder::asked_by(&cancelled.text);
+    let telling = match told.as_slice() {
+        [] => String::new(),
+        names => format!(" I'm telling {} that it's off.", names.join(" and ")),
+    };
+    Some(format!("Cancelled — {what} \u{2713}{telling}"))
 }
 
 /// Resolve an inbound message's sender to the identity downstream auth uses
@@ -6277,8 +6294,13 @@ domains = ["coordination"]
             )
             .is_none()
         );
-        let confirmation = try_cancel_reminder(&wg, "cancel the reminder about the trout", now)
-            .expect("the cancel is honoured");
+        let confirmation = try_cancel_reminder(
+            &wg,
+            "Household Member",
+            "cancel the reminder about the trout",
+            now,
+        )
+        .expect("the cancel is honoured");
         assert!(
             confirmation.to_lowercase().contains("trout"),
             "the confirmation names what went: {confirmation}"
@@ -6291,7 +6313,106 @@ domains = ["coordination"]
         );
 
         // A cancel that matches nothing leaves the turn to the composer.
-        assert!(try_cancel_reminder(&wg, "cancel the reminder about the trout", now,).is_none());
+        assert!(
+            try_cancel_reminder(
+                &wg,
+                "Household Member",
+                "cancel the reminder about the trout",
+                now,
+            )
+            .is_none()
+        );
+    }
+
+    /// A reminder that somebody else cancels in a private chat used to be gone without a
+    /// word to the person who was counting on it.
+    #[test]
+    fn whoever_a_cancelled_reminder_concerned_is_told() {
+        use crate::notify::reminder::AdHocStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let wg = root.join(".wg");
+        std::fs::create_dir_all(&wg).unwrap();
+        let relay = "[[agent]]\nid = \"garden-relay\"\nname = \"Garden Relay\"\ndomains = [\"coordination\"]\n";
+        std::fs::write(root.join("household.toml"), relay).unwrap();
+        seed_confirmed_binding(&wg, "7001001", "member-one", "Ada Lark");
+        seed_confirmed_binding(&wg, "7001002", "member-two", "Ben Lark");
+        seed_confirmed_binding(&wg, "7001003", "member-three", "Cleo Lark");
+        let now =
+            chrono::NaiveDateTime::parse_from_str("2026-07-12T10:00", "%Y-%m-%dT%H:%M").unwrap();
+        let pending = || AdHocStore::load(&AdHocStore::path(root)).reminders;
+        let texts = || -> Vec<(String, String)> {
+            let all = pending().into_iter();
+            all.map(|r| (r.recipient, r.text)).collect()
+        };
+        let set = |who: &str, words: &str| try_register_reminder(&wg, who, words, now).unwrap();
+        let cancel = |who: &str, what: &str| {
+            let words = format!("cancel the reminder about the {what}");
+            try_cancel_reminder(&wg, who, &words, now).unwrap()
+        };
+
+        // Their own, set by themselves: nobody else has to hear of it. (The control.)
+        set("Ada Lark", "remind me Thursday at 9am to defrost the trout");
+        assert_eq!(
+            cancel("Ada Lark", "trout"),
+            "Cancelled — Defrost the trout \u{2713}"
+        );
+        assert_eq!(texts(), []);
+
+        // Set by one for another, cancelled by a third: both are told, and the third reads so.
+        set(
+            "Ada Lark",
+            "remind Ben Lark Thursday at 9am to call the dentist",
+        );
+        assert_eq!(
+            cancel("Cleo Lark", "dentist"),
+            "Cancelled — Call the dentist \u{2713} I'm telling Ben Lark and Ada Lark that it's off."
+        );
+        let told = texts();
+        let note = |whom: &str, text: &str| (whom.to_string(), text.to_string());
+        assert_eq!(
+            told,
+            [
+                note(
+                    "Ben Lark",
+                    "Cleo Lark cancelled this reminder: Call the dentist"
+                ),
+                note(
+                    "Ada Lark",
+                    "Cleo Lark cancelled the reminder you set for Ben Lark: Call the dentist"
+                ),
+            ]
+        );
+        assert!(pending().iter().all(|r| r.due == now), "they hear at once");
+
+        // Cancelled by the one who set it: only the one it was for has to be told.
+        std::fs::remove_file(AdHocStore::path(root)).unwrap();
+        set(
+            "Ada Lark",
+            "remind Ben Lark Thursday at 9am to water the garden",
+        );
+        assert_eq!(
+            cancel("Ada Lark", "garden"),
+            "Cancelled — Water the garden \u{2713} I'm telling Ben Lark that it's off."
+        );
+        // Cancelled by the one it was for: the one who set it.
+        std::fs::remove_file(AdHocStore::path(root)).unwrap();
+        set(
+            "Ada Lark",
+            "remind Ben Lark Thursday at 9am to water the garden",
+        );
+        assert_eq!(
+            cancel("Ben Lark", "garden"),
+            "Cancelled — Water the garden \u{2713} I'm telling Ada Lark that it's off."
+        );
+        assert_eq!(
+            texts(),
+            [note(
+                "Ada Lark",
+                "Ben Lark cancelled the reminder you set for them: Water the garden"
+            )]
+        );
     }
 
     /// cross-surface-reminder: this lane sees only the ad-hoc store, so "the one
@@ -6348,7 +6469,13 @@ domains = ["coordination"]
         let before = std::fs::read(AdHocStore::path(root)).unwrap();
 
         assert!(
-            try_cancel_reminder(&wg, "cancel the reminder about the dentist", now,).is_none(),
+            try_cancel_reminder(
+                &wg,
+                "Household Member",
+                "cancel the reminder about the dentist",
+                now,
+            )
+            .is_none(),
             "two live candidates across the two surfaces must not be resolved here"
         );
         assert_eq!(
@@ -6369,8 +6496,13 @@ domains = ["coordination"]
              | Thu 07-16 | 18:30 | Cook: chickpea & spinach curry | Bruno |\n",
         )
         .unwrap();
-        let confirmation = try_cancel_reminder(&wg, "cancel the reminder about the dentist", now)
-            .expect("the sole remaining candidate is cancelled");
+        let confirmation = try_cancel_reminder(
+            &wg,
+            "Household Member",
+            "cancel the reminder about the dentist",
+            now,
+        )
+        .expect("the sole remaining candidate is cancelled");
         assert!(
             confirmation.to_lowercase().contains("dentist"),
             "the confirmation names what went: {confirmation}"
