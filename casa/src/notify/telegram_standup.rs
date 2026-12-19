@@ -37,6 +37,10 @@ use super::telegram_conversation::canonical_agent_id;
 use crate::graph::{HouseholdTask, Status, WorkGraph};
 use crate::house::tasks;
 
+/// What a helper carries whom the household gave no emoji. Where a sign says who somebody is
+/// (the "on it" line), this one says nothing and is left out.
+pub const NO_EMOJI: &str = "🤖";
+
 /// One public persona record from the ordered project-local `[[agent]]` list.
 ///
 /// Tokens never belong here. `id` joins this committable presentation record to
@@ -89,7 +93,7 @@ pub fn load_household_personas(project_root: &Path) -> Result<Vec<HouseholdPerso
         personas.push(HouseholdPersona {
             id,
             display_name: field("name")?,
-            emoji: field("emoji").unwrap_or_else(|_| "🤖".to_string()),
+            emoji: field("emoji").unwrap_or_else(|_| NO_EMOJI.to_string()),
         });
     }
     Ok(personas)

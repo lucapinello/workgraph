@@ -60,7 +60,8 @@ class Chat(HouseTest):
         heard = lambda: [m.text for m in self.telegram.to(SAM)]
         self.until("it is done", lambda: "Done!" in heard()[-1] if heard() else False, 120)
         _, started, done = heard()
-        self.assertIn("on it 🍳", started)
+        # Whoever is at it, with their own sign: it was a frying pan for everybody.
+        self.assertIn(started, ("Ada is on it 🗓", "Ben is on it 🍲"))
         self.assertEqual(done, "Done! Find a cake for Saturday ✅")
         self.assertEqual(self.telegram.to(GROUP), [])
         [told] = self.told("find-a-cake-for-saturday")
@@ -105,7 +106,7 @@ class ChatOnTheWebsite(HouseTest):
         website.refuses = False
         self.until_done(chat, "tacos", seconds=120)
         said = lambda: [(note["thread"], note["text"]) for note in website.notes]
-        started, done = "Ben is on it 🍳", "Done! Change Friday to tacos ✅"
+        started, done = "Ben is on it 🍲", "Done! Change Friday to tacos ✅"
         self.until("it is done", lambda: ("sam__ada", done) in said())
         self.assertEqual(said(), [("sam__ada", started), ("sam__ada", done)])
         self.assertEqual(self.telegram.to(SAM) + self.telegram.to(GROUP), [])

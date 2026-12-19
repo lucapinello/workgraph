@@ -9477,6 +9477,7 @@ domains = ["coordination"]
             workers: vec!["configured-worker".to_string()],
             summary: None,
             failure: FailureShape::Dropped,
+            sign: String::new(),
         };
         let policy = DigestPolicy::default();
         let lifecycle_id = lifecycle::notification_id(&input.task_id, input.event);
@@ -9577,6 +9578,7 @@ domains = ["coordination"]
             workers: vec!["configured-worker".to_string()],
             summary: None,
             failure: FailureShape::Final,
+            sign: String::new(),
         };
         let policy = DigestPolicy::default();
         let lifecycle_id = lifecycle::notification_id(&input.task_id, LifecycleEvent::Failed);

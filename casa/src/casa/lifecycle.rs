@@ -14,6 +14,7 @@ use crate::graph::Task;
 use crate::house::{House, again, people, tasks};
 use crate::notify::casa_feed::PersonaCatalog;
 use crate::notify::lifecycle::{LifecycleEvent, LifecycleFire};
+use crate::notify::telegram_standup::NO_EMOJI;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -168,12 +169,31 @@ pub(crate) fn lifecycle_result_rearms(
     fires.map(rearm_entry).collect()
 }
 
-/// Whose work it is, by the name the family knows. Often that is not the helper they asked.
-fn lifecycle_workers(house: &House, personas: &PersonaCatalog, task: &Task) -> Vec<String> {
+/// Whose work it is, by the name the family knows, and their sign. Often that is not the helper
+/// they asked (`asked`); while nobody is known to be at work, the "on it" line names that one,
+/// so it is their sign then. A helper whom the household gave no emoji has none here either.
+fn lifecycle_workers(
+    house: &House,
+    personas: &PersonaCatalog,
+    task: &Task,
+    asked: &str,
+) -> (Vec<String>, String) {
     let helper = task.agent.as_deref();
     let helper = helper.and_then(|id| people::somebody(house, id).ok());
-    let name = helper.and_then(|helper| Some(personas.identity(&helper.name)?.0));
-    name.into_iter().collect()
+    let at_work = helper.and_then(|helper| personas.identity(&helper.name));
+    let sign = match &at_work {
+        Some((_, emoji)) => emoji.clone(),
+        None => personas
+            .identity(asked)
+            .map(|(_, emoji)| emoji)
+            .unwrap_or_default(),
+    };
+    let sign = if sign == NO_EMOJI {
+        String::new()
+    } else {
+        sign
+    };
+    (at_work.map(|(name, _)| name).into_iter().collect(), sign)
 }
 
 /// The lifecycle report-back's delivery line. The event slug and task id are
@@ -434,9 +454,10 @@ pub fn run_lifecycle(
         let Some(origin) = tasks::asked_in(&graph, task) else {
             continue;
         };
-        let workers = lifecycle_workers(&house, &personas, task);
+        let (workers, sign) = lifecycle_workers(&house, &personas, task, &origin.persona);
         let event = lifecycle::event_for_request(task, &graph, &given_up);
-        inputs.extend(LifecycleInput::from_task(task, origin, event, workers));
+        let input = LifecycleInput::from_task(task, origin, event, workers);
+        inputs.extend(input.map(|input| input.signed(sign)));
     }
 
     let log_path = FiredLog::path(&root);

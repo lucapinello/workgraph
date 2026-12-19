@@ -295,9 +295,9 @@ pub fn derive_task_id(title: &str, exists: impl Fn(&str) -> bool) -> String {
 /// The family-voice gate for a lifecycle NAME: is `name` a plausible persona /
 /// human display name, safe to speak in the family group?
 ///
-/// Lifecycle lines address the family in plain voice — "Bruno's on it 🍳" — and
+/// Lifecycle lines address the family in plain voice — "Bruno's on it" — and
 /// must NEVER leak a raw worker id, task id, or content hash. The 7:20 taco run
-/// composed "Agent-2972 is on it 🍳" because the worker's agency id
+/// composed "Agent-2972 is on it" because the worker's agency id
 /// (`agent-2972`) slipped through as a "name". This gate is the hard backstop:
 /// the composer only ever renders a name that passes it, falling back to the
 /// owning persona (or a name-free "On it") otherwise. Rejects, in order:
@@ -374,8 +374,9 @@ pub const ABANDON_DROPPED_LINE: &str =
 /// Compose the family-voice notification for `event`, in the origin persona's
 /// voice — or `None` when the family owes silence.
 ///
-/// * `Started` — "Nora and Bruno are on it 🍳" when the workers are known, else
-///   the composing persona's own "on it".
+/// * `Started` — "Nora and Bruno are on it" when the workers are known, else
+///   the composing persona's own "on it". The sign that closes it is not part of this
+///   line: [`LifecycleInput::render`] adds the one of whoever is at work.
 /// * `Done` — "Done! {what changed}" when a change summary was recorded, else a
 ///   warm generic completion.
 /// * `Failed` — an honest, never-technical one-liner chosen by `failure`:
@@ -397,9 +398,9 @@ pub fn render_line(
         LifecycleEvent::Started => {
             // FAMILY-VOICE GATE (morning-taco-bugs): speak only names that pass
             // [`is_family_safe_name`]. A raw worker id ("agent-2972") is dropped
-            // here so it can never reach the family as "Agent-2972 is on it 🍳";
+            // here so it can never reach the family as "Agent-2972 is on it";
             // the line falls back to the OWNING PERSONA's name, or a name-free
-            // "On it 🍳" when even that is not a speakable name.
+            // "On it" when even that is not a speakable name.
             let safe: Vec<String> = workers
                 .iter()
                 .filter(|w| is_family_safe_name(w))
@@ -408,14 +409,14 @@ pub fn render_line(
             if safe.is_empty() {
                 let persona = origin.persona.trim();
                 if is_family_safe_name(persona) {
-                    format!("{}'s on it 🍳", pretty(persona))
+                    format!("{}'s on it", pretty(persona))
                 } else {
-                    "On it 🍳".to_string()
+                    "On it".to_string()
                 }
             } else {
                 let names = join_names(&safe);
                 let is_are = if safe.len() > 1 { "are" } else { "is" };
-                format!("{names} {is_are} on it 🍳")
+                format!("{names} {is_are} on it")
             }
         }
         LifecycleEvent::Done => match summary.map(str::trim).filter(|s| !s.is_empty()) {
@@ -865,6 +866,10 @@ pub struct LifecycleInput {
     /// For a `Failed` event, the honest shape of the outcome — which line may be
     /// spoken, and whether one may be spoken at all. Irrelevant for `Started`/`Done`.
     pub failure: FailureShape,
+    /// The sign of whoever is at work, their emoji in household.toml, which closes the
+    /// "on it" line. Empty: the line has none. It used to be a frying pan for everybody,
+    /// also for the helper who keeps the calendar.
+    pub sign: String,
 }
 
 impl LifecycleInput {
@@ -886,18 +891,33 @@ impl LifecycleInput {
             workers,
             summary: summary_with_fallback(task, event),
             failure: failure_shape(task),
+            sign: String::new(),
         })
+    }
+
+    /// The same, with the sign of whoever is at work.
+    pub fn signed(mut self, sign: impl Into<String>) -> Self {
+        self.sign = sign.into();
+        self
     }
 
     /// The rendered family-voice line for this input, or `None` when it owes
     /// silence.
     pub fn render(&self) -> Option<String> {
-        render_line(
+        let line = render_line(
             &self.origin,
             self.event,
             &self.workers,
             self.summary.as_deref(),
             self.failure,
+        )?;
+        let sign = self.sign.trim();
+        Some(
+            if self.event == LifecycleEvent::Started && !sign.is_empty() {
+                format!("{line} {sign}")
+            } else {
+                line
+            },
         )
     }
 }
@@ -1244,18 +1264,37 @@ mod tests {
         };
         assert_eq!(
             started(&["nora".into(), "bruno".into()]),
-            "Nora and Bruno are on it 🍳"
+            "Nora and Bruno are on it"
         );
-        assert_eq!(started(&["nora".into()]), "Nora is on it 🍳");
+        assert_eq!(started(&["nora".into()]), "Nora is on it");
         // No known workers → the composing persona's own "on it".
-        assert_eq!(started(&[]), "Otto's on it 🍳");
+        assert_eq!(started(&[]), "Otto's on it");
+    }
+
+    /// A frying pan closed every "on it" line, whoever was at work: "Otto's on it 🍳" from
+    /// the helper who keeps the calendar. Now it is the sign of the one who is, and none
+    /// where the household gave them none.
+    #[test]
+    fn lifecycle_started_closes_with_the_sign_of_whoever_is_at_work() {
+        let at_work = |sign: &str| {
+            let mut one = input("t1", LifecycleEvent::Started);
+            one.workers = vec!["otto".into()];
+            one.signed(sign).render().unwrap()
+        };
+        assert_eq!(at_work("📅"), "Otto is on it 📅");
+        assert_eq!(at_work(""), "Otto is on it");
+        assert_eq!(at_work("  "), "Otto is on it");
+        // Only that line carries it.
+        let mut done = input("t1", LifecycleEvent::Done).signed("📅");
+        done.summary = Some("Friday is tacos now".into());
+        assert_eq!(done.render().unwrap(), "Done! Friday is tacos now ✅");
     }
 
     /// THE 7:20 TACO LEAK (morning-taco-bugs). The started-notification composed
     /// "Agent-2972 is on it 🍳" (telegram.log 11:21:48) — a raw worker id spoken
     /// to the family. A worker id must NEVER be a lifecycle name: it is dropped
     /// and the line falls back to the OWNING PERSONA (the origin persona = Bruno
-    /// here), producing "Bruno's on it 🍳".
+    /// here), producing "Bruno's on it".
     #[test]
     fn lifecycle_started_never_leaks_a_raw_worker_id() {
         let o = TaskOrigin::new(
@@ -1274,7 +1313,7 @@ mod tests {
                 FailureShape::Final
             )
             .unwrap(),
-            "Bruno's on it 🍳"
+            "Bruno's on it"
         );
         // A safe co-worker still speaks; the junk id is filtered out of the join.
         assert_eq!(
@@ -1286,7 +1325,7 @@ mod tests {
                 FailureShape::Final
             )
             .unwrap(),
-            "Nora is on it 🍳"
+            "Nora is on it"
         );
     }
 
@@ -1481,6 +1520,7 @@ mod tests {
             workers: vec!["nora".into(), "bruno".into()],
             summary: None,
             failure: FailureShape::Final,
+            sign: String::new(),
         }
     }
 
@@ -1493,7 +1533,7 @@ mod tests {
         let inputs = vec![input("t1", LifecycleEvent::Started)];
         let r1 = lifecycle_tick(&inputs, &mut log, &mut store, now(), &policy);
         assert_eq!(r1.fired.len(), 1);
-        assert_eq!(r1.fired[0].text, "Nora and Bruno are on it 🍳");
+        assert_eq!(r1.fired[0].text, "Nora and Bruno are on it");
 
         // Same event again → already fired, nothing new.
         let r2 = lifecycle_tick(&inputs, &mut log, &mut store, now(), &policy);
@@ -1870,7 +1910,7 @@ mod tests {
             task_id: "tweak-w29-meals".into(),
             event: LifecycleEvent::Started,
             origin: origin(),
-            text: "Nora and Bruno are on it 🍳".into(),
+            text: "Nora and Bruno are on it".into(),
         };
         let line = dry_run_line(&fire);
         assert!(line.contains("chat 12345"));
