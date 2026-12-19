@@ -328,6 +328,39 @@ impl IpcResponse {
     }
 }
 
+/// Put the per-connection I/O bound on an accepted stream.
+///
+/// macOS refuses to set an option on a socket that has been shut down
+/// (`EINVAL`, setsockopt(2): "The socket has been shut down"), and an accepted
+/// connection whose peer has already closed its end is one. Linux sets the
+/// option. So a client that connects and leaves before the daemon comes round
+/// to it — a probe that only checks that the socket answers, or a caller
+/// whose own deadline passed during a long tick — failed this setup on macOS:
+/// the daemon logged `[ERROR] Error handling connection: Invalid argument (os
+/// error 22)` and dropped whatever the client had sent, where Linux reads the
+/// request, serves it and cancels the late reply.
+///
+/// A peer that is gone cannot strand the daemon, which is all the bound is
+/// for: reads drain what it sent and then see EOF, and writes fail at once.
+/// The refusal therefore means there is nothing left to bound, not a fault,
+/// and the connection is handled as on Linux.
+fn bound_connection_io(stream: &Stream, timeout: Duration) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    let bounded = stream
+        .set_recv_timeout(Some(timeout))
+        .and_then(|()| stream.set_send_timeout(Some(timeout)));
+    match bounded {
+        Err(error) if peer_left_before_io_bound(&error) => Ok(()),
+        other => other,
+    }
+}
+
+/// The timeouts are constants the kernel accepts, so on macOS `EINVAL` from
+/// setting them says one thing: the peer shut the socket down first.
+fn peer_left_before_io_bound(error: &std::io::Error) -> bool {
+    cfg!(target_os = "macos") && error.kind() == std::io::ErrorKind::InvalidInput
+}
+
 /// Handle a single IPC connection
 ///
 /// Each connection carries exactly one request and one response. Returning
@@ -356,9 +389,7 @@ pub(crate) fn handle_connection(
     // on both directions so a partial writer or a client that never reads its
     // response cannot strand ticks and all subsequent IPC indefinitely.
     const IPC_IO_TIMEOUT: Duration = Duration::from_millis(500);
-    stream.set_nonblocking(false)?;
-    stream.set_recv_timeout(Some(IPC_IO_TIMEOUT))?;
-    stream.set_send_timeout(Some(IPC_IO_TIMEOUT))?;
+    bound_connection_io(&stream, IPC_IO_TIMEOUT)?;
 
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();
@@ -456,9 +487,7 @@ pub(crate) fn handle_chat_control_connection(
     logger: &DaemonLogger,
 ) -> Result<Option<u32>> {
     const IPC_IO_TIMEOUT: Duration = Duration::from_millis(500);
-    stream.set_nonblocking(false)?;
-    stream.set_recv_timeout(Some(IPC_IO_TIMEOUT))?;
-    stream.set_send_timeout(Some(IPC_IO_TIMEOUT))?;
+    bound_connection_io(&stream, IPC_IO_TIMEOUT)?;
 
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();
@@ -6603,5 +6632,99 @@ poll_interval = 60
         assert_eq!(delta["revision"], revision);
         assert!(delta["tasks"].as_array().unwrap().is_empty());
         assert_eq!(delta["counts"]["total"], 2);
+    }
+
+    /// An accepted connection whose client has already hung up, as the daemon
+    /// gets one from its own listener when a client connects and leaves before
+    /// the daemon comes round to it.
+    #[cfg(unix)]
+    fn connection_its_client_already_left(dir: &Path, sent: &[u8]) -> Stream {
+        let socket = dir.join("d.sock");
+        let listener = super::super::bind_socket(&socket).unwrap();
+        let mut client = super::super::connect_to_socket(&socket).unwrap();
+        client.write_all(sent).unwrap();
+        drop(client);
+        listener.accept().unwrap()
+    }
+
+    /// `handle_connection` on such a connection: its result, and whether the
+    /// request asked the coordinator to wake.
+    #[cfg(unix)]
+    fn serve_connection_its_client_already_left(sent: &[u8]) -> (Result<()>, bool) {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let stream = connection_its_client_already_left(dir, sent);
+        let logger = DaemonLogger::open(dir).unwrap();
+        let mut cfg = DaemonConfig {
+            max_agents: 0,
+            executor: "claude".to_string(),
+            poll_interval: Duration::from_secs(60),
+            model: None,
+            provider: None,
+            paused: false,
+            settling_delay: Duration::from_millis(2000),
+        };
+        let (mut running, mut wake_coordinator, mut kick_dispatcher) = (true, false, false);
+        let (mut urgent_wake, mut requested_shutdown) = (false, false);
+        let (mut pending, mut delete, mut interrupt) = (Vec::new(), Vec::new(), Vec::new());
+        let served = handle_connection(
+            dir,
+            stream,
+            &mut running,
+            &mut wake_coordinator,
+            &mut kick_dispatcher,
+            &mut urgent_wake,
+            &mut pending,
+            &mut delete,
+            &mut interrupt,
+            &mut cfg,
+            &logger,
+            &mut requested_shutdown,
+        );
+        (served, wake_coordinator)
+    }
+
+    /// A client whose own deadline passed during a long tick has sent its
+    /// request and gone. Linux reads the request, serves it and cancels the
+    /// late reply. macOS refused to put the I/O bound on the abandoned socket
+    /// (`EINVAL`), and the daemon logged `[ERROR] Error handling connection:
+    /// Invalid argument (os error 22)` and dropped the request unread.
+    #[cfg(unix)]
+    #[test]
+    fn request_of_a_client_that_already_left_is_served_and_its_reply_cancelled() {
+        let (served, woke) =
+            serve_connection_its_client_already_left(b"{\"cmd\":\"graph_changed\"}\n");
+        served.expect("a client that hung up is a cancelled reply, not a daemon error");
+        assert!(
+            woke,
+            "what it sent before it left must be served, on every platform"
+        );
+    }
+
+    /// A probe that only checks that the socket answers connects and leaves
+    /// without a word: that was already "disconnected without a request" on
+    /// Linux, and the same `[ERROR]` line on macOS.
+    #[cfg(unix)]
+    #[test]
+    fn client_that_left_without_a_request_is_not_an_error() {
+        let (served, woke) = serve_connection_its_client_already_left(b"");
+        served.expect("a client that left without a word is not a daemon error");
+        assert!(!woke, "nothing was asked, so nothing may be done");
+    }
+
+    /// The chat-control lane puts the same bound on its connections.
+    #[cfg(unix)]
+    #[test]
+    fn chat_control_client_that_already_left_is_not_an_error() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        let stream = connection_its_client_already_left(dir, b"");
+        let logger = DaemonLogger::open(dir).unwrap();
+        let created = handle_chat_control_connection(dir, stream, &logger)
+            .expect("a client that left without a word is not a daemon error");
+        assert_eq!(
+            created, None,
+            "nothing was asked, so no chat may be created"
+        );
     }
 }
