@@ -2121,9 +2121,14 @@ pub fn goes_on(text: &str, asked: bool) -> bool {
 /// ("what's for dinner tonight?", [`ownership::reads_a_meal`]) is the kitchen's, as it is on
 /// the website. No task comes of a read, so there is no owner for the voice to agree with.
 ///
+///
+/// Asked in two places, so that they cannot part: where the wording itself says the house is
+/// meant (the ladder here), and where a model says so about a line the wording left to the
+/// family (`casa::router::model::HybridStrategy`).
+///
 /// [`ownership::classify_domain`]: crate::notify::ownership::classify_domain
 /// [`ownership::reads_a_meal`]: crate::notify::ownership::reads_a_meal
-fn domain_voice(
+pub(crate) fn domain_voice(
     text: &str,
     config: &TelegramConfig,
     owner_map: &crate::notify::ownership::OwnerMap,
@@ -2172,12 +2177,8 @@ fn domain_voice(
 /// helper who has the cooking, where that is not also the one who speaks for the house and where
 /// that helper has a bot. `None` for every other message and every other house.
 ///
-/// Asked in two places, so that they cannot part: where the wording itself says the house is
-/// meant ([`domain_voice`]), and where a model says so about a line the wording left to the family
-/// (`casa::router::model::HybridStrategy`).
-///
 /// [`ownership::reads_a_meal`]: crate::notify::ownership::reads_a_meal
-pub fn kitchen_for_a_meal_read(
+fn kitchen_for_a_meal_read(
     text: &str,
     config: &TelegramConfig,
     owner_map: &crate::notify::ownership::OwnerMap,
@@ -3588,6 +3589,8 @@ mod tests {
             "what are the dinners this week?",
             "what's the plan for dinner tonight?",
             "what is on the menu tomorrow?",
+            // To hear it again is to read it: nothing is to be remembered for later.
+            "remind me what's for dinner tonight?",
         ] {
             assert_one(&elect(ask, &[], None), "bruno", AddressedBy::MealRead);
         }

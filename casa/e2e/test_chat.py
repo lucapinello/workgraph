@@ -173,10 +173,11 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
         says("any idea for dinner on Friday?", BEN, "Fish or noodles?")
         says("Ben, what's for dinner tonight?", BEN, "Pasta, as Dot says.")
         says("what\u2019s for lunch tomorrow?", self.DOT, "Soup.")  # as a phone writes it
+        says("remind me what's for dinner tonight?", self.DOT, "Pasta, as I said.")  # to hear it again
 
     def test_and_where_a_model_lets_the_house_in(self):
-        """"can you tell me" may be meant for Kim, so the wording decides nothing. A model does: the house."""
-        model = ChatModel(lambda message: "dinner" in message)
+        """"can you …" may be meant for Kim, so the wording decides nothing. A model says: the house. It never says who."""
+        model = ChatModel(lambda message: "dinner" in message or "boiler" in message)
         self.addCleanup(model.close)
         with open(self.root / ".wg/config.toml", "a") as settings:
             settings.write(
@@ -187,10 +188,13 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
         says = self.says_in_the_group
         read, idea = "can you tell me what's for dinner tonight?", "can you suggest a dinner for Thursday?"
         says(read, self.DOT, "Pasta tonight.")
-        says(idea, ADA, "Ben will have one.")  # whoever speaks for the house, as before
+        says(idea, BEN, "Fish or noodles?")  # he plans what is eaten, as where the wording decides
         unmarked = "hey what's for dinner tonight"  # as on a phone: no question mark, and a word before it
         says(unmarked, self.DOT, "Still pasta.")
-        self.assertEqual([message for *_, message in model.asked], [read] * 2 + [idea] * 2 + [unmarked] * 2)
+        boiler = "do you know why the boiler is so loud?"  # nobody's topic: whoever speaks for the house
+        says(boiler, ADA, "No idea.")
+        asked = [read] * 2 + [idea] * 2 + [unmarked] * 2 + [boiler] * 2
+        self.assertEqual([message for *_, message in model.asked], asked)
 
     def test_on_the_website_too(self):
         self.open_the_house()

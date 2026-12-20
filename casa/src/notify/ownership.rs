@@ -703,8 +703,18 @@ const BEFORE_PLAN_AS_A_NOUN: &[&str] = &[
 /// A sentence with "what" in it is taken for a question even where it is none ("I know what's
 /// for dinner"): that only changes who answers, where the house answers anyway.
 pub fn reads_a_meal(ask: &str) -> bool {
-    let words = tokens(ask);
-    if !has_any(&words, MEAL_WORDS) || classify_domain(ask) != Domain::MealPlanning {
+    let mut words = tokens(ask);
+    // "remind me what's for dinner" asks to hear it again; nothing is to be remembered for later
+    // ([`super::reminder::is_reminder_read`]). "remind" makes it a matter of the calendar all the
+    // same, so the meal is looked for in the question without that word.
+    let low = ask.to_lowercase().replace('\u{2019}', "'");
+    let about = if super::reminder::is_reminder_read(&low) {
+        words.retain(|word| word != "remind");
+        words.join(" ")
+    } else {
+        ask.to_string()
+    };
+    if !has_any(&words, MEAL_WORDS) || classify_domain(&about) != Domain::MealPlanning {
         return false;
     }
     let judges = has_any(&words, NUTRITION_WORDS);
@@ -2062,6 +2072,40 @@ mod tests {
         ] {
             assert_eq!(classify_domain(ask), Domain::MealPlanning, "{ask:?}");
             assert!(reads_a_meal(ask), "{ask:?} only reads a meal");
+        }
+    }
+
+    /// "remind me what's for dinner" asks to hear it again, and "remind me to …" to be reminded.
+    #[test]
+    fn a_meal_somebody_wants_to_hear_again_is_a_read() {
+        for ask in [
+            "remind me what's for dinner",
+            "remind me what\u{2019}s for dinner tonight?",
+            "can you remind us which meal is on Sunday",
+            "remind me again what's for lunch tomorrow",
+        ] {
+            assert_eq!(classify_domain(ask), Domain::Calendar, "{ask:?}");
+            assert!(reads_a_meal(ask), "{ask:?} reads a meal");
+        }
+        for (ask, why) in [
+            (
+                "remind me to defrost the chicken for dinner",
+                "it is to be remembered for later",
+            ),
+            (
+                "remind me at 5 that dinner is at grandma's",
+                "it is to be remembered for later",
+            ),
+            (
+                "remind me what's on the calendar tomorrow",
+                "it names no meal",
+            ),
+            (
+                "remind me what we should have for dinner",
+                "it wants an idea",
+            ),
+        ] {
+            assert!(!reads_a_meal(ask), "{ask:?} is not a read: {why}");
         }
     }
 
