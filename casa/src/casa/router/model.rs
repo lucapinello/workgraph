@@ -993,8 +993,18 @@ impl RouterStrategy for HybridStrategy {
             return Some(from_ladder);
         }
         // 3. The model says the house should answer. WHO answers is still the ladder's business:
-        //    route to the concierge, which is the documented home of an unaddressed ask.
-        let Some(bot) = super::concierge_for(req) else {
+        //    what a meal is, is read out by the kitchen, as it is where the ladder answers by
+        //    itself ("can you tell me what's for dinner?" is left to two people by the wording,
+        //    and was then answered by the concierge while "what's for dinner?" was the kitchen's).
+        //    Everything else goes to the concierge, the documented home of an unaddressed ask.
+        let kitchen = crate::notify::telegram_group::kitchen_for_a_meal_read(
+            req.text,
+            req.config,
+            req.owner_map,
+        )
+        .map(|bot| (bot, AddressedBy::MealRead));
+        let house = || super::concierge_for(req).map(|bot| (bot, AddressedBy::Concierge));
+        let Some((bot, addressed_by)) = kitchen.or_else(house) else {
             return Some(from_ladder);
         };
         Some(RoutingOutcome {
@@ -1002,7 +1012,7 @@ impl RouterStrategy for HybridStrategy {
                 bot,
                 reply_chat: req.chat_id.unwrap_or("").to_string(),
                 body: req.text.to_string(),
-                addressed_by: AddressedBy::Concierge,
+                addressed_by,
             },
             decided_by: "model",
             confidence: Some(conf),
@@ -2162,6 +2172,69 @@ mod tests {
             .decide(&req("add milk to the shopping list", &c, &o))
             .unwrap();
         assert_eq!(asked.lock().unwrap().len(), before);
+    }
+
+    /// And WHO of the house. What a meal is, is read out by the kitchen where the wording alone
+    /// says the house is meant; it is here too. "can you tell me what's for dinner?" is left to
+    /// two people by its wording, and where a model then let the house in, the concierge
+    /// answered it, while "what's for dinner?" was the kitchen's.
+    #[test]
+    fn what_a_model_lets_the_house_say_about_a_meal_is_read_out_by_the_kitchen() {
+        let c = cfg();
+        let with_a_cook = OwnerMap::from_pairs([
+            ("nora", vec!["meals", "nutrition"]),
+            ("bruno", vec!["cooking", "recipes"]),
+            ("otto", vec!["calendar", "coordination", "shopping"]),
+        ]);
+        let (base, asked) = pretend_server(|one| writes(letter_for(one, true)));
+        let hybrid = HybridStrategy::new(chatting(&base, ""));
+        let voice = |text: &str, o: &OwnerMap| {
+            let r = req(text, &c, o);
+            assert!(
+                matches!(
+                    PatternStrategy.decide(&r).unwrap().election,
+                    Election::Silence(_)
+                ),
+                "{text:?}: its wording leaves it to the two people"
+            );
+            let out = hybrid.decide(&r).unwrap();
+            assert_eq!(out.decided_by, "model", "{text:?}");
+            match out.election {
+                Election::One {
+                    bot, addressed_by, ..
+                } => (bot.bot_id, addressed_by),
+                _ => panic!("{text:?}: the model let the house in, and nobody answers"),
+            }
+        };
+        let kitchen = ("bruno".to_string(), AddressedBy::MealRead);
+        let house = ("otto".to_string(), AddressedBy::Concierge);
+        for read in [
+            "can you tell me what's for dinner?",
+            "do you know what’s for dinner tomorrow?",
+        ] {
+            assert_eq!(voice(read, &with_a_cook), kitchen, "{read:?}");
+        }
+        // Everything else a model lets the house say is the concierge's, as before: what decides
+        // about a meal, and what is no meal at all.
+        for other in [
+            "can you suggest a dinner for Thursday?",
+            "do you know why the boiler is so loud?",
+        ] {
+            assert_eq!(voice(other, &with_a_cook), house, "{other:?}");
+        }
+        // Whoever has the kitchen: in a house where the one who plans the meals cooks too, she
+        // does; and where the one who speaks for the house cooks, nothing has changed.
+        let read = "can you tell me what's for dinner?";
+        assert_eq!(
+            voice(read, &om()),
+            ("nora".to_string(), AddressedBy::MealRead)
+        );
+        let the_house_cooks = OwnerMap::from_pairs([
+            ("nora", vec!["nutrition"]),
+            ("otto", vec!["cooking", "meals", "coordination"]),
+        ]);
+        assert_eq!(voice(read, &the_house_cooks), house);
+        assert!(!asked.lock().unwrap().is_empty(), "the model was asked");
     }
 
     /// The house listens to Telegram on an async runtime and asks from there, for every kind of

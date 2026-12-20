@@ -2128,21 +2128,14 @@ fn domain_voice(
     config: &TelegramConfig,
     owner_map: &crate::notify::ownership::OwnerMap,
 ) -> Option<(ResolvedBot, AddressedBy)> {
-    use crate::notify::ownership::{Domain, classify_domain, reads_a_meal};
+    use crate::notify::ownership::{Domain, classify_domain};
     // A question that only reads a meal is the kitchen's, whoever plans the meals: nothing is
     // decided by it and no task comes of it, so the rule below (the voice that answers is the
     // one that will own the task) has nothing to keep together here. Where no helper has the
     // kitchen, or the one who has it also speaks for the house, it falls through and is
     // answered as before.
-    if reads_a_meal(text) {
-        let concierge = owner_map.owner_for_domain(Domain::Coordination);
-        let kitchen = owner_map
-            .owner_for_domain(Domain::Cooking)
-            .filter(|cook| !concierge.is_some_and(|c| cook.eq_ignore_ascii_case(c)))
-            .and_then(|cook| resolve_mentioned_bot(cook, config));
-        if let Some(bot) = kitchen {
-            return Some((bot, AddressedBy::MealRead));
-        }
+    if let Some(bot) = kitchen_for_a_meal_read(text, config, owner_map) {
+        return Some((bot, AddressedBy::MealRead));
     }
     let domain = classify_domain(text);
     // `owner_for_ask`, not `owner_for_domain`: ONE precedence, defined once. The compiled
@@ -2173,6 +2166,31 @@ fn domain_voice(
         AddressedBy::Domain(domain)
     };
     Some((bot, why))
+}
+
+/// The kitchen's bot for a question that only reads a meal ([`ownership::reads_a_meal`]): the
+/// helper who has the cooking, where that is not also the one who speaks for the house and where
+/// that helper has a bot. `None` for every other message and every other house.
+///
+/// Asked in two places, so that they cannot part: where the wording itself says the house is
+/// meant ([`domain_voice`]), and where a model says so about a line the wording left to the family
+/// (`casa::router::model::HybridStrategy`).
+///
+/// [`ownership::reads_a_meal`]: crate::notify::ownership::reads_a_meal
+pub fn kitchen_for_a_meal_read(
+    text: &str,
+    config: &TelegramConfig,
+    owner_map: &crate::notify::ownership::OwnerMap,
+) -> Option<ResolvedBot> {
+    use crate::notify::ownership::{Domain, reads_a_meal};
+    if !reads_a_meal(text) {
+        return None;
+    }
+    let concierge = owner_map.owner_for_domain(Domain::Coordination);
+    owner_map
+        .owner_for_domain(Domain::Cooking)
+        .filter(|cook| !concierge.is_some_and(|c| cook.eq_ignore_ascii_case(c)))
+        .and_then(|cook| resolve_mentioned_bot(cook, config))
 }
 
 /// The SOCIAL BACKSTOP (task social-closers-single-voice): a purely social line

@@ -174,6 +174,22 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
         says("Ben, what's for dinner tonight?", BEN, "Pasta, as Dot says.")
         says("what\u2019s for lunch tomorrow?", self.DOT, "Soup.")  # as a phone writes it
 
+    def test_and_where_a_model_lets_the_house_in(self):
+        """"can you tell me" may be meant for Kim, so the wording decides nothing. A model does: the house."""
+        model = ChatModel(lambda message: "dinner" in message)
+        self.addCleanup(model.close)
+        with open(self.root / ".wg/config.toml", "a") as settings:
+            settings.write(
+                f'[router]\nstrategy = "chat"\nendpoint = "{model.url}"\n'
+                'model = "some/model"\napi_key = "a made-up key"\n'
+            )
+        self.open_the_house("listen")
+        says = self.says_in_the_group
+        read, idea = "can you tell me what's for dinner tonight?", "can you suggest a dinner for Thursday?"
+        says(read, self.DOT, "Pasta tonight.")
+        says(idea, ADA, "Ben will have one.")  # whoever speaks for the house, as before
+        self.assertEqual([message for *_, message in model.asked], [read] * 2 + [idea] * 2)
+
     def test_on_the_website_too(self):
         self.open_the_house()
         self.claude_will_say("Pasta tonight.")
