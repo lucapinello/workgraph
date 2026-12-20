@@ -809,12 +809,16 @@ impl TelegramChannel {
                                 chrono::Utc::now(),
                             );
                         }
-                        let deaf_now = backoff_state.consecutive_failures
+                        // Three in a row is where a failure stops being one flaky poll and
+                        // gets its diagnosis. It is not deafness yet — that takes minutes of it
+                        // (`BotPollHealth::is_deaf`) — and the log does not say more than the
+                        // status does.
+                        let many = backoff_state.consecutive_failures
                             >= super::listener_health::DEAF_AFTER_FAILURES;
-                        if deaf_now && diagnosed != Some(kind) {
+                        if many && diagnosed != Some(kind) {
                             diagnosed = Some(kind);
                             eprintln!(
-                                "polling {bot_id}: DEAF after {} consecutive failures [{}] — {}",
+                                "polling {bot_id}: {} polls in a row have failed [{}] — {}",
                                 backoff_state.consecutive_failures,
                                 kind.label(),
                                 kind.diagnosis()

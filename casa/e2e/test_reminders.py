@@ -1,5 +1,6 @@
 """What the house does at a certain time because somebody asked for it, or the plan says so."""
 import datetime
+import json
 
 from house import ADA, BEN, GROUP, KIM, SAM, HouseTest
 
@@ -15,12 +16,16 @@ class Reminders(HouseTest):
         self.until("Ada promises", lambda: self.heard(SAM, "✓"))
 
         self.telegram.refuses = (502, "Bad Gateway")
+        hears = lambda: self.casa("telegram", "health").returncode == 0
+        bots = lambda: json.loads(self.casa("telegram", "health", "--json").stdout)["bots"]
+        in_a_row = lambda: max(bot["consecutive_failures"] for bot in bots().values())
+        self.until("a bot is refused three times in a row", lambda: in_a_row() >= 3)
+        self.assertTrue(hears(), "seconds of it are not deafness: nothing is lost in them")
         says = lambda: self.casa("keeper", "status").stdout
         self.until("it cannot be sent", lambda: "Problem with sending reminders" in says(), 150)
         self.assertEqual(self.heard(SAM, "⏰"), [])
-        deaf = lambda: self.casa("telegram", "health").returncode == 1
-        self.until("the house knows that it hears nothing", deaf)
         self.assertLess(self.telegram.refused, 60, "it asks less and less often")
+        self.until("after three minutes of it the house knows that it hears nothing", lambda: not hears(), 150)
 
         self.telegram.refuses = None
         [reminder] = self.until("Sam is reminded", lambda: self.heard(SAM, "⏰"), 90)

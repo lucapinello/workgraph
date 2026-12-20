@@ -48,16 +48,27 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Consecutive failed polls after which a bot counts as DEAF.
+/// Failed polls in a row that it takes, with [`DEAF_AFTER_FAILING_SECS`], for a bot to count as
+/// DEAF.
 ///
 /// Three is past "one flaky poll" (Telegram long-polls for 30s and the odd
-/// timeout is normal) but well inside the window where a family would still be
-/// waiting for an answer. At the configured backoff ladder three failures is
-/// reached within roughly a minute of a genuine outage.
+/// timeout is normal). It is not enough by itself: a poll that Telegram refuses
+/// fails at once, and with waits of 1, 2 and 4 seconds three of them take 7 seconds.
 pub const DEAF_AFTER_FAILURES: u32 = 3;
 
-/// How long a bot may go without a *successful* poll before it counts as deaf
-/// even if the failure counter was reset by a partial recovery flap.
+/// How long a run of failed polls has to last before the bot counts as deaf.
+///
+/// Shorter than this it is Telegram answering `502 Bad Gateway` for a minute or two, a network
+/// that changes, a computer that has just woken. Nothing is lost in such minutes: Telegram keeps
+/// what the family writes, and the first poll that works brings all of it.
+///
+/// Measured on a house, 2026-12-19: two bots failed for about two and a half minutes each while
+/// Telegram answered 502 and then nothing, and each time the alarm rang and wrote to the owner. In
+/// five months it had rung 763 times there, nearly always for a computer that woke or for seconds
+/// like these.
+pub const DEAF_AFTER_FAILING_SECS: i64 = 180;
+
+/// How long a run of failed polls may last before the bot counts as deaf whatever its count says.
 ///
 /// Deliberately longer than the maximum backoff (60s) plus one long-poll window
 /// (30s) so a healthy-but-idle listener is never reported deaf.
@@ -232,6 +243,12 @@ pub struct BotPollHealth {
     /// When this listener run began.
     #[serde(default)]
     pub started_at: Option<String>,
+    /// When the run of failed polls that is going on began, by the listener's own writing: the
+    /// first failure after a poll that worked, after the start, or after a time in which nobody
+    /// wrote (the computer slept). `None` while the last poll worked, and in a record that joined
+    /// a run already under way.
+    #[serde(default)]
+    pub failing_since: Option<String>,
     /// Lifetime failure count for this listener run — the number that makes an
     /// 889-line log storm legible as a single figure.
     #[serde(default)]
@@ -251,6 +268,7 @@ impl BotPollHealth {
             last_failure_at: None,
             last_success_at: None,
             started_at: Some(now.to_rfc3339()),
+            failing_since: None,
             total_failures: 0,
             updated_at: now.to_rfc3339(),
         }
@@ -272,28 +290,29 @@ impl BotPollHealth {
 
     /// Is this bot deaf as of `now`?
     ///
-    /// Two independent triggers, because either alone can be fooled:
-    /// - a failure streak at or past [`DEAF_AFTER_FAILURES`] (the common case), or
-    /// - no successful poll for [`DEAF_AFTER_SILENCE_SECS`], counted from the start
-    ///   if there was none yet, while failures are being recorded (catches a
-    ///   flapping bot whose streak keeps resetting).
+    /// It is while its polls fail and have failed for long enough: for
+    /// [`DEAF_AFTER_FAILING_SECS`] with at least [`DEAF_AFTER_FAILURES`] in a row, or for
+    /// [`DEAF_AFTER_SILENCE_SECS`] whatever the count. How long is counted from
+    /// [`Self::failing_since`], which a poll that works takes away and a sleep of the computer
+    /// sets anew: so neither three refusals within seconds nor the one poll that fails as the
+    /// computer wakes is deafness.
     ///
-    /// A bot that has never failed and never succeeded (record just created) is
-    /// NOT deaf — it is starting up.
+    /// A bot whose last poll worked is not deaf, and neither is one that has not polled yet: it is
+    /// starting up.
     pub fn is_deaf(&self, now: DateTime<Utc>) -> bool {
-        if self.consecutive_failures >= DEAF_AFTER_FAILURES {
-            return true;
-        }
-        if self.total_failures == 0 {
+        if self.consecutive_failures == 0 {
             return false;
         }
-        let silent_since = self
-            .last_success_at
-            .as_deref()
-            .or(self.started_at.as_deref());
-        silent_since
-            .and_then(parse_ts)
-            .is_some_and(|since| (now - since).num_seconds() >= DEAF_AFTER_SILENCE_SECS)
+        let many = self.consecutive_failures >= DEAF_AFTER_FAILURES;
+        match self.failing_since.as_deref().and_then(parse_ts) {
+            Some(since) => {
+                let secs = (now - since).num_seconds();
+                (many && secs >= DEAF_AFTER_FAILING_SECS) || secs >= DEAF_AFTER_SILENCE_SECS
+            }
+            // A record that joined a run of failures already under way cannot say when it began:
+            // the count is all there is to go by.
+            None => many,
+        }
     }
 }
 
@@ -348,6 +367,14 @@ pub fn record_failure(
     let kind = PollFailureKind::classify(redacted_error);
     let path = bot_health_path(dir, bot_id);
     let mut rec = load_bot(&path).unwrap_or_else(|| BotPollHealth::new(bot_id, now));
+    // A run of failures is as long as the polling that made it. Nobody wrote this record for
+    // longer than a listener can go without writing: the computer slept, or the listener was
+    // stopped. What failed before that says nothing about now, so the run is counted from here.
+    let slept = parse_ts(&rec.updated_at)
+        .is_some_and(|last| (now - last).num_seconds() >= STALE_AFTER_SECS);
+    if consecutive_failures <= 1 || slept {
+        rec.failing_since = Some(now.to_rfc3339());
+    }
     rec.consecutive_failures = consecutive_failures;
     rec.total_failures = rec.total_failures.saturating_add(1);
     // Cap the stored error so a pathological error chain cannot grow the file
@@ -382,6 +409,7 @@ pub fn record_success(dir: &Path, bot_id: &str, now: DateTime<Utc>) -> Result<()
     let path = bot_health_path(dir, bot_id);
     let mut rec = load_bot(&path).unwrap_or_else(|| BotPollHealth::new(bot_id, now));
     rec.consecutive_failures = 0;
+    rec.failing_since = None;
     rec.last_success_at = Some(now.to_rfc3339());
     rec.updated_at = now.to_rfc3339();
     save_bot(&path, &rec)
@@ -677,44 +705,67 @@ mod tests {
     }
 
     #[test]
-    fn streak_at_threshold_is_deaf() {
-        let mut rec = BotPollHealth::new("nora", t("2026-07-24T19:00:00Z"));
+    fn a_run_of_failures_is_deafness_only_when_it_is_long_and_three_at_least() {
+        let since = t("2026-07-24T19:00:00Z");
+        let after = |secs: i64| since + chrono::Duration::seconds(secs);
+        let mut rec = BotPollHealth::new("nora", since);
+        rec.failing_since = Some(since.to_rfc3339());
+        rec.total_failures = 40;
         rec.consecutive_failures = DEAF_AFTER_FAILURES - 1;
-        rec.total_failures = u64::from(DEAF_AFTER_FAILURES - 1);
-        rec.last_failure_at = Some(t("2026-07-24T19:00:05Z").to_rfc3339());
-        rec.last_success_at = Some(t("2026-07-24T19:00:00Z").to_rfc3339());
-        assert!(!rec.is_deaf(t("2026-07-24T19:00:06Z")), "under threshold");
+        assert!(
+            !rec.is_deaf(after(DEAF_AFTER_FAILING_SECS)),
+            "long enough, but two failures"
+        );
         rec.consecutive_failures = DEAF_AFTER_FAILURES;
-        assert!(rec.is_deaf(t("2026-07-24T19:00:06Z")));
+        assert!(
+            !rec.is_deaf(after(DEAF_AFTER_FAILING_SECS - 1)),
+            "three failures, but a second short"
+        );
+        assert!(rec.is_deaf(after(DEAF_AFTER_FAILING_SECS)));
     }
 
     #[test]
-    fn one_failure_right_after_the_start_is_not_deafness_yet() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fails = |at: &str| {
-            record_failure(tmp.path(), "bruno", 1, "connection reset", t(at)).unwrap();
-            ListenerHealth::load(tmp.path()).is_alarming(t(at))
-        };
-        let bots = ["bruno".to_string()];
-        reset_for_new_run(tmp.path(), &bots, t("2026-12-17T17:55:05Z")).unwrap();
-        assert!(!fails("2026-12-17T17:55:06Z"));
-        assert!(fails("2026-12-17T18:00:05Z"), "nothing but failures so far");
-    }
-
-    #[test]
-    fn flapping_bot_with_reset_streak_is_still_deaf_after_prolonged_silence() {
-        // The trap a naive counter falls into: a bot that succeeds once every
-        // few minutes resets its streak, so a streak-only check reports
-        // healthy while the family gets nothing.
-        let mut rec = BotPollHealth::new("bruno", t("2026-07-24T18:00:00Z"));
+    fn a_low_count_does_not_hide_five_minutes_of_failing() {
+        // The trap a count alone falls into. Whatever keeps it low — a loop that begins it anew, a
+        // poll that takes its full minute to fail — five minutes of failed polls are five minutes
+        // in which the family got nothing.
+        let since = t("2026-07-24T18:00:00Z");
+        let after = |secs: i64| since + chrono::Duration::seconds(secs);
+        let mut rec = BotPollHealth::new("bruno", since);
+        rec.failing_since = Some(since.to_rfc3339());
         rec.consecutive_failures = 1;
         rec.total_failures = 400;
-        rec.last_success_at = Some(t("2026-07-24T18:00:00Z").to_rfc3339());
-        rec.last_failure_at = Some(t("2026-07-24T19:00:00Z").to_rfc3339());
-        assert!(
-            rec.is_deaf(t("2026-07-24T19:00:00Z")),
-            "1h without a success"
-        );
+        assert!(!rec.is_deaf(after(DEAF_AFTER_SILENCE_SECS - 1)));
+        assert!(rec.is_deaf(after(DEAF_AFTER_SILENCE_SECS)));
+        // And no count at all is a poll that worked, whatever the record still says of a beginning.
+        rec.consecutive_failures = 0;
+        assert!(!rec.is_deaf(after(DEAF_AFTER_SILENCE_SECS)));
+    }
+
+    #[test]
+    fn a_record_that_does_not_say_when_the_failing_began_is_judged_by_its_count() {
+        // What an engine before 2026-12-20 wrote.
+        let old: BotPollHealth = serde_json::from_str(
+            r#"{"bot_id": "nora", "consecutive_failures": 65, "last_error": "tls handshake eof",
+                "last_failure_kind": "egress-blocked", "last_failure_at": "2026-07-24T19:00:00+00:00",
+                "last_success_at": null, "total_failures": 889,
+                "updated_at": "2026-07-24T19:00:00+00:00"}"#,
+        )
+        .unwrap();
+        assert!(old.failing_since.is_none());
+        assert!(old.is_deaf(t("2026-07-24T19:00:01Z")));
+        let mut two = old.clone();
+        two.consecutive_failures = DEAF_AFTER_FAILURES - 1;
+        assert!(!two.is_deaf(t("2026-07-24T20:00:00Z")));
+
+        // And what a record says that joins a run already under way: the recorder leaves the
+        // beginning unsaid, it does not make one up.
+        let tmp = tempfile::tempdir().unwrap();
+        let now = t("2026-07-24T19:00:00Z");
+        record_failure(tmp.path(), "nora", 65, "tls handshake eof", now).unwrap();
+        let joined = &ListenerHealth::load(tmp.path()).bots["nora"];
+        assert!(joined.failing_since.is_none());
+        assert!(joined.is_deaf(now));
     }
 
     #[test]
@@ -726,6 +777,169 @@ mod tests {
         rec.consecutive_failures = 0;
         rec.last_success_at = Some(t("2026-07-24T19:04:00Z").to_rfc3339());
         assert!(!rec.is_deaf(t("2026-07-24T19:05:00Z")));
+    }
+
+    // --- how long a run of failures has lasted --------------------------------
+
+    /// What a poll loop tells the records, poll by poll: `fails(s)` and `hears(s)` are a poll that
+    /// ended `s` seconds after the listener started, and each says whether the bot counts as deaf
+    /// right then. The count is kept the way the loop keeps it.
+    struct Polls {
+        dir: tempfile::TempDir,
+        from: DateTime<Utc>,
+        streak: u32,
+    }
+
+    impl Polls {
+        fn start() -> Self {
+            let from = t("2026-12-19T20:00:00Z");
+            let dir = tempfile::tempdir().unwrap();
+            reset_for_new_run(dir.path(), &["chiller".to_string()], from).unwrap();
+            Self {
+                dir,
+                from,
+                streak: 0,
+            }
+        }
+        fn at(&self, secs: i64) -> DateTime<Utc> {
+            self.from + chrono::Duration::seconds(secs)
+        }
+        fn deaf(&self, secs: i64) -> bool {
+            let health = ListenerHealth::load(self.dir.path());
+            let deaf = health.bots["chiller"].is_deaf(self.at(secs));
+            // With one bot that a listener is writing for, the alarm is that bot.
+            if !health.is_stale(self.at(secs), STALE_AFTER_SECS) {
+                assert_eq!(health.is_alarming(self.at(secs)), deaf, "at {secs}s");
+            }
+            deaf
+        }
+        fn fails(&mut self, secs: i64) -> bool {
+            self.streak += 1;
+            let err = "Telegram refused: 502 Bad Gateway";
+            record_failure(self.dir.path(), "chiller", self.streak, err, self.at(secs)).unwrap();
+            self.deaf(secs)
+        }
+        fn hears(&mut self, secs: i64) -> bool {
+            self.streak = 0;
+            record_success(self.dir.path(), "chiller", self.at(secs)).unwrap();
+            self.deaf(secs)
+        }
+    }
+
+    #[test]
+    fn three_polls_that_fail_within_seconds_are_not_deafness() {
+        // The house itself, 2026-12-19 at 20:13: Telegram answered `502 Bad Gateway` twice and then
+        // took too long twice. The bot heard again after two and a half minutes, and every message
+        // of those minutes with it — but the alarm had rung after the third failure, 7 seconds in.
+        let mut bot = Polls::start();
+        assert!(!bot.hears(30));
+        assert!(!bot.fails(60));
+        assert!(!bot.fails(61));
+        assert!(!bot.fails(63), "three failures, three seconds");
+        assert!(!bot.fails(127));
+        assert!(!bot.fails(175));
+        assert!(!bot.deaf(210), "two and a half minutes of it");
+        assert!(!bot.hears(213));
+        assert!(!bot.deaf(1000), "and it stays heard");
+    }
+
+    #[test]
+    fn a_bot_whose_polls_fail_for_three_minutes_is_deaf() {
+        let mut bot = Polls::start();
+        assert!(!bot.hears(30));
+        for (secs, deaf) in [
+            (60, false),
+            (61, false),
+            (63, false),
+            (67, false),
+            (75, false),
+        ] {
+            assert_eq!(bot.fails(secs), deaf, "at {secs}s");
+        }
+        assert!(!bot.fails(91));
+        assert!(!bot.fails(123));
+        assert!(!bot.fails(183));
+        assert!(!bot.deaf(239), "one second short of three minutes");
+        assert!(bot.deaf(240), "three minutes of nothing but failures");
+        assert!(bot.fails(243));
+        // One poll that works ends it, and the next failure begins a run of its own.
+        assert!(!bot.hears(300));
+        assert!(!bot.fails(330));
+        assert!(!bot.fails(331));
+        assert!(!bot.fails(333));
+        assert!(!bot.deaf(509));
+        assert!(
+            bot.deaf(510),
+            "three minutes after that failure, not after the first of all"
+        );
+    }
+
+    #[test]
+    fn a_bot_that_has_heard_nothing_since_the_start_is_deaf_after_three_minutes_not_at_once() {
+        let mut bot = Polls::start();
+        assert!(!bot.deaf(0), "starting up");
+        assert!(!bot.fails(1));
+        assert!(!bot.fails(2));
+        assert!(
+            !bot.fails(4),
+            "a count of three, three seconds after the first"
+        );
+        assert!(!bot.fails(60));
+        assert!(!bot.fails(120));
+        assert!(!bot.fails(180));
+        assert!(bot.fails(181), "nothing but failures for three minutes");
+    }
+
+    #[test]
+    fn after_the_computer_slept_a_failed_poll_is_the_first_of_a_new_run() {
+        // The house itself, 2026-12-19 at 19:41: the lid had been closed for twenty minutes, one poll
+        // failed as the computer woke, and that one failure rang the alarm, because the last poll
+        // that had worked was older than five minutes.
+        let mut bot = Polls::start();
+        assert!(!bot.hears(30));
+        assert!(!bot.fails(40), "a blip an hour ago");
+        assert!(!bot.hears(70));
+        for quiet in (100..3600).step_by(30) {
+            assert!(!bot.hears(quiet));
+        }
+        // …asleep from 3600 to 4800…
+        assert!(
+            !bot.fails(4800),
+            "the poll that was under way when the lid closed"
+        );
+        assert!(!bot.deaf(4830));
+        assert!(!bot.hears(4831));
+    }
+
+    #[test]
+    fn failures_from_before_a_sleep_are_not_counted_with_the_ones_after_it() {
+        // The network goes before the computer does: one poll fails, then nothing is written for
+        // twenty minutes, then three fail in the first seconds awake. That is four in a row and
+        // twenty minutes without a poll that worked, and still no outage anybody could act on.
+        let mut bot = Polls::start();
+        assert!(!bot.hears(30));
+        assert!(!bot.fails(40));
+        // …asleep from 41 to 1240…
+        assert!(!bot.fails(1240));
+        assert!(!bot.fails(1241));
+        assert!(!bot.fails(1243));
+        assert!(!bot.deaf(1300));
+        // Awake and still failing three minutes later: that is an outage.
+        assert!(!bot.fails(1303));
+        assert!(!bot.fails(1363));
+        assert!(!bot.deaf(1419), "three minutes are counted from the waking");
+        assert!(bot.fails(1423));
+    }
+
+    #[test]
+    fn a_listener_that_never_stops_writing_is_not_taken_for_one_that_slept() {
+        // The slowest a live listener writes is a poll that runs into its minute and a minute's wait:
+        // those two minutes are no sleep, and the run goes on.
+        let mut bot = Polls::start();
+        assert!(!bot.hears(30));
+        assert!(!bot.fails(90));
+        assert!(!bot.fails(210));
+        assert!(bot.fails(330), "four minutes of failing, written every two");
     }
 
     // --- persistence + aggregate -------------------------------------------
@@ -752,6 +966,10 @@ mod tests {
         assert_eq!(nora.total_failures, 1);
         assert_eq!(nora.last_failure_kind.as_deref(), Some("egress-blocked"));
         assert!(nora.last_success_at.is_none());
+        assert_eq!(
+            nora.failing_since.as_deref(),
+            Some(now.to_rfc3339().as_str())
+        );
 
         record_success(dir, "nora", t("2026-07-24T19:00:30Z")).unwrap();
         let health = ListenerHealth::load(dir);
@@ -759,6 +977,10 @@ mod tests {
         assert_eq!(nora.consecutive_failures, 0);
         assert_eq!(nora.total_failures, 1, "lifetime count is not reset");
         assert!(nora.last_success_at.is_some());
+        assert!(
+            nora.failing_since.is_none(),
+            "a poll that works ends the run"
+        );
     }
 
     #[test]
