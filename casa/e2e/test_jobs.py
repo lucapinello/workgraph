@@ -1,4 +1,5 @@
 """The regular jobs of a house: commands, and plans with a step for each helper."""
+import fcntl
 import re
 from concurrent.futures import ThreadPoolExecutor
 
@@ -138,11 +139,28 @@ after = ["dinners", "training", "yoga"]
         left = one if self.status(*one) == ["open"] * 3 else other
         self.assertEqual(sorted(self.state("jobs")["plan"]["tasks"]), sorted(left), "and the house knows which one is left")
 
+    def test_a_run_is_not_judged_while_somebody_starts_the_job_by_hand(self):
+        """`casa jobs run` gives the run before up first. Then all of it is over, and the keeper comes
+        as soon as the task list changes: it told the owner that the job had not worked."""
+        tasks = self.run_job("plan")  # nobody is at work: the house is not open yet
+        with open(self.root / ".wg/casa/run-a-job.lock", "w") as by_hand:
+            fcntl.flock(by_hand, fcntl.LOCK_EX)  # as `casa jobs run` holds it
+            for task in tasks:
+                self.assertEqual(self.wg("abandon", task).returncode, 0)
+            self.open_the_house()
+            self.a_round_later()
+            self.assertEqual(self.last(), "running", "judged in the middle of it")
+            self.assertEqual(self.telegram.to(SAM), [], "and the owner heard that it had not worked")
+        self.until("afterwards the keeper looks as ever", lambda: self.last() == "failed")
+        self.until("and says so", lambda: self.telegram.to(SAM))
+
     def test_a_new_run_takes_the_place_of_one_that_got_stuck(self):
         (self.root / "second").touch()
-        self.open_the_house()
+        # Given up before anybody is at work. With the house open, the helper was sometimes done with
+        # the step first, and then nothing was stuck.
         dinners, training, together = self.run_job("plan")
-        self.wg("abandon", training)
+        self.assertEqual(self.wg("abandon", training).returncode, 0)
+        self.open_the_house()
         self.until_done(dinners)
         self.a_round_later()
         self.assertEqual(self.status(together), "open", "it waits for what never comes")

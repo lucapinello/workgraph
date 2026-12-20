@@ -344,6 +344,9 @@ impl Record {
 
 const FILE: &str = "jobs.json";
 
+/// Held while a job is started by hand, and by the keeper while it looks at the jobs.
+const BY_HAND: &str = "run-a-job.lock";
+
 /// One pass over all the jobs. Adds to `news` what the owner should be told.
 pub fn tick<Tz: TimeZone>(
     house: &House,
@@ -351,6 +354,14 @@ pub fn tick<Tz: TimeZone>(
     now: &DateTime<Tz>,
     news: &mut Vec<String>,
 ) -> Result<()> {
+    // Not while somebody starts a job by hand ([`run_now`]). Between giving the old run up and
+    // writing the new one down, the old one looks finished; and in a task list read before that,
+    // the new one looks cleared away. The keeper comes as soon as the task list changes, which is
+    // right then: it told the owner that the job had not worked, and wrote that over the new run.
+    // It looks again in a moment.
+    let Some(_not_meanwhile) = lock(&house.state(BY_HAND), false)? else {
+        return Ok(());
+    };
     let graph = house.graph()?;
     let mut trouble = vec![];
     for job in &jobs.list {
@@ -560,7 +571,8 @@ pub fn run_now<Tz: TimeZone>(
     now: &DateTime<Tz>,
 ) -> Result<Vec<String>> {
     // Asked for twice at once, the second one finds what the first one made, and takes its place.
-    let _one_at_a_time = lock(&house.state("run-a-job.lock"), true)?;
+    // And the keeper does not judge the job meanwhile, see [`tick`].
+    let _one_at_a_time = lock(&house.state(BY_HAND), true)?;
     let mut book: Book = read_state(&house.state(FILE))?;
     let before = book.remove(&job.id).unwrap_or_default().tasks;
     let run = Run::of(house, &house.graph()?, &before)?;
@@ -839,6 +851,61 @@ mod tests {
         assert_eq!(of(&["done", "now", "next"]), WORKING);
         assert_eq!(of(&["broke-off", "next"]), STANDING, "it may still work");
         assert_eq!(of(&["given-up", "next"]), FAILED);
+    }
+
+    /// What `casa jobs run` does first is give the run before up. Then all of that run is over
+    /// and nothing of the new one is written down yet.
+    #[test]
+    fn a_job_is_not_judged_while_somebody_starts_it_by_hand() {
+        let (_dir, house, jobs) = house(DIGEST, "");
+        let jobs = jobs.unwrap();
+        let other = r#"{"kind":"task","id":".other","title":"Other","status":"open"}"#;
+        std::fs::write(house.wg.join("graph.jsonl"), format!("{other}\n")).unwrap();
+        let now = t("2026-12-15T12:00:00-05:00");
+        let due = jobs.find("digest").unwrap().last_due(&now).to_utc();
+        update_state(&house.state(FILE), |b: &mut Book| {
+            let run = Record {
+                tasks: vec!["digest-2026-12-15-083000".into()], // given up and cleared away
+                ..rec(&due.to_rfc3339(), Last::Running)
+            };
+            b.insert("digest".into(), run);
+        })
+        .unwrap();
+        let last = || read_state::<Book>(&house.state(FILE)).unwrap()["digest"].last;
+        let mut news = vec![];
+
+        let by_hand = lock(&house.state(BY_HAND), true).unwrap();
+        tick(&house, &jobs, &now, &mut news).unwrap();
+        assert_eq!(last(), Last::Running, "judged in the middle of it");
+        drop(by_hand);
+        tick(&house, &jobs, &now, &mut news).unwrap();
+        assert_eq!(
+            last(),
+            Last::Done,
+            "and afterwards the keeper looks as ever"
+        );
+    }
+
+    /// The other half: starting a job by hand waits for that same lock, so it holds it from before
+    /// the old run is given up until the new one is written down.
+    #[test]
+    fn starting_a_job_by_hand_waits_for_what_the_keeper_asks_for() {
+        let (_dir, house, jobs) = house(DIGEST, "");
+        let jobs = jobs.unwrap();
+        let job = jobs.find("digest").unwrap();
+        let now = t("2026-12-15T12:00:00-05:00");
+        // What it reads first once it may go on. It stops there, and needs no WG for that.
+        std::fs::create_dir_all(house.state(FILE).parent().unwrap()).unwrap();
+        std::fs::write(house.state(FILE), "not a book").unwrap();
+
+        let held = lock(&house.state(BY_HAND), true).unwrap();
+        std::thread::scope(|s| {
+            let start = s.spawn(|| run_now(&house, &jobs, job, &now));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!start.is_finished(), "it did not wait");
+            drop(held);
+            assert!(start.join().unwrap().is_err(), "and then it goes on");
+        });
     }
 
     #[test]
