@@ -369,7 +369,14 @@ mod tests {
         assert_eq!(last(&[told, ("sam", "good")], 9), nora(false));
         let kim = [asked, ("sam", "Kim?"), ("sam", "pasta")];
         assert_eq!(last(&kim, 9), None);
-        assert_eq!(last(&[asked, ("sam", "pasta")], 700_000), None);
+        // Ten minutes, as everywhere else in the house: to the last millisecond, and not one more.
+        let ten_minutes = crate::notify::ownership::DEFAULT_CLARIFY_WINDOW_SECS * 1000;
+        assert_eq!(ten_minutes, 600_000);
+        assert_eq!(
+            last(&[asked, ("sam", "pasta")], ten_minutes - 1),
+            nora(true)
+        );
+        assert_eq!(last(&[asked, ("sam", "pasta")], ten_minutes), None);
     }
 
     #[test]
@@ -423,8 +430,13 @@ pub fn recent_history(feed_path: &Path, limit: usize) -> Option<String> {
 
 /// Who spoke in the group just before the message that has come in, if it was a helper. That message is
 /// the last one in the feed.
+///
+/// "Just before" is as long as a conversation with a helper is kept going anywhere else in the house:
+/// [`crate::notify::ownership::ClarifyLedger::window_secs`], ten minutes, which is the website's
+/// `ACTIVE_EXCHANGE_MS` too. It was a number of its own here, and numbers that have to be equal are
+/// equal until one of them is changed.
 pub fn last_word(feed: &Path, now_ms: i64) -> Option<LastWord> {
-    const JUST_NOW: i64 = 10 * 60 * 1000;
+    let just_now = crate::notify::ownership::ClarifyLedger::window_secs() * 1000;
     let text = std::fs::read_to_string(feed).ok()?;
     let rows = text.lines().rev();
     let mut rows = rows.filter_map(|row| serde_json::from_str::<serde_json::Value>(row).ok());
@@ -432,7 +444,7 @@ pub fn last_word(feed: &Path, now_ms: i64) -> Option<LastWord> {
     let last = last.or_else(|| rows.next())?;
     let said = last["text"].as_str()?;
     let end = said.trim_end_matches(|c: char| c != '?' && !c.is_alphanumeric());
-    (now_ms - last["ts"].as_i64()? < JUST_NOW).then_some(())?;
+    (now_ms - last["ts"].as_i64()? < just_now).then_some(())?;
     Some(LastWord {
         helper: last["agentId"].as_str()?.to_string(),
         asked: end.ends_with('?'),

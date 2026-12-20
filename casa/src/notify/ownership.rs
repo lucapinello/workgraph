@@ -590,6 +590,140 @@ pub fn classify_domain(ask: &str) -> Domain {
     Domain::Coordination
 }
 
+/// Words by which a question about a meal wants something DECIDED: changed, proposed, or
+/// weighed. That is for whoever plans the meals. A question with none of them only reads
+/// what the plan says.
+const MEAL_DECIDING_WORDS: &[&str] = &[
+    // a change to the plan
+    "swap",
+    "replace",
+    "change",
+    "switch",
+    "substitute",
+    "sub",
+    "instead",
+    "add",
+    "remove",
+    "drop",
+    "delete",
+    "skip",
+    "cancel",
+    "move",
+    "make",
+    "put",
+    // a wish or a proposal
+    "should",
+    "shall",
+    "want",
+    "wants",
+    "fancy",
+    "craving",
+    "prefer",
+    "rather",
+    // an idea or a judgement
+    "idea",
+    "ideas",
+    "suggest",
+    "suggestion",
+    "suggestions",
+    "recommend",
+    "recommendation",
+    "option",
+    "options",
+    "pick",
+    "good",
+    "better",
+    "best",
+    "healthy",
+    "healthier",
+];
+
+/// Before "we" or "I" these propose something ("can we have dinner earlier?"). Before "you"
+/// they only ask the helper to say it ("can you tell me what's for dinner?").
+const PROPOSING_MODALS: &[&str] = &["can", "could", "may", "might", "would"];
+
+/// After one of these, "plan" is the plan that there is ("what's the plan for dinner?", "any
+/// dinner plans?", "tonight's plan"). After anything else, or first, it is what somebody is
+/// asked to do: "can you plan the dinners?", "can someone plan dinner?", "who will plan
+/// Friday's dinner?". It is this way round because whoever may be asked cannot be listed,
+/// and a read that is taken for planning only goes where it went before.
+const BEFORE_PLAN_AS_A_NOUN: &[&str] = &[
+    "the",
+    "a",
+    "our",
+    "my",
+    "your",
+    "their",
+    "any",
+    "no",
+    "some",
+    "that",
+    "this",
+    "have",
+    "has",
+    "got",
+    "there",
+    "dinner",
+    "dinners",
+    "lunch",
+    "lunches",
+    "breakfast",
+    "supper",
+    "meal",
+    "meals",
+    "menu",
+    "food",
+    "week",
+    "weekly",
+    "weekend",
+];
+
+/// Whether a message only asks what a meal is, or was: "What's for dinner tonight?", "What was
+/// Tuesday's lunch?", "What are we eating this week?", "Can you tell me what's for dinner?".
+///
+/// Nothing is decided by such a question and no task comes of it, so it is not a matter of who
+/// OWNS the meal plan. It is read off the plan, and the house lets the kitchen say it: that
+/// is how the website has always answered it, and what the house says of itself ("the meals
+/// and what's for dinner", [`super::capability`]). Written on Telegram it went to whoever
+/// plans the meals instead, so one question had two answerers.
+///
+/// Whatever plans, changes, proposes or judges a meal is NOT one, and stays with that owner:
+/// "Can you plan next week's dinners?", "Swap Tuesday's dinner?", "Can we have pizza for
+/// dinner on Friday?", "What should we have for dinner?", "Any dinner ideas?", "How many
+/// calories has tonight's dinner?". So does a question that names a dish, for naming one is
+/// most often proposing it.
+pub fn reads_a_meal(ask: &str) -> bool {
+    let words = tokens(ask);
+    if !has_any(&words, MEAL_WORDS) || classify_domain(ask) != Domain::MealPlanning {
+        return false;
+    }
+    let judges = has_any(&words, NUTRITION_WORDS);
+    let names_a_dish = has_any(&words, DISH_WORDS) || has_any(&words, INGREDIENT_WORDS);
+    let proposes = words.windows(2).any(|pair| {
+        (PROPOSING_MODALS.contains(&pair[0].as_str()) && matches!(pair[1].as_str(), "we" | "i"))
+            || (pair[0] == "how" && pair[1] == "about")
+    });
+    // "tonight's plan" comes apart into "tonight", "s" and "plan"; so does "let's plan".
+    let the_plan_of = |i: usize| words[i - 1] == "s" && !(i >= 2 && words[i - 2] == "let");
+    let plans = words
+        .iter()
+        .enumerate()
+        .any(|(i, word)| match word.as_str() {
+            "planning" => true,
+            "plan" | "plans" => {
+                i == 0
+                    || !(BEFORE_PLAN_AS_A_NOUN.contains(&words[i - 1].as_str()) || the_plan_of(i))
+            }
+            _ => false,
+        });
+    let decides = has_any(&words, MEAL_DECIDING_WORDS) || proposes || plans;
+    !judges
+        && !names_a_dish
+        && !decides
+        && super::grounding::is_question_shaped(ask)
+        && !super::grounding::is_deliberation_request(ask)
+}
+
 // ---------------------------------------------------------------------------
 // Owner map
 // ---------------------------------------------------------------------------
@@ -1874,6 +2008,106 @@ mod tests {
             classify_domain("what's for dinner tonight?"),
             Domain::Coordination
         );
+    }
+
+    // ---- a question that only reads a meal ---------------------------------
+
+    /// What is only read off the plan. Each of these classifies as meal planning, which is
+    /// why whoever plans the meals answered them on Telegram while the kitchen answered them
+    /// on the website.
+    #[test]
+    fn a_question_that_only_reads_a_meal() {
+        for ask in [
+            "what's for dinner tonight?",
+            "What's for dinner",
+            "whats for dinner tmrw",
+            "what is for lunch tomorrow?",
+            "what was Tuesday's dinner?",
+            "what are the dinners this week?",
+            "what were the weekend lunches?",
+            "what are we eating tonight?",
+            "what are we having for dinner?",
+            "what did we have for dinner on Monday?",
+            "what's on the menu this week?",
+            "what's for supper?",
+            "which meal is on Sunday?",
+            "what's the plan for dinner?",
+            "what's tonight's plan for dinner?",
+            "what's planned for dinner tomorrow?",
+            "any dinner plans tonight?",
+            "do we have plans for dinner on Saturday?",
+            "is there a plan for lunch tomorrow?",
+            "do we have a dinner planned for Saturday?",
+            "is there dinner on Friday?",
+            "dinner tonight?",
+            "and lunch tomorrow?",
+            "what about dinner thursday?",
+            "can you tell me what's for dinner tonight?",
+            "tell me what's for dinner",
+        ] {
+            assert_eq!(classify_domain(ask), Domain::MealPlanning, "{ask:?}");
+            assert!(reads_a_meal(ask), "{ask:?} only reads a meal");
+        }
+    }
+
+    /// What is NOT a read, with the reason beside it. The first three groups all classify as
+    /// meal planning too, so it is the rule itself that tells them from the reads above.
+    #[test]
+    fn a_question_that_decides_about_a_meal_is_not_a_read() {
+        for (ask, why) in [
+            ("can you plan next week's dinners?", "it plans"),
+            ("plan the dinners for next week?", "it plans"),
+            ("let's plan dinner for Friday?", "it plans"),
+            ("could you plan a dinner for Saturday?", "it plans"),
+            ("can someone plan next week's dinners?", "it plans"),
+            ("who will plan Friday's dinner?", "it plans"),
+            ("will anybody plan the dinners this week?", "it plans"),
+            ("who is planning dinner on Sunday?", "it plans"),
+            ("can you swap Tuesday's dinner?", "it changes the plan"),
+            ("could we move dinner to 7?", "it changes the plan"),
+            ("can you change dinner tonight?", "it changes the plan"),
+            ("skip dinner on Friday?", "it changes the plan"),
+            ("can we have dinner earlier tonight?", "it proposes"),
+            ("how about dinner out tonight?", "it proposes"),
+            ("shall we do dinner early?", "it proposes"),
+            ("can we have pizza for dinner on Friday?", "it names a dish"),
+            ("pizza for dinner on friday?", "it names a dish"),
+            ("what should we have for dinner?", "it wants an idea"),
+            ("any dinner ideas?", "it wants an idea"),
+            ("Any idea for dinner?", "it wants an idea"),
+            ("can you suggest a dinner for Thursday?", "it wants an idea"),
+            ("what's a good dinner for Friday?", "it wants an idea"),
+            ("what do you think about dinner?", "it wants an idea"),
+            ("is tonight's dinner healthy?", "it judges the food"),
+            (
+                "how many calories has tonight's dinner?",
+                "it judges the food",
+            ),
+        ] {
+            assert_eq!(classify_domain(ask), Domain::MealPlanning, "{ask:?}");
+            assert!(!reads_a_meal(ask), "{ask:?} is not a read: {why}");
+        }
+        for (ask, why) in [
+            ("dinner was lovely", "it asks nothing"),
+            ("I'm making dinner tonight", "it asks nothing"),
+            ("what's on the calendar today?", "it names no meal"),
+            ("tell me a joke", "it names no meal"),
+            ("what workout is on today?", "it names no meal"),
+            (
+                "what's for dinner on the calendar tomorrow?",
+                "the calendar's",
+            ),
+            (
+                "how do I cook the lentils for dinner?",
+                "the kitchen's already",
+            ),
+            (
+                "what's the recipe for tonight's dinner?",
+                "the kitchen's already",
+            ),
+        ] {
+            assert!(!reads_a_meal(ask), "{ask:?} is not a read: {why}");
+        }
     }
 
     // ---- declared (non-compiled) domains ---------------------------------

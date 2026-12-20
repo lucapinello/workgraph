@@ -168,14 +168,17 @@ pub fn is_read_shaped(message: &str) -> bool {
     let names_a_day = |w: &str| w.ends_with("day") && weekday_token(w).is_some();
     let has_topic =
         PLAN_TOPICS.iter().any(|t| norm.contains(t)) || norm.split_whitespace().any(names_a_day);
-    if !has_topic {
-        return false;
-    }
-    let is_question = message.trim_end().ends_with('?')
+    has_topic && is_question_shaped(message)
+}
+
+/// Whether a message is shaped like a question: it ends with `?`, or it opens with one of the
+/// [`READ_VERBS`] ("what's for dinner", "tell me the plan"). It says nothing about what is asked.
+pub fn is_question_shaped(message: &str) -> bool {
+    let norm = normalize(message);
+    message.trim_end().ends_with('?')
         || READ_VERBS.iter().any(|v| {
             norm == *v || norm.starts_with(&format!("{v} ")) || norm.starts_with(&format!("{v}'"))
-        });
-    is_question
+        })
 }
 
 /// Render a [`PlanDoc`] as a compact, model-facing grounding block: the real

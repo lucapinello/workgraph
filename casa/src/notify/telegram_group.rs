@@ -349,6 +349,13 @@ pub enum AddressedBy {
     /// `String` payload would force that off and ripple through every call site for a
     /// debugging nicety. The label still tells an operator the true reason. docs/47.
     DeclaredTag,
+    /// Nobody was named, and the message only asks what a meal is or was ("what's for dinner
+    /// tonight?", [`reads_a_meal`]). The kitchen answers that, whoever plans the meals. Its
+    /// own reason and not `Domain(Cooking)`: the classifier read the message as meal planning,
+    /// and whoever looks into a misroute has to see that this rule chose, and not that one.
+    ///
+    /// [`reads_a_meal`]: crate::notify::ownership::reads_a_meal
+    MealRead,
 }
 
 impl std::fmt::Display for AddressedBy {
@@ -359,6 +366,7 @@ impl std::fmt::Display for AddressedBy {
             AddressedBy::ReplyChain => f.write_str("reply-chain"),
             AddressedBy::Concierge => f.write_str("concierge"),
             AddressedBy::DeclaredTag => f.write_str("declared"),
+            AddressedBy::MealRead => f.write_str("meal-read"),
             AddressedBy::Domain(d) => write!(f, "domain:{}", d.slug()),
         }
     }
@@ -1270,6 +1278,7 @@ pub fn election_decision_summary(
                 AddressedBy::ReplyChain => "reply".to_string(),
                 AddressedBy::Concierge => "concierge".to_string(),
                 AddressedBy::DeclaredTag => "declared".to_string(),
+                AddressedBy::MealRead => "meal-read".to_string(),
                 // Show WHY a non-concierge voice was elected for an unaddressed
                 // ask: the domain the classifier read the content into.
                 AddressedBy::Domain(d) => format!("domain-{}", d.slug()),
@@ -1782,6 +1791,13 @@ fn has_imperative_discussion_verb(tokens: &[String]) -> bool {
     false
 }
 
+/// The apostrophe as a phone types it ("what’s") is the one a keyboard types ("what's"). The words
+/// that begin a request ([`ADDRESS_FOLLOWERS`]) are listed with the second, and the family writes to
+/// the house on phones: "Mira what’s for dinner" called nobody, and whoever had the topic answered.
+fn plain_apostrophes(text: &str) -> String {
+    text.replace(['\u{2018}', '\u{2019}', '\u{02bc}', '\u{2032}'], "'")
+}
+
 /// Find the first household-authored display name in `text` that is used to
 /// *address* an agent.
 ///
@@ -1794,6 +1810,7 @@ fn addressed_display_name_bot(
     config: &TelegramConfig,
     owner_map: &crate::notify::ownership::OwnerMap,
 ) -> Option<ResolvedBot> {
+    let text = &plain_apostrophes(text);
     let raw_words: Vec<&str> = text.split_whitespace().collect();
     let clean = |raw: &str| {
         raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '\'')
@@ -1806,7 +1823,7 @@ fn addressed_display_name_bot(
     // byte-identical at the same position.
     for start in 0..words.len() {
         for (persona_id, display_name) in owner_map.display_names() {
-            let name_words: Vec<String> = display_name
+            let name_words: Vec<String> = plain_apostrophes(display_name)
                 .split_whitespace()
                 .map(clean)
                 .filter(|word| !word.is_empty())
@@ -1868,6 +1885,7 @@ fn addressed_display_name_bot(
 /// the escape hatch is that a real summon almost always uses a comma or a cue,
 /// and when in doubt the family can @mention. See docs/09 §natural-group.
 pub fn addressed_name_bot(text: &str, config: &TelegramConfig) -> Option<ResolvedBot> {
+    let text = &plain_apostrophes(text);
     let words: Vec<&str> = text.split_whitespace().collect();
     for (i, raw) in words.iter().enumerate() {
         // Strip leading noise (keep '@' and '_' so handles survive), then take
@@ -2099,13 +2117,33 @@ pub fn goes_on(text: &str, asked: bool) -> bool {
 /// never configured is never elected. Explicit addressing (mention / name / reply)
 /// is resolved BEFORE this in [`elect_responders`], so a named voice always wins.
 ///
+/// One kind of message is not answered by its owner: a question that only reads a meal
+/// ("what's for dinner tonight?", [`ownership::reads_a_meal`]) is the kitchen's, as it is on
+/// the website. No task comes of a read, so there is no owner for the voice to agree with.
+///
 /// [`ownership::classify_domain`]: crate::notify::ownership::classify_domain
+/// [`ownership::reads_a_meal`]: crate::notify::ownership::reads_a_meal
 fn domain_voice(
     text: &str,
     config: &TelegramConfig,
     owner_map: &crate::notify::ownership::OwnerMap,
 ) -> Option<(ResolvedBot, AddressedBy)> {
-    use crate::notify::ownership::classify_domain;
+    use crate::notify::ownership::{Domain, classify_domain, reads_a_meal};
+    // A question that only reads a meal is the kitchen's, whoever plans the meals: nothing is
+    // decided by it and no task comes of it, so the rule below (the voice that answers is the
+    // one that will own the task) has nothing to keep together here. Where no helper has the
+    // kitchen, or the one who has it also speaks for the house, it falls through and is
+    // answered as before.
+    if reads_a_meal(text) {
+        let concierge = owner_map.owner_for_domain(Domain::Coordination);
+        let kitchen = owner_map
+            .owner_for_domain(Domain::Cooking)
+            .filter(|cook| !concierge.is_some_and(|c| cook.eq_ignore_ascii_case(c)))
+            .and_then(|cook| resolve_mentioned_bot(cook, config));
+        if let Some(bot) = kitchen {
+            return Some((bot, AddressedBy::MealRead));
+        }
+    }
     let domain = classify_domain(text);
     // `owner_for_ask`, not `owner_for_domain`: ONE precedence, defined once. The compiled
     // domains still answer first; only once every one has declined does a helper's own
@@ -2118,7 +2156,7 @@ fn domain_voice(
     // A concierge-owned domain keeps the concierge rule — only a more-specific
     // in-domain voice refines it.
     if owner_map
-        .owner_for_domain(crate::notify::ownership::Domain::Coordination)
+        .owner_for_domain(Domain::Coordination)
         .is_some_and(|concierge| owner.eq_ignore_ascii_case(concierge))
     {
         return None;
@@ -2129,7 +2167,7 @@ fn domain_voice(
     // reporting `domain-coordination` would name a domain that did not decide anything.
     // `wg telegram elect` and the dry-run print this string, and an operator debugging a
     // misroute needs to know WHICH mechanism chose.
-    let why = if domain == crate::notify::ownership::Domain::Coordination {
+    let why = if domain == Domain::Coordination {
         AddressedBy::DeclaredTag
     } else {
         AddressedBy::Domain(domain)
@@ -3521,6 +3559,114 @@ mod tests {
         expect_one("can you help me?", "otto", AddressedBy::Concierge);
     }
 
+    /// Nobody is named, and two people are in the group. What only reads a meal is answered
+    /// by the kitchen, as on the website; what decides about one by whoever plans the meals.
+    #[test]
+    fn a_question_that_only_reads_a_meal_is_the_kitchens() {
+        use crate::notify::ownership::Domain;
+        for ask in [
+            "what's for dinner tonight?",
+            "What's for lunch tomorrow",
+            "what are the dinners this week?",
+            "what's the plan for dinner tonight?",
+            "what is on the menu tomorrow?",
+        ] {
+            assert_one(&elect(ask, &[], None), "bruno", AddressedBy::MealRead);
+        }
+        // "You" may be the other person in the room: with two people there the house keeps
+        // out of it, as it always did. Where the house is the only one who can be meant, it
+        // is the kitchen's like the others.
+        let to_whom = "can you tell me what's for dinner?";
+        assert_eq!(
+            elect(to_whom, &[], None),
+            Election::Silence(SilenceReason::SmallTalk)
+        );
+        assert_one(
+            &elect_solo(to_whom, &[], None),
+            "bruno",
+            AddressedBy::MealRead,
+        );
+        for ask in [
+            "what should we have for dinner?",
+            "can someone plan next week's dinners?",
+            "any dinner ideas?",
+            "is tonight's dinner healthy?",
+        ] {
+            assert_one(
+                &elect(ask, &[], None),
+                "nora",
+                AddressedBy::Domain(Domain::MealPlanning),
+            );
+        }
+        assert_one(
+            &elect_solo("can you plan next week's dinners?", &[], None),
+            "nora",
+            AddressedBy::Domain(Domain::MealPlanning),
+        );
+        // Whoever is called by name answers, whatever is asked.
+        let named = elect("nora, what's for dinner tonight?", &[], None);
+        assert_one(&named, "nora", AddressedBy::Name);
+        assert_eq!(AddressedBy::MealRead.to_string(), "meal-read");
+        let line = election_decision_summary(
+            Some("7"),
+            Some("supergroup"),
+            &elect("what's for dinner tonight?", &[], None),
+        );
+        assert!(line.ends_with("rule=meal-read target=bruno"), "{line}");
+    }
+
+    /// Where the family has no helper for the kitchen that can answer, the question is
+    /// answered as it was before.
+    #[test]
+    fn a_meal_is_read_out_by_whoever_the_family_has() {
+        use crate::notify::ownership::{Domain, OwnerMap};
+        let answers = |family: &OwnerMap, helpers: &[&str]| {
+            let (group, chat, ask) = (Some("group"), Some("-1009"), "what's for dinner tonight?");
+            let bots = with_bots_for(helpers);
+            match elect_responders_with_owner_map(
+                group,
+                chat,
+                ask,
+                &[],
+                None,
+                false,
+                2,
+                &bots,
+                family,
+            ) {
+                Election::One {
+                    bot, addressed_by, ..
+                } => (bot.bot_id, addressed_by),
+                other => panic!("{other:?}"),
+            }
+        };
+        let planned = AddressedBy::Domain(Domain::MealPlanning);
+        let split = OwnerMap::casa_default();
+        assert_eq!(
+            answers(&split, &["nora", "bruno", "otto"]),
+            ("bruno".to_string(), AddressedBy::MealRead)
+        );
+        assert_eq!(
+            answers(&split, &["nora", "otto"]),
+            ("nora".to_string(), planned),
+            "the cook has no bot yet"
+        );
+        let no_cook =
+            OwnerMap::from_pairs([("nora", vec!["nutrition"]), ("otto", vec!["coordination"])]);
+        assert_eq!(
+            answers(&no_cook, &["nora", "otto"]),
+            ("nora".to_string(), planned),
+            "nobody has the kitchen"
+        );
+        let one_for_all =
+            OwnerMap::from_pairs([("otto", vec!["coordination", "cooking", "meals"])]);
+        assert_eq!(
+            answers(&one_for_all, &["otto"]),
+            ("otto".to_string(), AddressedBy::Concierge),
+            "the cook also speaks for the house"
+        );
+    }
+
     #[test]
     fn domain_voice_uses_project_owner_map_and_never_compiled_roster() {
         let root = tempfile::tempdir().expect("temp project");
@@ -3845,13 +3991,18 @@ domains = ["coordination", "calendar"]
         // 5'. unaddressed DOMAIN ask → that domain's owner voice (round-2): a
         //     food question reaches the meal owner (nora), not the concierge.
         assert_eq!(
-            agent_of(&elect("what's for dinner tonight?", &[], None)),
+            agent_of(&elect("what should we have for dinner tonight?", &[], None)),
             (
                 Some("nora".to_string()),
                 Some(AddressedBy::Domain(
                     crate::notify::ownership::Domain::MealPlanning
                 ))
             )
+        );
+        // 5''. …and one that only reads a meal is read out by the kitchen.
+        assert_eq!(
+            agent_of(&elect("what's for dinner tonight?", &[], None)),
+            (Some("bruno".to_string()), Some(AddressedBy::MealRead))
         );
         // 6. pure small talk → silence.
         assert_eq!(
@@ -4173,9 +4324,15 @@ domains = ["coordination", "calendar"]
         // roster broadcast) — and post round-2 that voice is the meal owner
         // (Nora), not the concierge.
         assert_one(
-            &elect("what's the plan for dinner tonight?", &[], None),
+            &elect("what should the plan for dinner be tonight?", &[], None),
             "nora",
             AddressedBy::Domain(crate::notify::ownership::Domain::MealPlanning),
+        );
+        // Where the plan is only read, the single voice is the kitchen's.
+        assert_one(
+            &elect("what's the plan for dinner tonight?", &[], None),
+            "bruno",
+            AddressedBy::MealRead,
         );
     }
 
@@ -4347,13 +4504,19 @@ domains = ["coordination", "calendar"]
     // ---- Fix #4a: content questions do NOT elect collective --------------
 
     #[test]
-    fn elect_menu_question_routes_to_dietician_not_silence() {
+    fn elect_menu_question_routes_to_the_kitchen_not_silence() {
         // Theo's realistic question. It names no one and carries no greeting, so
         // it must be ANSWERED — NOT silenced and NOT fanned out to the whole
-        // roster. Post round-2 the meal owner (Nora) answers it, not Otto ("otto
-        // replied for food instead of the dietician").
+        // roster, and not by Otto ("otto replied for food instead of the chef or
+        // dietician"). It only reads the menu, so the chef reads it out; until
+        // 2026-12 it was the dietician, who still has what decides about a menu.
         assert_one(
             &elect("what is on the menu tomorrow?", &[], None),
+            "bruno",
+            AddressedBy::MealRead,
+        );
+        assert_one(
+            &elect("what should be on the menu tomorrow?", &[], None),
             "nora",
             AddressedBy::Domain(crate::notify::ownership::Domain::MealPlanning),
         );
@@ -4375,10 +4538,19 @@ domains = ["coordination", "calendar"]
     fn elect_greeting_plus_question_prefers_ask_over_collective() {
         // A collective trigger ("everyone") AND a real ask ("what's for
         // dinner?") → the ask wins: one grounded answer, not a four-way roster
-        // broadcast of greetings. Post round-2 the meal owner (Nora) is that
-        // single grounded voice.
+        // broadcast of greetings. That single grounded voice is the kitchen's for
+        // what only reads a meal, and the meal owner's (Nora) for what decides.
         assert_one(
             &elect("hey everyone what's for dinner tonight?", &[], None),
+            "bruno",
+            AddressedBy::MealRead,
+        );
+        assert_one(
+            &elect(
+                "hey everyone what should we have for dinner tonight?",
+                &[],
+                None,
+            ),
             "nora",
             AddressedBy::Domain(crate::notify::ownership::Domain::MealPlanning),
         );
@@ -5049,6 +5221,46 @@ domains = ["coordination", "calendar"]
                 .agent_id
                 .as_deref(),
             Some("mira")
+        );
+    }
+
+    /// "what’s" is how a phone writes "what's". It begins a request all the same.
+    #[test]
+    fn a_phones_apostrophe_calls_a_helper_as_a_typed_one_does() {
+        let cfg = casa_config();
+        let called = |text: &str| addressed_name_bot(text, &cfg).and_then(|bot| bot.agent_id);
+        for text in [
+            "mira what's for dinner tonight",
+            "mira what\u{2019}s for dinner tonight",
+            "mira let\u{2019}s move friday's run",
+            "mira i\u{2019}m late today",
+        ] {
+            assert_eq!(called(text).as_deref(), Some("mira"), "{text}");
+        }
+        // Still only where a name stands like a call.
+        assert_eq!(called("mira\u{2019}s run was what\u{2019}s needed"), None);
+        assert_eq!(called("that\u{2019}s what mira said"), None);
+
+        // And by the name the family gave them, which may have one of its own.
+        let root = tempfile::tempdir().unwrap();
+        let family = "[[agent]]\nid = \"unit-9\"\nname = \"Coach O\u{2019}Neil\"\ndomains = [\"workouts\"]\n";
+        std::fs::write(root.path().join("household.toml"), family).unwrap();
+        let owners = crate::notify::ownership::OwnerMap::from_household_toml(root.path()).unwrap();
+        let config =
+            cfg_with_bots(&[("unit-9", "-100999", Some("unit-9"), Some("opaque_nine_bot"))]);
+        let named = |text: &str| {
+            addressed_display_name_bot(text, &config, &owners).and_then(|bot| bot.agent_id)
+        };
+        for text in [
+            "Coach O'Neil what\u{2019}s on today",
+            "coach o\u{2019}neil, what's on today",
+            "what\u{2019}s on today, Coach O\u{2019}Neil?",
+        ] {
+            assert_eq!(named(text).as_deref(), Some("unit-9"), "{text}");
+        }
+        assert_eq!(
+            named("Coach O\u{2019}Neil from the club said what\u{2019}s on"),
+            None
         );
     }
 

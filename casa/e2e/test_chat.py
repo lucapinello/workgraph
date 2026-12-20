@@ -2,7 +2,7 @@
 import datetime
 import time
 
-from house import ADA, BEN, GROUP, SAM, HouseTest
+from house import ADA, BEN, BOT, GROUP, SAM, HouseTest, a_helper, named
 from model import ChatModel
 from website import Website
 
@@ -35,15 +35,6 @@ class Chat(HouseTest):
         self.assertEqual({m.text for m in self.telegram.to(SAM)}, {"Pasta tonight."})
         self.assertIn("Sam: what's for dinner?\nYou: Pasta tonight.\n", self.told("chat")[1])
 
-    def says_in_the_group(self, text, by=None, answer="I heard that."):
-        """Sam writes in the group, where Kim reads it too."""
-        answers = lambda: [(m.bot, m.text) for m in self.telegram.to(GROUP)]
-        expected = [*answers(), (by, answer)]
-        self.claude_will_say(answer)
-        self.telegram.writes(SAM, ADA, text, group=GROUP)
-        if by:
-            self.until(text, lambda: answers() == expected)
-
     def test_who_is_heard_in_the_group(self):
         says = self.says_in_the_group
         says("maybe noodles")
@@ -53,6 +44,19 @@ class Chat(HouseTest):
         says("noodles", BEN, "Noodles it is.")
         self.assertIn("You: Fish or noodles?\n", self.told("chat")[-1])
         says("and with what?", BEN, "With lemon.")
+
+    def test_a_conversation_with_a_helper_lasts_ten_minutes(self):
+        """As long as on the website. After that a word in the group is the family's own again."""
+        says = self.says_in_the_group
+        friday, saturday = (BEN, "Fish or noodles?"), (BEN, "Rice or beans?")
+        says("Ben, any idea for Friday?", *friday)
+        self.minutes_pass(11)
+        says("noodles")
+        says("Ben, and for Saturday?", *saturday)
+        self.minutes_pass(9)
+        says("rice", BEN, "Rice it is.")
+        heard = [(m.bot, m.text) for m in self.telegram.to(GROUP)]
+        self.assertEqual(heard, [friday, saturday, (BEN, "Rice it is.")], "nothing after eleven minutes")
 
     def test_a_model_of_the_familys_choice_says_who_is_meant(self):
         """Where the wording doesn't. Any server will do that speaks the chat-completions protocol."""
@@ -139,6 +143,45 @@ class Chat(HouseTest):
         self.telegram.taps(question, "Yes, six")
         self.until_done(asking, order)
         self.until("it is done", lambda: self.newest() == "Done! Find a cake for Saturday ✅")
+
+
+class ACookBesidesWhoPlansTheMeals(HouseTest):
+    """Dot cooks, and Ben plans what is eaten. Nobody is named in what Sam writes."""
+
+    DOT = "444"
+
+    def setUp(self):
+        super().setUp()
+
+        def wg(*args):
+            done = self.wg(*args)
+            self.assertEqual(done.returncode, 0, done.stderr or done.stdout)
+            return done.stdout
+
+        a_helper(wg, "dot", "cooking", named(wg("--json", "tradeoff", "list"), "Asks first"))
+        family = self.root / "household.toml"
+        dot = '[[agent]]\nid = "dot"\nname = "Dot"\nemoji = "🍳"\ndomains = ["cooking", "recipes"]\n'
+        family.write_text(f"{family.read_text()}\n{dot}")
+        with open(self.root / ".wg/notify.toml", "a") as bots:
+            bots.write(BOT.format(name="dot", id=self.DOT, group=GROUP))
+
+    def test_the_kitchen_says_what_is_for_dinner(self):
+        """Reading a meal out decides nothing, and on the website the kitchen has always done it."""
+        self.open_the_house("listen")
+        says = self.says_in_the_group
+        says("what's for dinner tonight?", self.DOT, "Pasta tonight.")
+        says("any idea for dinner on Friday?", BEN, "Fish or noodles?")
+        says("Ben, what's for dinner tonight?", BEN, "Pasta, as Dot says.")
+        says("what\u2019s for lunch tomorrow?", self.DOT, "Soup.")  # as a phone writes it
+
+    def test_on_the_website_too(self):
+        self.open_the_house()
+        self.claude_will_say("Pasta tonight.")
+        self.asks_on_the_website("what's for dinner tonight?")
+        self.assertEqual(self.on_the_website("Pasta"), ["dot"])
+        self.claude_will_say("Fish or noodles?")
+        self.asks_on_the_website("any idea for dinner on Friday?")
+        self.assertEqual(self.on_the_website("noodles"), ["ben"])
 
 
 class ChatOnTheWebsite(HouseTest):

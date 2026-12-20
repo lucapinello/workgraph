@@ -142,13 +142,7 @@ def the_larks():
     wg("tradeoff", "add", "Asks first", "--accept", "Ask before acting", "--reject", "Make things up")
     tradeoff = named(wg("--json", "tradeoff", "list"), "Asks first")
     for helper, work in (("ada", "coordination"), ("ben", "meals")):
-        role = f"Helper for {work}"
-        about = f"{helper.title()} looks after the {work} of this family."
-        wg("role", "add", role, "--outcome", f"The {work} are in order.", "-d", about)
-        role = named(wg("--json", "role", "list"), role)
-        wg("agent", "create", helper, "--role", role, "--tradeoff", tradeoff)
-        wg("session", "new", helper, "--label", f"memory: {helper}")
-        wg("agent", "session", named(wg("--json", "agent", "list"), helper), "--session", helper)
+        a_helper(wg, helper, work, tradeoff)
 
     inside = root / ".wg"
     bots = [BOT.format(name=n, id=i, group=GROUP) for n, i in (("ada", ADA), ("ben", BEN))]
@@ -169,6 +163,17 @@ def the_larks():
 def named(rows, name):
     [row] = [r for r in json.loads(rows) if r["name"] == name]
     return row["id"]
+
+
+def a_helper(wg, name, work, tradeoff):
+    """A helper as WG knows one: what it is for, who it is, and a memory of its own."""
+    role = f"Helper for {work}"
+    about = f"{name.title()} looks after the {work} of this family."
+    wg("role", "add", role, "--outcome", f"The {work} are in order.", "-d", about)
+    role = named(wg("--json", "role", "list"), role)
+    wg("agent", "create", name, "--role", role, "--tradeoff", tradeoff)
+    wg("session", "new", name, "--label", f"memory: {name}")
+    wg("agent", "session", named(wg("--json", "agent", "list"), name), "--session", name)
 
 
 class HouseTest(unittest.TestCase):
@@ -209,6 +214,28 @@ class HouseTest(unittest.TestCase):
     def claude_will_say(self, text):
         """What it answers in a chat from now on."""
         (self.dir / "claude-says").write_text(json.dumps(text))
+
+    def says_in_the_group(self, text, by=None, answer="I heard that."):
+        """Sam writes in the group, where Kim reads it too. `by` is the bot that has to answer."""
+        answers = lambda: [(m.bot, m.text) for m in self.telegram.to(GROUP)]
+        expected = [*answers(), (by, answer)]
+        self.claude_will_say(answer)
+        self.telegram.writes(SAM, ADA, text, group=GROUP)
+        if by:
+            self.until(text, lambda: answers() == expected)
+
+    def minutes_pass(self, minutes):
+        """As far as the house can tell: whatever was said in the group was said that much earlier."""
+        feed = self.root / ".casa/group-feed.jsonl"
+
+        def said():
+            rows = [json.loads(row) for row in feed.read_text().splitlines()] if feed.exists() else []
+            return rows if rows and rows[-1].get("agentId") else None
+
+        rows = self.until("a helper has the last word there", said)
+        for row in rows:
+            row["ts"] -= minutes * 60_000
+        feed.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
     def wg(self, *args):
         return run([WG, *args], self.env, self.root)
