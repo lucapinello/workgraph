@@ -638,6 +638,12 @@ const MEAL_DECIDING_WORDS: &[&str] = &[
     "healthier",
 ];
 
+/// With a meal word, one of these asks what the meal is, wherever it stands and whether or not
+/// a question mark follows: "hey what's for dinner", "so whats for dinner tonight", "can you
+/// tell me what's for dinner". Written on a phone the mark is often left out, and then the
+/// same question went to whoever plans the meals because its first word was "hey".
+const MEAL_ASKING_WORDS: &[&str] = &["what", "whats", "which", "when"];
+
 /// Before "we" or "I" these propose something ("can we have dinner earlier?"). Before "you"
 /// they only ask the helper to say it ("can you tell me what's for dinner?").
 const PROPOSING_MODALS: &[&str] = &["can", "could", "may", "might", "would"];
@@ -692,6 +698,10 @@ const BEFORE_PLAN_AS_A_NOUN: &[&str] = &[
 /// dinner on Friday?", "What should we have for dinner?", "Any dinner ideas?", "How many
 /// calories has tonight's dinner?". So does a question that names a dish, for naming one is
 /// most often proposing it.
+///
+/// What says nothing of a meal that could be read out is not one either ("dinner was lovely").
+/// A sentence with "what" in it is taken for a question even where it is none ("I know what's
+/// for dinner"): that only changes who answers, where the house answers anyway.
 pub fn reads_a_meal(ask: &str) -> bool {
     let words = tokens(ask);
     if !has_any(&words, MEAL_WORDS) || classify_domain(ask) != Domain::MealPlanning {
@@ -717,11 +727,8 @@ pub fn reads_a_meal(ask: &str) -> bool {
             _ => false,
         });
     let decides = has_any(&words, MEAL_DECIDING_WORDS) || proposes || plans;
-    !judges
-        && !names_a_dish
-        && !decides
-        && super::grounding::is_question_shaped(ask)
-        && !super::grounding::is_deliberation_request(ask)
+    let asks = super::grounding::is_question_shaped(ask) || has_any(&words, MEAL_ASKING_WORDS);
+    !judges && !names_a_dish && !decides && asks && !super::grounding::is_deliberation_request(ask)
 }
 
 // ---------------------------------------------------------------------------
@@ -2044,6 +2051,14 @@ mod tests {
             "what about dinner thursday?",
             "can you tell me what's for dinner tonight?",
             "tell me what's for dinner",
+            // No question mark, and the question is not the first word: as on a phone.
+            "hey what's for dinner",
+            "so whats for dinner tonight",
+            "ok what is for lunch tomorrow",
+            "can you tell me what's for dinner",
+            "could you tell me what\u{2019}s for dinner tonight",
+            "do you know what's for dinner",
+            "and which meal is on Sunday",
         ] {
             assert_eq!(classify_domain(ask), Domain::MealPlanning, "{ask:?}");
             assert!(reads_a_meal(ask), "{ask:?} only reads a meal");
@@ -2090,6 +2105,14 @@ mod tests {
         for (ask, why) in [
             ("dinner was lovely", "it asks nothing"),
             ("I'm making dinner tonight", "it asks nothing"),
+            ("hey dinner is on the table", "it asks nothing"),
+            ("hey what should we have for dinner", "it wants an idea"),
+            ("so what do you want for dinner", "it wants an idea"),
+            (
+                "ok can you tell me what's a good dinner",
+                "it wants an idea",
+            ),
+            ("hey can we have dinner when I am back", "it proposes"),
             ("what's on the calendar today?", "it names no meal"),
             ("tell me a joke", "it names no meal"),
             ("what workout is on today?", "it names no meal"),

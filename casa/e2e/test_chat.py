@@ -188,7 +188,9 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
         read, idea = "can you tell me what's for dinner tonight?", "can you suggest a dinner for Thursday?"
         says(read, self.DOT, "Pasta tonight.")
         says(idea, ADA, "Ben will have one.")  # whoever speaks for the house, as before
-        self.assertEqual([message for *_, message in model.asked], [read] * 2 + [idea] * 2)
+        unmarked = "hey what's for dinner tonight"  # as on a phone: no question mark, and a word before it
+        says(unmarked, self.DOT, "Still pasta.")
+        self.assertEqual([message for *_, message in model.asked], [read] * 2 + [idea] * 2 + [unmarked] * 2)
 
     def test_on_the_website_too(self):
         self.open_the_house()
