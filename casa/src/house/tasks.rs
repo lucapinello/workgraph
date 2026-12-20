@@ -64,7 +64,12 @@ pub fn check(house: &House, task: &NewTask) -> Result<()> {
 }
 
 /// Create a household task. It stays a draft, which WG does not start, until [`release`].
+///
+/// The first one of a new house is what moves it in. Otherwise a house that was given work before
+/// it was ever started would find that work there at its first start, take it for the task list of
+/// an older Casa, and refuse to start. On a list that really is an older Casa's, nothing is added.
 pub fn draft(house: &House, task: &NewTask) -> Result<String> {
+    house.check_moved_in()?;
     let mut args = vec!["add", "-d", &task.details];
     let options = [
         ("--id", &task.id),

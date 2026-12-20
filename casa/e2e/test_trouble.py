@@ -1,4 +1,5 @@
 """When Claude cannot be reached, a helper dies, or a piece of work cannot be done."""
+import json
 import time
 
 from house import BEN, GROUP, SAM, HouseTest
@@ -85,8 +86,11 @@ class Trouble(HouseTest):
         self.keeper.wait()
         self.casa("engine", "stop")
         (self.root / ".wg/casa/moved-in").unlink()
-        for program in (("engine", "start"), ("keeper", "run")):
+        tasks = lambda: sorted(task["id"] for task in json.loads(self.wg("--json", "list").stdout))
+        before = tasks()
+        for program in (("engine", "start"), ("keeper", "run"), ("add", "One more")):
             refused = self.casa(*program)
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("casa migrate", refused.stderr)
         self.assertFalse(self.is_up())
+        self.assertEqual(tasks(), before, "and nothing was added to that list")

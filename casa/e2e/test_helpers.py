@@ -84,3 +84,12 @@ class Helpers(HouseTest):
         self.wg("config", "set", "dispatcher.max_agents", "1")
         self.assertEqual(self.casa("engine", "restart").returncode, 0)
         self.assertIn("max_agents = 3", wgs_settings.read_text(), "Casa writes them anew")
+
+
+class BeforeTheFirstStart(HouseTest):
+    def test_work_asked_for_then_is_done_once_the_house_is_open(self):
+        """It is the house's own work, and not the task list of an older Casa."""
+        hello = self.add("Say hello")
+        self.assertEqual(self.status(hello), "open")
+        self.open_the_house()
+        self.until_done(hello)
