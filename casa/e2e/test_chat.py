@@ -206,6 +206,38 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
         self.assertEqual(self.on_the_website("noodles"), ["ben"])
 
 
+    def test_a_dinner_is_changed_when_the_house_is_told_to_and_whoever_plans_the_meals_says_so(self):
+        """On the website a dinner is changed at once. A question, a workout and two days are no dinner to change."""
+        today = datetime.date.today()
+        monday = today - datetime.timedelta(days=today.weekday())
+        day, next_day = f"{today:%A}", f"{today + datetime.timedelta(days=1):%A}"
+        dinners = "\n".join(f"| {monday + datetime.timedelta(days=i):%a %m-%d} | Any | Stew | ~30 min |" for i in range(7))
+        table = f"| Day | Slot type | Dinner | Prep |\n|-----|-----------|--------|------|\n{dinners}\n"
+        (self.root / "plans").mkdir(exist_ok=True)
+        plan = self.root / f"plans/{monday:%G-W%V}-family-plan.md"
+        plan.write_text(f"# Family week\n\n**Week of Monday {monday:%B} {monday.day}, {monday.year}**\n\n## 1. Dinners\n\n{table}")
+        as_it_was = plan.read_text()
+        self.open_the_house()
+
+        self.claude_will_say("Stew, as it says.")
+        for asked in (
+            f"hey do we have pizza on {day}?",  # it was written into the plan as the dinner "we have pizza"
+            f"do we have pizza on {day}",  # as on a phone
+            f"we have pizza on {day}",  # a report
+            f"don't make {day} pizza",
+            f"change {day}'s workout to yoga",  # it was the dinner "yoga"
+            f"make {day} the same as {next_day}",  # it was the dinner "same as"
+        ):
+            self.asks_on_the_website(asked)
+            self.assertEqual(plan.read_text(), as_it_was, asked)
+
+        self.asks_on_the_website(f"make {day} tacos")
+        self.assertIn(f"| {today:%a %m-%d} | Any | tacos |", plan.read_text())
+        # A dish and no meal in the words: it was the cook who said so, and whoever plans the meals where
+        # the same change was asked for as "set Friday's dinner to tacos".
+        self.assertEqual(self.on_the_website("Done"), ["ben"])
+
+
 class ChatOnTheWebsite(HouseTest):
     def test_whoever_asks_there_hears_there_how_it_went(self):
         website = Website(self.root)

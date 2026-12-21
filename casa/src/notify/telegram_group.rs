@@ -3802,10 +3802,13 @@ domains = ["coordination", "calendar"]
         // Siblings: a leading greeting + domain content still routes to the owner,
         // including the `?`-shaped variant that would otherwise read as a
         // greeting-summon collective.
+        // This one asks for Friday's dinner to be CHANGED, in words the house applies at
+        // once (`fast_lane::changes_a_meal`), so it is whoever plans the meals who has it:
+        // it was the chef's while a dish without a meal word was always the kitchen's.
         assert_one(
             &elect_solo("hi can we do pizza friday", &[], None),
-            "bruno",
-            AddressedBy::Domain(Domain::Cooking),
+            "nora",
+            AddressedBy::Domain(Domain::MealPlanning),
         );
         assert_one(
             &elect_solo("hey am I training tomorrow?", &[], None),

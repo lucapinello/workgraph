@@ -517,6 +517,15 @@ fn is_meal_plan_ask(words: &[String]) -> bool {
     has_any_fuzzy(words, PLAN_VERBS) && words.iter().any(|w| is_edible(w))
 }
 
+/// True when the gym or the calendar has this line before a meal is looked at: the first
+/// two steps of [`classify_domain`]. The fast lane asks this before it takes a line for a
+/// dinner to change — "change Friday's workout to yoga" names a day and a thing to change it
+/// to, and is no dinner.
+pub(crate) fn is_the_gyms_or_the_calendars(ask: &str) -> bool {
+    let words = tokens(ask);
+    has_any(&words, WORKOUT_WORDS) || has_any(&words, CALENDAR_WORDS)
+}
+
 /// Classify a conversational ask into its household [`Domain`]. Pure keyword
 /// heuristics (never a model call) so the routing decision is deterministic and
 /// unit-testable. The order encodes precedence: an explicit workout/calendar
@@ -533,6 +542,15 @@ pub fn classify_domain(ask: &str) -> Domain {
     }
     if has_any(&words, CALENDAR_WORDS) {
         return Domain::Calendar;
+    }
+
+    // WHAT THE HOUSE WOULD APPLY AS A CHANGE TO A MEAL IS MEAL PLANNING, whatever words it
+    // is put in. "Set Friday's dinner to tacos" went to whoever plans the meals, and "make
+    // Friday tacos" — a dish and no meal — to the kitchen, though both change the plan and
+    // the fast lane applies both. One line, one helper: the one who plans the meals says
+    // that a dinner was changed.
+    if super::fast_lane::changes_a_meal(ask) {
+        return Domain::MealPlanning;
     }
 
     let cooking_flavored =
@@ -2107,6 +2125,51 @@ mod tests {
         ] {
             assert!(!reads_a_meal(ask), "{ask:?} is not a read: {why}");
         }
+    }
+
+    /// A dinner that is changed is changed in the plan, and the plan is the planner's:
+    /// whatever the fast lane would apply to a meal is meal planning, whether or not it
+    /// names a meal. Before, "make Friday tacos" was the kitchen's (a dish) and "add a
+    /// dessert on Tuesday" nobody's, while "set Friday's dinner to tacos" was the planner's.
+    #[test]
+    fn what_changes_a_meal_is_meal_planning_whatever_it_is_called() {
+        for ask in [
+            "make Friday tacos",
+            "can you please make friday tacos",
+            "can we do pasta Thursday",
+            "let's have tacos on Friday",
+            "cook pasta for dinner on friday",
+            "swap Friday to tacos",
+            "set Friday's dinner to carbonara",
+            "add a dessert on Tuesday",
+            "drop Monday's side salad",
+            "hey swap Friday to tacos",
+        ] {
+            assert_eq!(classify_domain(ask), Domain::MealPlanning, "{ask}");
+            assert!(
+                !reads_a_meal(ask),
+                "{ask} changes a meal, it does not read one"
+            );
+        }
+        // The controls. A question about the same dish and day changes nothing, and keeps
+        // the helper it had; so does a line the gym has, and a cooking question.
+        assert_eq!(
+            classify_domain("do we have pizza on Friday"),
+            Domain::Cooking
+        );
+        assert_eq!(
+            classify_domain("how do I cook the lentils"),
+            Domain::Cooking
+        );
+        assert_eq!(
+            classify_domain("change Friday's workout to yoga"),
+            Domain::Workouts
+        );
+        assert_eq!(
+            classify_domain("remind me to make tacos on Friday"),
+            Domain::Calendar
+        );
+        assert_eq!(classify_domain("what about a peach?"), Domain::Coordination);
     }
 
     /// What is NOT a read, with the reason beside it. The first three groups all classify as

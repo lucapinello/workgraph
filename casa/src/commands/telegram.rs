@@ -3145,15 +3145,42 @@ fn telegram_physical_turn_key(message: &crate::notify::IncomingMessage) -> Strin
 }
 
 /// Pick the `(bot_id, chat)` a fast-lane confirmation should go out as: the
-/// elected single voice when the ask elected one (so a food edit confirms in the
-/// chef's voice, a workout edit in the coach's), else whoever speaks for the house.
+/// elected single voice when the ask elected one, else whoever speaks for the house.
+///
+/// A DINNER THAT IS CHANGED IS CONFIRMED BY WHOEVER PLANS THE MEALS, whatever words it
+/// was asked in and whether or not the words elected anybody. Where they did, the
+/// election has already asked the fast lane (`ownership::classify_domain` →
+/// `fast_lane::changes_a_meal`): it was the chef for "make Friday tacos" and the planner
+/// for "set Friday's dinner to tacos". Where they did not — "make Friday tacos" in a
+/// house of two people may be meant for the other one, so nobody is elected, or only
+/// whoever speaks for the house — the change is applied all the same, and it was the
+/// house's speaker who said "Done". Whoever was called by name, pinned by the gateway or
+/// elected for a topic still says it themselves.
 /// A fast-lane hit always has *something* to answer with.
 fn fast_lane_reply_target(
     election: &Election,
     config: &TelegramConfig,
     owner_map: &ownership::OwnerMap,
     target: &str,
+    message: &str,
 ) -> (String, String) {
+    use crate::notify::telegram_group::AddressedBy;
+    let nobody_in_particular = !matches!(
+        election,
+        Election::One { addressed_by, .. } if *addressed_by != AddressedBy::Concierge
+    );
+    if nobody_in_particular && crate::notify::fast_lane::changes_a_meal(message) {
+        let planner = owner_map
+            .owner_for_domain(ownership::Domain::MealPlanning)
+            .and_then(|planner| resolve_machine_bot(planner, config));
+        if let Some(planner) = planner {
+            let chat = match election {
+                Election::One { reply_chat, .. } => reply_chat.clone(),
+                _ => target.to_string(),
+            };
+            return (planner.bot_id, chat);
+        }
+    }
     if let Election::One {
         bot, reply_chat, ..
     } = election
@@ -3946,7 +3973,7 @@ pub fn run_web_inbound(
     // returns Fallback and drops through to the full election pipeline below,
     // exactly as today.
     let today = chrono::Local::now().date_naive();
-    let (bot_id, chat) = fast_lane_reply_target(&election, &config, &owner_map, &target);
+    let (bot_id, chat) = fast_lane_reply_target(&election, &config, &owner_map, &target, message);
     let persona = convo::agent_for_bot(&config, &bot_id);
     // The occurrence helper guards the reply before journaling it. Delivery
     // must preserve those exact canonical bytes on an `applied` retry.
@@ -7799,6 +7826,91 @@ domains = ["coordination"]
         let (bot_id, bot, _chat) = resolve_send_bot(&config, None, Some("otto")).unwrap();
         assert_eq!(bot_id, "otto_concierge_bot");
         assert_eq!(bot.bot_token, "3000000:OTTO");
+    }
+
+    /// The plan is the planner's: a dinner the fast lane changes is confirmed by whoever
+    /// plans the meals, also where the words elected nobody in particular.
+    #[test]
+    fn a_dinner_that_is_changed_is_confirmed_by_whoever_plans_the_meals() {
+        use crate::notify::telegram_group::{AddressedBy, SilenceReason};
+
+        let bot = |token: &str, agent: &str| TelegramBotConfig {
+            bot_token: token.to_string(),
+            chat_id: "-1009".to_string(),
+            agent_id: Some(agent.to_string()),
+            username: Some(format!("{agent}_bot")),
+        };
+        let config = TelegramConfig {
+            bots: [("nora", "1:N"), ("bruno", "2:B"), ("otto", "3:O")]
+                .iter()
+                .map(|(agent, token)| (agent.to_string(), bot(token, agent)))
+                .collect(),
+            ..Default::default()
+        };
+        let family = ownership::OwnerMap::from_pairs([
+            ("nora", vec!["nutrition", "meals"]),
+            ("bruno", vec!["cooking", "meals"]),
+            ("otto", vec!["coordination", "calendar", "shopping"]),
+        ]);
+        let one = |agent: &str, addressed_by: AddressedBy| Election::One {
+            bot: resolve_machine_bot(agent, &config).unwrap(),
+            reply_chat: "-1009".to_string(),
+            body: String::new(),
+            addressed_by,
+        };
+        let says = |election: &Election, message: &str| {
+            fast_lane_reply_target(election, &config, &family, "-1009", message).0
+        };
+        let change = "make Friday tacos";
+
+        // Nobody in particular: the words elected no one, or only whoever speaks for the
+        // house. It was the house's speaker who said "Done".
+        assert_eq!(
+            says(&Election::Silence(SilenceReason::SmallTalk), change),
+            "nora"
+        );
+        assert_eq!(says(&one("otto", AddressedBy::Concierge), change), "nora");
+        // Whoever was called, pinned or elected for a topic says it themselves.
+        assert_eq!(says(&one("bruno", AddressedBy::Name), change), "bruno");
+        assert_eq!(
+            says(&one("bruno", AddressedBy::ReplyChain), change),
+            "bruno"
+        );
+        assert_eq!(
+            says(
+                &one("nora", AddressedBy::Domain(ownership::Domain::MealPlanning)),
+                change
+            ),
+            "nora"
+        );
+        // And what is no change to a meal keeps the voice it had: the list is not the
+        // planner's, and a question changes nothing.
+        let list = "add milk to the shopping list";
+        assert_eq!(
+            says(&Election::Silence(SilenceReason::SmallTalk), list),
+            "otto"
+        );
+        assert_eq!(says(&one("otto", AddressedBy::Concierge), list), "otto");
+        assert_eq!(
+            says(
+                &one("otto", AddressedBy::Concierge),
+                "do we have tacos on Friday"
+            ),
+            "otto"
+        );
+        // A house where nobody plans the meals keeps its speaker.
+        let nobody_plans = ownership::OwnerMap::from_pairs([("otto", vec!["coordination"])]);
+        assert_eq!(
+            fast_lane_reply_target(
+                &Election::Silence(SilenceReason::SmallTalk),
+                &config,
+                &nobody_plans,
+                "-1009",
+                change
+            )
+            .0,
+            "otto"
+        );
     }
 
     #[test]

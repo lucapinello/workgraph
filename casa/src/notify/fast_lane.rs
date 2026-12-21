@@ -460,6 +460,351 @@ fn is_query(s: &str) -> bool {
     OPENERS.iter().any(|o| s.starts_with(o))
 }
 
+// ── A QUESTION IS NEVER A CHANGE ───────────────────────────────────────────
+//
+// The house's website has the same rule, word for word, in front of its own meal
+// lane (claw3d-bridge/src/mealDecision.mjs `asksRatherThanTells`), and one table of
+// lines is put to both by the smoke scenario `named_helper_same_on_both_surfaces`.
+// A word added here that the website does not follow turns that scenario red.
+
+/// A question word, wherever it stands in the line.
+const ASKING_WORDS: &[&str] = &[
+    "what", "what's", "whats", "which", "when", "when's", "whens", "where", "where's", "wheres",
+    "who", "who's", "whos", "whom", "whose", "why", "how", "how's", "hows", "whether", "if",
+    "unless",
+];
+
+/// "don't set Friday's dinner to carbonara" is the opposite of a change.
+const DENYING_WORDS: &[&str] = &[
+    "not",
+    "never",
+    "cannot",
+    "don't",
+    "dont",
+    "doesn't",
+    "doesnt",
+    "didn't",
+    "didnt",
+    "isn't",
+    "isnt",
+    "aren't",
+    "arent",
+    "wasn't",
+    "wasnt",
+    "weren't",
+    "werent",
+    "won't",
+    "wont",
+    "can't",
+    "cant",
+    "shouldn't",
+    "shouldnt",
+    "wouldn't",
+    "wouldnt",
+    "couldn't",
+    "couldnt",
+    "haven't",
+    "havent",
+    "hasn't",
+    "hasnt",
+];
+
+/// "did we swap Friday to tacos", "does Friday have a dinner": what was or is, never a command.
+const REPORTING_WORDS: &[&str] = &["does", "did"];
+
+/// As the first word these open a question.
+const ASKING_FIRST_WORDS: &[&str] = &["is", "are", "was", "were", "am", "any", "anyone", "anybody"];
+
+/// A verb that comes in front of its subject in a question …
+const TURNED_VERBS: &[&str] = &[
+    "do", "is", "are", "was", "were", "am", "have", "has", "had", "should", "shall", "will",
+    "would", "may", "might", "must",
+];
+
+/// … and the subjects it comes in front of.
+const SUBJECTS: &[&str] = &[
+    "we",
+    "i",
+    "you",
+    "they",
+    "he",
+    "she",
+    "it",
+    "there",
+    "anyone",
+    "anybody",
+    "someone",
+    "somebody",
+    "everyone",
+    "everybody",
+];
+
+/// Not questions: "do it Friday" and "have it on Friday" are commands, "will you …" and
+/// "would you …" are requests.
+const NOT_TURNED: &[(&str, &str)] = &[
+    ("do", "it"),
+    ("have", "it"),
+    ("will", "you"),
+    ("would", "you"),
+];
+
+const BE_WORDS: &[&str] = &["is", "are", "was", "were"];
+
+/// "is the Friday dinner pizza", "is Friday still pizza": what follows the verb in a
+/// question, where in "Friday's dinner is the branzino" the day or the meal comes before it.
+const AFTER_BE_IN_A_QUESTION: &[&str] = &[
+    "the",
+    "that",
+    "this",
+    "a",
+    "an",
+    "our",
+    "tonight",
+    "tomorrow",
+    "today",
+    "dinner",
+    "lunch",
+    "supper",
+    "breakfast",
+];
+
+const MEAL_NOUNS: &[&str] = &[
+    "dinner",
+    "dinners",
+    "lunch",
+    "lunches",
+    "supper",
+    "suppers",
+    "breakfast",
+    "meal",
+    "meals",
+];
+
+const DAY_NAMES: &[&str] = &[
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "mon",
+    "tue",
+    "tues",
+    "wed",
+    "thu",
+    "thur",
+    "thurs",
+    "fri",
+    "sat",
+    "sun",
+];
+
+/// The verbs a change is made with, here or on the website.
+const CHANGING_VERBS: &[&str] = &[
+    "have", "do", "make", "cook", "set", "change", "swap", "switch", "put", "replace", "turn",
+    "add", "remove", "drop", "skip", "cancel", "move",
+];
+
+const BETWEEN_SUBJECT_AND_VERB: &[&str] = &[
+    "still", "already", "really", "actually", "just", "even", "ever", "usually", "normally",
+    "always", "also", "both", "all", "now",
+];
+
+/// "can we do pasta Thursday", "could you make Friday tacos", "let's …": a request, not a report.
+const REQUEST_WORDS: &[&str] = &["can", "could", "let", "lets", "let's"];
+
+/// A day as a word of the line: the name, its plural or its possessive.
+fn names_a_day(word: &str) -> bool {
+    DAY_NAMES.iter().any(|day| {
+        word.strip_prefix(day)
+            .map(|rest| rest.is_empty() || rest == "s" || rest == "'s")
+            .unwrap_or(false)
+    })
+}
+
+/// True when the line asks, denies or reports, and so is not a meal change to apply
+/// at once, whatever day and verb it carries.
+///
+/// * **asks** — a question word anywhere, a verb turned in front of its subject
+///   ("do we …", "is it …", "should I …", "is Friday …"), or "is", "are", "was",
+///   "were", "any" as the first word;
+/// * **denies** — "don't set Friday's dinner to carbonara";
+/// * **reports** — "did", "does", or a subject in front of the changing verb: "we have
+///   pizza on Friday" says what is, where "have pizza on Friday" asks for it.
+///
+/// A command ("swap Friday to tacos") and a request ("can we do pasta Thursday",
+/// "could you make Friday tacos", "let's have tacos on Friday") stay changes. A line
+/// wrongly held back costs a slower answer from a helper; a line wrongly let through
+/// rewrites the family's dinner, so every doubt is settled towards holding back.
+pub(crate) fn asks_rather_than_tells(text: &str) -> bool {
+    // A word keeps its apostrophe ("what's", "don't", "friday's"), straight or curly.
+    let lowered = text
+        .to_lowercase()
+        .replace(['\u{2018}', '\u{2019}', '\u{02bc}'], "'");
+    let w: Vec<&str> = lowered
+        .split(|c: char| !(c.is_alphabetic() || c.is_numeric() || c == '\''))
+        .map(|word| word.trim_matches('\''))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let Some(first) = w.first() else {
+        return false;
+    };
+    if ASKING_FIRST_WORDS.contains(first) {
+        return true;
+    }
+    let at = |i: isize| -> &str {
+        if i < 0 {
+            ""
+        } else {
+            w.get(i as usize).copied().unwrap_or("")
+        }
+    };
+    for (i, word) in w.iter().enumerate() {
+        let i = i as isize;
+        let next = at(i + 1);
+        let before = at(i - 1);
+        if ASKING_WORDS.contains(word)
+            || DENYING_WORDS.contains(word)
+            || REPORTING_WORDS.contains(word)
+        {
+            return true;
+        }
+        if TURNED_VERBS.contains(word)
+            && SUBJECTS.contains(&next)
+            && !NOT_TURNED.contains(&(*word, next))
+        {
+            return true;
+        }
+        if BE_WORDS.contains(word)
+            && i > 0
+            && !MEAL_NOUNS.contains(&before)
+            && !names_a_day(before)
+            && (AFTER_BE_IN_A_QUESTION.contains(&next) || names_a_day(next))
+        {
+            return true;
+        }
+        if (*word == "can" || *word == "could") && next == "we" && at(i + 2) == "still" {
+            return true;
+        }
+        if CHANGING_VERBS.contains(word) && !(*word == "have" && next == "to") {
+            let mut k = i - 1;
+            if k >= 0 && BETWEEN_SUBJECT_AND_VERB.contains(&at(k)) {
+                k -= 1;
+            }
+            if k >= 0 && SUBJECTS.contains(&at(k)) && !REQUEST_WORDS.contains(&at(k - 1)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ── ONLY A DINNER IS A DINNER ──────────────────────────────────────────────
+
+/// The other meals of the day. This lane writes the dinners and nothing else, so a
+/// line about one of these is for a helper.
+const OTHER_MEALS: &[&str] = &[
+    "lunch",
+    "lunches",
+    "breakfast",
+    "breakfasts",
+    "brunch",
+    "snack",
+    "snacks",
+];
+
+/// "make Friday a rest day" is about a day off, not about what is eaten.
+const DAY_OFF_WORDS: &[&str] = &["rest"];
+
+/// True when the line is about something other than a dinner: the gym or the calendar
+/// has it by the house's own rule for whose a line is, or it names another meal of the
+/// day, or a day off. The website has the same rule
+/// (claw3d-bridge/src/mealDecision.mjs `notAboutADinner`).
+pub(crate) fn not_about_a_dinner(text: &str) -> bool {
+    if super::ownership::is_the_gyms_or_the_calendars(text) {
+        return true;
+    }
+    text.to_lowercase()
+        .split(|c: char| !(c.is_alphabetic() || c.is_numeric()))
+        .any(|word| OTHER_MEALS.contains(&word) || DAY_OFF_WORDS.contains(&word))
+}
+
+// ── ONE DINNER AT A TIME ───────────────────────────────────────────────────
+
+/// The days by name, each with the short forms people type. "sun" is not one of them:
+/// "sun-dried tomato pasta" is a dish.
+const DAYS_BY_NAME: &[&[&str]] = &[
+    &["monday", "mon"],
+    &["tuesday", "tue", "tues"],
+    &["wednesday", "wed"],
+    &["thursday", "thu", "thur", "thurs"],
+    &["friday", "fri"],
+    &["saturday", "sat"],
+    &["sunday"],
+];
+
+/// The days counted from now: "today" and "tonight" are one day, "tomorrow" another.
+const DAYS_FROM_NOW: &[&[&str]] = &[&["today", "tonight"], &["tomorrow"]];
+
+/// True when the line names two different days. This lane changes ONE dinner; a line
+/// with two days asks for something between two of them — to exchange them ("swap
+/// Friday and Saturday"), to copy one ("make Friday the same as Saturday"), to move one
+/// ("move it from Thursday to Friday") — and that is a helper's work. The matchers took
+/// the second day for part of the dish: the website wrote "and Saturday" as Friday's
+/// dinner, and this lane answered "Done — same as Friday". A dish named after a day
+/// ("Sunday roast" on a Friday) goes to a helper too, who writes it whole; this lane
+/// wrote "roast". The website has the same rule (claw3d-bridge/src/mealDecision.mjs
+/// `namesTwoDays`).
+pub(crate) fn names_two_days(text: &str) -> bool {
+    let lowered = text
+        .to_lowercase()
+        .replace(['\u{2018}', '\u{2019}', '\u{02bc}'], "'");
+    let mut days: Vec<usize> = Vec::new();
+    for word in lowered
+        .split(|c: char| !(c.is_alphabetic() || c.is_numeric() || c == '\''))
+        .map(|word| word.trim_matches('\''))
+    {
+        // "fridays", "friday's" and "fridays'" are Friday.
+        let bare = word.strip_suffix("'s").unwrap_or(word);
+        let named = |names: &&[&str]| {
+            names
+                .iter()
+                .any(|name| bare == *name || bare.strip_suffix('s') == Some(*name))
+        };
+        let day = DAYS_BY_NAME.iter().position(named).or_else(|| {
+            DAYS_FROM_NOW
+                .iter()
+                .position(named)
+                .map(|i| DAYS_BY_NAME.len() + i)
+        });
+        if let Some(day) = day {
+            if !days.contains(&day) {
+                days.push(day);
+            }
+        }
+    }
+    days.len() > 1
+}
+
+/// True when this lane would apply the line to a MEAL at once: a swap, an addition or
+/// a removal. The house's rule for whose a line is asks this, so that whoever plans
+/// the meals is the one who says a dinner was changed, whatever words it was asked in.
+pub(crate) fn changes_a_meal(message: &str) -> bool {
+    // The date says WHICH day "tomorrow" is, never whether the line changes a meal.
+    let Some(any_day) = NaiveDate::from_ymd_opt(2026, 1, 5) else {
+        return false;
+    };
+    matches!(
+        classify(message, any_day),
+        Classification::FastLane(
+            FastLaneOp::MealSwap { .. }
+                | FastLaneOp::MealAdd { .. }
+                | FastLaneOp::MealRemove { .. }
+        )
+    )
+}
+
 /// Words that make whatever follows `remind me` a QUESTION rather than a thing
 /// to be reminded of. "remind me what was in Monday's risotto" asks the family
 /// memory; "remind me when the dentist is" asks the calendar. Both are answered,
@@ -611,6 +956,25 @@ fn match_single_op(s: &str, now: NaiveDateTime) -> Option<FastLaneOp> {
     // NB shopping is NOT matched here any more: `classify` decides the whole shopping
     // lane (add / remove / ask) in `shopping_turn` before reaching this point, because a
     // safe answer is sometimes a QUESTION and this function can only return an op.
+    //
+    // A QUESTION IS NEVER A MEAL EDIT. `is_query` above knows a question by its first
+    // word, so "hey, do we have pizza on Friday?" came this far and was written into the
+    // plan as Friday's dinner ("Done — we have pizza Friday"). The three matchers below
+    // look for a day and a verb anywhere in the line, so the line itself is read first.
+    if asks_rather_than_tells(s) {
+        return None;
+    }
+    // AND ONLY A DINNER IS A DINNER. The matchers take any day with something to change it
+    // to: "change Friday's workout to yoga" was applied as "Done — yoga Friday", and
+    // "change Saturday's lunch to soup" changed Saturday's dinner.
+    if not_about_a_dinner(s) {
+        return None;
+    }
+    // AND ONE DINNER AT A TIME: "swap Friday and Saturday" names two, and the second is
+    // not a dish.
+    if names_two_days(s) {
+        return None;
+    }
     if let Some(op) = match_meal_remove(s, today) {
         return Some(op);
     }
@@ -2860,6 +3224,243 @@ mod tests {
             Classification::Fallback(r) => r,
             other => panic!("expected fallback for {msg:?}, got {other:?}"),
         }
+    }
+
+    // ---- a question is never a change ---------------------------------------
+
+    /// What a family asks about a meal, as it is typed on a phone. Each is tried bare,
+    /// with a word in front and with its mark. The website has the same table
+    /// (claw3d-bridge/test/mealDecision.test.mjs).
+    const ASKS_NOT_TELLS: &[&str] = &[
+        "do we have pizza on Friday",
+        "what do we have for dinner on Friday",
+        "what did we have for dinner on Monday",
+        "did we have pasta on Monday",
+        "should we have pasta on Friday",
+        "is Friday still pizza",
+        "are we having pizza on Friday",
+        "does Friday have a dinner",
+        "which dinner do we have on Tuesday",
+        "why do we have pizza on Friday",
+        "did we swap Friday to tacos",
+        "what did we change Friday to",
+        "should I make pasta on Friday",
+        "how about we have pizza on Friday",
+        "do you know what we have on Friday",
+        "can you tell me what we have on Friday",
+        "tell me what we have on Friday",
+        "I wonder what we have on Friday",
+        "not sure what we have for dinner on Friday",
+        "is there a plan to have pizza on Friday",
+        "can we still have pizza on Friday",
+        "may I have pizza on Friday",
+        "we have pizza on Friday",
+        "we still have pizza on Friday",
+        "don't set Friday's dinner to carbonara",
+        "don\u{2019}t swap Friday to tacos",
+        "never make Friday tacos",
+        "swap Friday to tacos if the kids agree",
+    ];
+
+    /// What changes a meal, and is applied at once.
+    const TELLS: &[(&str, &str)] = &[
+        ("swap Friday to tacos", "meal-swap"),
+        ("make Friday tacos", "meal-swap"),
+        ("change Friday's dinner to homemade pizza", "meal-swap"),
+        ("set Friday's dinner to carbonara", "meal-swap"),
+        ("can we do pasta Thursday", "meal-swap"),
+        ("could we have tacos on Friday", "meal-swap"),
+        ("can you please make friday tacos", "meal-swap"),
+        ("let's have tacos for dinner on Tuesday", "meal-swap"),
+        ("let's do pizza on Friday", "meal-swap"),
+        ("we have to change Friday to tacos", "meal-swap"),
+        ("add a dessert on Tuesday", "meal-add"),
+        ("add a side salad to Monday", "meal-add"),
+        ("drop Monday's side salad", "meal-remove"),
+        ("remove Friday's dessert", "meal-remove"),
+    ];
+
+    const WORDS_IN_FRONT: &[&str] = &["", "hey ", "so ", "ok ", "and ", "sorry ", "ok so "];
+
+    fn lane_of(msg: &str) -> String {
+        match classify(msg, today()) {
+            Classification::FastLane(op) => op.kind_label().to_string(),
+            Classification::Ask { .. } => "ask".to_string(),
+            Classification::Fallback(_) => "none".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_question_is_never_a_meal_edit() {
+        let mut tried = 0;
+        for ask in ASKS_NOT_TELLS {
+            for front in WORDS_IN_FRONT {
+                for mark in ["", "?"] {
+                    let line = format!("{front}{ask}{mark}");
+                    assert!(
+                        asks_rather_than_tells(&line),
+                        "{line:?} asks, denies or reports: it does not tell"
+                    );
+                    let lane = lane_of(&line);
+                    assert!(
+                        !lane.starts_with("meal-"),
+                        "{line:?} must not be applied as a change to a meal, got {lane}"
+                    );
+                    tried += 1;
+                }
+            }
+        }
+        assert_eq!(tried, ASKS_NOT_TELLS.len() * WORDS_IN_FRONT.len() * 2);
+    }
+
+    #[test]
+    fn what_tells_is_still_applied_at_once() {
+        for (tell, lane) in TELLS {
+            for front in ["", "hey ", "ok ", "please "] {
+                let line = format!("{front}{tell}");
+                assert!(
+                    !asks_rather_than_tells(&line),
+                    "{line:?} tells the house to change a meal"
+                );
+                assert_eq!(&lane_of(&line), lane, "{line:?}");
+            }
+        }
+    }
+
+    /// The guard is in front of the MEAL matchers only. A reminder and a shopping line
+    /// carry question words and "not" as a matter of course and have their own lanes.
+    #[test]
+    fn the_question_guard_leaves_reminders_and_shopping_alone() {
+        assert_eq!(
+            lane_of("remind me to defrost the chicken when I get home on Friday"),
+            "reminder-set"
+        );
+        assert_eq!(lane_of("add milk to the shopping list"), "shopping-add");
+        assert_eq!(
+            lane_of("we do not need milk, take it off the shopping list"),
+            lane_of("take milk off the shopping list"),
+            "a denial in a shopping line is the shopping lane's to read"
+        );
+    }
+
+    /// What names a day and a thing to change it to, and is no dinner.
+    const NOT_A_DINNER: &[&str] = &[
+        "change Friday's workout to yoga",
+        "change Friday's run to a swim",
+        "swap Friday's yoga for pilates",
+        "make Friday a rest day",
+        "change Saturday's lunch to soup",
+        "let's have tacos for lunch on Tuesday",
+        "make Sunday breakfast pancakes",
+        "move the meeting to Friday",
+        "add a snack on Tuesday",
+    ];
+
+    #[test]
+    fn only_a_dinner_is_changed_as_a_dinner() {
+        for line in NOT_A_DINNER {
+            for front in ["", "hey ", "ok ", "please "] {
+                let line = format!("{front}{line}");
+                assert!(not_about_a_dinner(&line), "{line:?} is not about a dinner");
+                let lane = lane_of(&line);
+                assert!(
+                    !lane.starts_with("meal-"),
+                    "{line:?} must not be applied as a change to a dinner, got {lane}"
+                );
+                assert!(!changes_a_meal(&line), "{line:?}");
+            }
+        }
+        // The control: what tells the house to change a dinner is about one.
+        for (tell, _) in TELLS {
+            assert!(!not_about_a_dinner(tell), "{tell:?} is about a dinner");
+            assert!(changes_a_meal(tell), "{tell:?} changes a meal");
+        }
+        // A question changes nothing, so it is nobody's change to confirm.
+        assert!(!changes_a_meal("do we have pizza on Friday"));
+        assert!(!changes_a_meal("add milk to the shopping list"));
+        assert!(!changes_a_meal("remind me to make tacos on Friday"));
+    }
+
+    /// What names two days: an exchange, a copy, a move.
+    const NAMES_TWO_DAYS: &[&str] = &[
+        "swap Friday and Saturday",
+        "swap Friday with Saturday",
+        "switch Friday and Saturday",
+        "swap Friday's dinner with Saturday's",
+        "make Friday the same as Saturday",
+        "change Friday to Saturday's dinner",
+        "swap Monday for Tuesday",
+        "can we swap fri and sat",
+        "move it from Thursday to Friday",
+        "swap tonight and tomorrow",
+        "set Friday's dinner to Sunday roast",
+    ];
+
+    #[test]
+    fn one_dinner_at_a_time() {
+        for line in NAMES_TWO_DAYS {
+            for front in ["", "hey ", "ok ", "please "] {
+                let line = format!("{front}{line}");
+                assert!(names_two_days(&line), "{line:?} names two days");
+                let lane = lane_of(&line);
+                assert!(
+                    !lane.starts_with("meal-"),
+                    "{line:?} must not be applied as a change to one dinner, got {lane}"
+                );
+                assert!(!changes_a_meal(&line), "{line:?}");
+            }
+        }
+        // The control: what tells the house to change a dinner names one day — also when
+        // it says the day twice, and when the dish has "sun" in it.
+        for (tell, _) in TELLS {
+            assert!(!names_two_days(tell), "{tell:?} names one day");
+        }
+        for tell in [
+            "make Friday sun-dried tomato pasta",
+            "make Tuesday taco tuesday",
+            "change tonight's dinner to tacos",
+            "on Fridays we do pizza, so make Friday pizza",
+        ] {
+            assert!(!names_two_days(tell), "{tell:?} names one day");
+        }
+        assert_eq!(lane_of("make Friday sun-dried tomato pasta"), "meal-swap");
+    }
+
+    /// The real write, on the plan fixture: the released rule answered "Done — we have
+    /// pizza Friday" and wrote it. Now the plan is byte for byte what it was.
+    #[test]
+    fn a_question_leaves_the_plan_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("fastlane-asks-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let plans = dir.join("plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        let plan_path = plans.join("2026-W29-family-plan.md");
+        std::fs::write(&plan_path, W29).unwrap();
+
+        for line in [
+            "hey do we have pizza on Friday?",
+            "do we have pizza on Friday",
+            "so what do we have for dinner on Friday",
+            "tell me what we have on Friday",
+            "don't swap Friday to tacos",
+        ] {
+            match run_fast_lane(&dir, line, today()) {
+                FastLaneResult::Fallback { .. } => {}
+                other => panic!("{line:?} is for a helper to answer, got {other:?}"),
+            }
+            assert_eq!(
+                std::fs::read_to_string(&plan_path).unwrap(),
+                W29,
+                "{line:?} must leave the plan as it was"
+            );
+        }
+        // The control: the same seam does write when it is told to.
+        match run_fast_lane(&dir, "swap Friday to tacos", today()) {
+            FastLaneResult::Applied { .. } => {}
+            other => panic!("expected the swap to apply, got {other:?}"),
+        }
+        assert_ne!(std::fs::read_to_string(&plan_path).unwrap(), W29);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn with_meals_heading(replacement: &str) -> String {
