@@ -3151,11 +3151,13 @@ fn telegram_physical_turn_key(message: &crate::notify::IncomingMessage) -> Strin
 /// was asked in and whether or not the words elected anybody. Where they did, the
 /// election has already asked the fast lane (`ownership::classify_domain` →
 /// `fast_lane::changes_a_meal`): it was the chef for "make Friday tacos" and the planner
-/// for "set Friday's dinner to tacos". Where they did not — "make Friday tacos" in a
-/// house of two people may be meant for the other one, so nobody is elected, or only
-/// whoever speaks for the house — the change is applied all the same, and it was the
-/// house's speaker who said "Done". Whoever was called by name, pinned by the gateway or
-/// elected for a topic still says it themselves.
+/// for "set Friday's dinner to tacos". Where they did not, the change is applied all the
+/// same, and it was the house's speaker who said "Done": "team, set Friday's dinner to
+/// tacos" calls a round of everybody and no one voice. So did "make Friday tacos" elect
+/// nobody in a house of two people, for whom it may be meant for the other one, until
+/// the website's lane had one voice answer what a group keeps out of
+/// (`telegram_group::elect_group_inbound_with_owner_map`). Whoever was called by name,
+/// pinned by the gateway or elected for a topic still says it themselves.
 /// A fast-lane hit always has *something* to answer with.
 fn fast_lane_reply_target(
     election: &Election,
@@ -3804,7 +3806,8 @@ pub fn run_web_inbound(
             } else {
                 // A genuinely fresh web-origin message is first-class GROUP inbound:
                 // run the exact listener election seam (supergroup, no reply-chain,
-                // never bot-sent). Continuations never enter this branch.
+                // never bot-sent), where what the group would leave to the family is
+                // answered by one voice. Continuations never enter this branch.
                 let mention_usernames: Vec<String> = parse_at_mention_tokens(message);
                 let human_count = human_agent_id_set(workgraph_dir).len();
                 (

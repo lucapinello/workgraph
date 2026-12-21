@@ -16,7 +16,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::notify::telegram_group::{AddressedBy, Election};
+use crate::notify::telegram_group::Election;
 
 use super::{PatternStrategy, Router, RouterStrategy, RoutingOutcome, RoutingRequest};
 
@@ -999,10 +999,10 @@ impl RouterStrategy for HybridStrategy {
         //    Until 2026-12-20 it was always the concierge here, so "can you tell me what's for
         //    dinner?" and "can you suggest a dinner for Thursday?" had one answerer where the
         //    model let the house in and another where the wording did.
-        let by_topic =
-            crate::notify::telegram_group::domain_voice(req.text, req.config, req.owner_map);
-        let house = || super::concierge_for(req).map(|bot| (bot, AddressedBy::Concierge));
-        let Some((bot, addressed_by)) = by_topic.or_else(house) else {
+        //    The website's lane asks it too, of a line the group would leave to the family.
+        let Some((bot, addressed_by)) =
+            crate::notify::telegram_group::voice_of_the_house(req.text, req.config, req.owner_map)
+        else {
             return Some(from_ladder);
         };
         Some(RoutingOutcome {
@@ -1241,6 +1241,7 @@ mod tests {
     use super::*;
     use crate::notify::ownership::OwnerMap;
     use crate::notify::telegram::TelegramBotConfig;
+    use crate::notify::telegram_group::AddressedBy;
     use std::collections::HashMap;
 
     fn cfg() -> crate::notify::telegram::TelegramConfig {

@@ -2241,6 +2241,23 @@ pub fn concierge_bot(
         .find_map(|helper| resolve_mentioned_bot(helper, config))
 }
 
+/// Who of the house answers a line that is for the house and names nobody: what a meal is, is
+/// read out by the kitchen; anything else that a helper has is answered by that helper
+/// ([`domain_voice`]); what nobody has, by whoever speaks for the house.
+///
+/// Asked in the two places where it is known that the house is meant although the wording left
+/// the line to the family, so that they cannot part: a model said so about a line in the
+/// Telegram group (`casa::router::model::HybridStrategy`), or the line was typed on the house's
+/// own website ([`elect_group_inbound_with_owner_map`]).
+pub(crate) fn voice_of_the_house(
+    text: &str,
+    config: &TelegramConfig,
+    owner_map: &crate::notify::ownership::OwnerMap,
+) -> Option<(ResolvedBot, AddressedBy)> {
+    domain_voice(text, config, owner_map)
+        .or_else(|| concierge_bot(config, owner_map).map(|bot| (bot, AddressedBy::Concierge)))
+}
+
 /// The bot that says what `helper` has to say: their own or, without one, the one that speaks for
 /// the house.
 pub fn bot_for(
@@ -2551,7 +2568,9 @@ pub fn elect_responders(
 /// message runs the EXACT same brain as the same words typed into Telegram. It
 /// pins the three invariants a web message always has — it is a `supergroup`
 /// message, it has no reply-chain (the pane threads nothing), and it is never
-/// bot-sent — and otherwise defers entirely to [`elect_responders`]. Keeping this
+/// bot-sent — and otherwise defers to [`elect_responders`], but for the one thing
+/// that is different about a website ([`elect_group_inbound_with_owner_map`]).
+/// Keeping this
 /// as a named seam (rather than inlining the literals at the call site) is what
 /// the path-parity test locks: a web ask and a phone ask can never drift into
 /// different election decisions, owners, or voices (the fennel regression, where
@@ -2574,6 +2593,22 @@ pub fn elect_group_inbound(
 }
 
 /// Web-origin election using the current project's configured owner map.
+///
+/// WRITTEN TO THE HOUSE. In a group of two or more people the house keeps out of a line that
+/// one of them may be saying to another (rule f). Nobody else is at the house's own website
+/// whom a line could be meant for, so there that silence becomes one voice:
+/// [`voice_of_the_house`], the rule that also says who answers where a model lets the house
+/// in. Nothing else of the election changes: a helper who is called, a round that is asked of
+/// everybody and a line that is plainly put to the house are elected as in the group.
+///
+/// Until 2026-12-20 the silence stood here too. In a house of two people a line that the
+/// board hands on with no helper named (`do we have pizza on Friday`, `I want tacos on
+/// Friday`, `the bins are full`) was answered by nobody: the person at the board saw their own
+/// line and nothing after it. The Telegram listener asks a model about such a line where the
+/// house has one; this lane asks none, and has no need to.
+///
+/// One voice, and not the election of a group that has one person in it: that one answers a
+/// line that opens with a greeting by a round of everybody (`hey the bins are full`).
 pub fn elect_group_inbound_with_owner_map(
     chat_id: &str,
     text: &str,
@@ -2582,7 +2617,7 @@ pub fn elect_group_inbound_with_owner_map(
     config: &TelegramConfig,
     owner_map: &crate::notify::ownership::OwnerMap,
 ) -> Election {
-    elect_responders_with_owner_map(
+    let election = elect_responders_with_owner_map(
         Some("supergroup"),
         Some(chat_id),
         text,
@@ -2592,7 +2627,19 @@ pub fn elect_group_inbound_with_owner_map(
         human_count,
         config,
         owner_map,
-    )
+    );
+    if election != Election::Silence(SilenceReason::SmallTalk) {
+        return election;
+    }
+    match voice_of_the_house(text, config, owner_map) {
+        Some((bot, addressed_by)) => Election::One {
+            bot,
+            reply_chat: chat_id.to_string(),
+            body: text.to_string(),
+            addressed_by,
+        },
+        None => election,
+    }
 }
 
 /// True if `text` begins with a Telegram bot command (`/word`). In groups these
@@ -5592,6 +5639,82 @@ domains = ["cooking"]
                 assert_eq!(*addressed_by, AddressedBy::Domain(Domain::MealPlanning));
             }
             other => panic!("expected One(nora) for the fennel ask, got {other:?}"),
+        }
+    }
+
+    /// WRITTEN TO THE HOUSE. In a house of two people a line that the board hands on with no
+    /// helper named is answered at the website: by whoever has its topic, and by whoever speaks
+    /// for the house where nobody has. The same words in their group are left to the two of
+    /// them, as they were.
+    #[test]
+    fn a_line_from_the_website_is_answered_in_a_house_of_two_people() {
+        use crate::notify::ownership::{Domain, OwnerMap};
+        let cfg = casa_config();
+        let owners = OwnerMap::casa_default();
+        let chat = "-100999";
+        let in_their_group = |text: &str| {
+            elect_responders_with_owner_map(
+                Some("supergroup"),
+                Some(chat),
+                text,
+                &[],
+                None,
+                false,
+                2,
+                &cfg,
+                &owners,
+            )
+        };
+        let at_the_website =
+            |text: &str| elect_group_inbound_with_owner_map(chat, text, &[], 2, &cfg, &owners);
+        let the_kitchen = AddressedBy::Domain(Domain::Cooking);
+        // (the line, who answers it at the website, by which rule)
+        let lines = [
+            ("do we have pizza on Friday", "bruno", the_kitchen),
+            ("why do we have pizza on Friday", "bruno", the_kitchen),
+            ("I want tacos on Friday", "bruno", the_kitchen),
+            ("Friday should be tacos", "bruno", the_kitchen),
+            ("the bins are full", "otto", AddressedBy::Concierge),
+            // A greeting before it: one voice all the same. A group that has one person in it
+            // answers these two by a round of everybody, which is not what the website does.
+            ("hey the bins are full", "otto", AddressedBy::Concierge),
+            ("hey do we have pizza on Friday", "bruno", the_kitchen),
+            ("hello", "otto", AddressedBy::Concierge),
+        ];
+        for (text, who, why) in lines {
+            assert_eq!(
+                in_their_group(text),
+                Election::Silence(SilenceReason::SmallTalk),
+                "the control: in a group of two people {text:?} may be meant for the other one",
+            );
+            match at_the_website(text) {
+                Election::One {
+                    bot,
+                    addressed_by,
+                    body,
+                    reply_chat,
+                } => {
+                    assert_eq!(bot.agent_id.as_deref(), Some(who), "{text:?}");
+                    assert_eq!(addressed_by, why, "{text:?}");
+                    assert_eq!((body.as_str(), reply_chat.as_str()), (text, chat));
+                }
+                other => panic!("{text:?} is written to the house, and got {other:?}"),
+            }
+        }
+        // Nothing else of the election is touched: what the group elects, the website elects.
+        for text in [
+            "what do you all think about pizza on Friday?", // a round that is asked of everybody
+            "Bruno, the bins are full",                     // a helper who is called
+            "can someone take the bins out?",               // plainly put to the house
+            "what's for dinner tonight?",
+        ] {
+            let elected = in_their_group(text);
+            assert_ne!(
+                elected,
+                Election::Silence(SilenceReason::SmallTalk),
+                "{text:?}"
+            );
+            assert_eq!(at_the_website(text), elected, "{text:?}");
         }
     }
 

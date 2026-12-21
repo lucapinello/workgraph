@@ -205,6 +205,26 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
         self.asks_on_the_website("any idea for dinner on Friday?")
         self.assertEqual(self.on_the_website("noodles"), ["ben"])
 
+    def test_what_is_written_on_the_website_is_written_to_the_house(self):
+        """Sam and Kim live here. In the group a line may be meant for the other one; at the website nobody else is."""
+        self.open_the_house("listen")
+        self.claude_will_say("I will see to them.")
+        # Nobody's topic: whoever speaks for the house, and she alone. A greeting before it calls nobody else:
+        # a round of everybody would be one line here too, where every helper says what Claude was told to.
+        how = self.asks_on_the_website("hey the bins are full")
+        self.assertEqual(self.on_the_website("see to them"), ["ada"])
+        self.assertIn("single voice (ada)", how)
+        self.assertNotIn("collective", how)
+        self.claude_will_say("Not on Friday.")
+        self.asks_on_the_website("do we have pizza on Friday")  # no meal in the words and no question mark
+        self.assertEqual(self.on_the_website("Not on Friday"), ["dot"])
+        # The same words in the group, later: Kim may be the one who is asked, and the house keeps out of it.
+        self.minutes_pass(11)
+        says = self.says_in_the_group
+        says("hey the bins are full")
+        says("do we have pizza on Friday")
+        says("Ada, are you there?", ADA, "Yes.")
+
 
     def test_a_dinner_is_changed_when_the_house_is_told_to_and_whoever_plans_the_meals_says_so(self):
         """On the website a dinner is changed at once. A question, a workout and two days are no dinner to change."""
@@ -236,6 +256,13 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
         # A dish and no meal in the words: it was the cook who said so, and whoever plans the meals where
         # the same change was asked for as "set Friday's dinner to tacos".
         self.assertEqual(self.on_the_website("Done"), ["ben"])
+        # Called out to everybody the words elect a round and no one helper. The change is one all the
+        # same, and whoever plans the meals says so: not whoever speaks for the house, and not each of them.
+        said_so_far = self.on_the_website("")
+        how = self.asks_on_the_website(f"team, set {day}'s dinner to pasta")
+        self.assertIn("rule=collective", how, "the control: these words call a round of everybody")
+        self.assertIn(f"| {today:%a %m-%d} | Any | pasta |", plan.read_text())
+        self.assertEqual(self.on_the_website(""), said_so_far + ["ben"])
 
 
 class ChatOnTheWebsite(HouseTest):
