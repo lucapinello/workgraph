@@ -20,7 +20,12 @@ WG's library and changes it through the `wg` program.
 cargo test --locked
 cargo build && python3 -m unittest discover e2e   # about 12 minutes; the released `wg` must be on the PATH
 ./release.sh                                      # the archive that `casa install-wg` installs
+./try-archive.sh                                  # both tests again, on the two programs out of that archive
 ```
+
+How an engine gets to the houses is written at the top of the workflow `casa-engine.yml`: it builds for
+four kinds of computer, each archive is tried on its own kind, and `may-publish.sh` says whether all
+four may be published.
 
 **A newer WG:** merge its tag into this branch, then run both tests. `casa-wg` works only with the
 `wg` it was made with and says so at the start.
