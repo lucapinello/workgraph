@@ -1631,14 +1631,21 @@ fn what_to_do(text: &str) -> &str {
     let Some(remind) = low.find("remind") else {
         return text.trim();
     };
-    // Prefer " to <body>" after the first "remind".
+    // Prefer " to <body>" after the first "remind", and keep a "not" that stands in front of it.
     if let Some(to) = low[remind..].find(" to ") {
-        let body = text[remind + to + 4..].trim();
+        let to = remind + to;
+        let not = [" not", " never"]
+            .iter()
+            .find(|not| low[..to].ends_with(**not));
+        let body = text[not.map_or(to + " to ".len(), |not| to - not.len())..].trim();
         if !body.is_empty() {
             return body;
         }
     }
-    let rest = text[remind + "remind".len()..].trim();
+    let rest = remind + "remind".len();
+    let noun = low[rest..].starts_with("er"); // "reminder: dentist"
+    let rest = if noun { rest + "er".len() } else { rest };
+    let rest = text[rest..].trim_start_matches(':').trim();
     let me = rest
         .get(..2)
         .is_some_and(|me| me.eq_ignore_ascii_case("me"));
@@ -2191,6 +2198,33 @@ mod tests {
                 (due, text, format!("Will do — {promise} \u{2713}")),
                 "{said}"
             );
+        }
+    }
+
+    #[test]
+    fn it_says_what_was_said() {
+        for (said, text) in [
+            (
+                "remind me tomorrow morning not to eat before the blood test",
+                "Not to eat before the blood test",
+            ),
+            (
+                "remind me tonight never to lend him the car",
+                "Never to lend him the car",
+            ),
+            (
+                "remind me on Friday to tell Theo not to park there",
+                "Tell Theo not to park there",
+            ),
+            ("reminder: dentist on Friday at 10am", "Dentist"),
+            (
+                "Reminder: pick up the dry cleaning tomorrow",
+                "Pick up the dry cleaning",
+            ),
+            ("remind erica about the vet tomorrow", "Erica about the vet"),
+        ] {
+            let intent = parse_reminder_intent(said, dt(2026, 7, 12, 10, 0)).expect(said);
+            assert_eq!(intent.text, text, "{said}");
         }
     }
 
