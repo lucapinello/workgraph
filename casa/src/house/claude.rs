@@ -156,13 +156,16 @@ fn ask_this(
         May::LookInto(folder) => claude
             .args(["--tools", "Read", "--strict-mcp-config", "--restricted"])
             .current_dir(folder),
-        May::DoEverything => claude.args([
-            "--tools",
-            "default",
-            "--permission-mode",
-            "bypassPermissions",
-        ]),
+        May::DoEverything => claude.args(["--tools", "default"]),
     };
+    // Without this one it takes the mode that somebody chose for their own work on this computer, and
+    // with the automatic one it also reads the rules they wrote for that. A helper takes those for its
+    // own: it "can't write to the family's group", or something "needs the owner's yes".
+    let mode = match may {
+        May::DoEverything => "bypassPermissions",
+        _ => "default",
+    };
+    claude.args(["--permission-mode", mode]);
     let (_, said, errors) = tell_within(&mut claude, prompt, limit).context("Claude")?;
     let errors = errors.trim();
     let answer: Value = match serde_json::from_str(said.trim()) {
@@ -432,13 +435,13 @@ mod tests {
         for (may, options, folder, words_only) in [
             (
                 May::OnlyAnswer,
-                "[--tools][][--strict-mcp-config]",
+                "[--tools][][--strict-mcp-config][--permission-mode][default]",
                 &here,
                 "1",
             ),
             (
                 May::LookInto(&photos),
-                "[--tools][Read][--strict-mcp-config][--restricted]",
+                "[--tools][Read][--strict-mcp-config][--restricted][--permission-mode][default]",
                 &photos,
                 "",
             ),

@@ -199,10 +199,11 @@ class HouseTest(unittest.TestCase):
             asked, how = told.read_text(), told.with_name(f"{told.name}.how").read_text()
             if asked.startswith("Read the file "):
                 continue  # whether a model can do the work of a helper
-            allowed = ["--tools '' --strict-mcp-config ", "CLAUDE_CODE_DISABLE_ATTACHMENTS=1\n"]
+            allowed = ["--tools '' --strict-mcp-config --permission-mode default "]
+            allowed += ["CLAUDE_CODE_DISABLE_ATTACHMENTS=1\n"]
             if photos := re.findall("^Attached photo: @(.*)/(.*)$", asked, re.M):
                 [folder], names = {folder for folder, _ in photos}, [name for _, name in photos]
-                allowed = ["--tools Read --strict-mcp-config --restricted "]
+                allowed = ["--tools Read --strict-mcp-config --restricted --permission-mode default "]
                 allowed += [f"folder: {folder}\n", f"in it: {' '.join(names)}\n"]
             for this in allowed:
                 self.assertIn(this, how, f"Claude was asked:\n{asked}")

@@ -75,7 +75,8 @@ class Surroundings(HouseTest):
     def test_the_website_asks_claude_the_same_way(self):
         self.claude_will_say("Why did the egg hide?")
         # It says itself what Claude may do for that.
-        nothing, env = ("--tools", "", "--strict-mcp-config"), {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
+        nothing = ("--tools", "", "--strict-mcp-config", "--permission-mode", "default")
+        env = {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
         said = self.casa("claude", "--print", "--output-format", "json", "--model", "haiku", *nothing, **env)
         self.assertEqual(json.loads(said.stdout)["result"], "Why did the egg hide?")
 
