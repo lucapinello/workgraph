@@ -95,6 +95,35 @@ impl fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The Claude program does not know an option that was to keep it to what it may do, and said this. It
+/// is not asked again without. `--tools` came with 2.0.31, `--restricted` with 2.1.248.
+#[derive(Debug)]
+pub struct TooOld(String);
+
+impl fmt::Display for TooOld {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "The Claude program on this computer is too old. Update it (`claude update`), then try \
+             again. It said: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for TooOld {}
+
+/// What Claude may do to find an answer. Words from outside can be in what it is asked (something
+/// forwarded, a photo, a calendar entry), and they must not be able to make it do more.
+#[derive(Debug, Clone, Copy)]
+pub enum May<'a> {
+    OnlyAnswer,
+    /// Look at the files in this folder, and at no others.
+    LookInto(&'a Path),
+    /// Whatever a helper may.
+    DoEverything,
+}
+
 /// The Claude program: the one that this house was given or, without one, the first on the PATH.
 pub fn program() -> PathBuf {
     let given = std::env::var_os("CASA_CLAUDE_BIN").map(PathBuf::from);
@@ -104,19 +133,47 @@ pub fn program() -> PathBuf {
 }
 
 /// Ask for one answer and wait for it. A failure that Claude itself reports is a [`Refused`].
-pub fn ask(model: &str, prompt: &str, limit: std::time::Duration) -> Result<String> {
-    let mut claude = Command::new(program());
+pub fn ask(model: &str, prompt: &str, may: May, limit: std::time::Duration) -> Result<String> {
+    ask_this(&program(), model, prompt, may, limit)
+}
+
+fn ask_this(
+    program: &Path,
+    model: &str,
+    prompt: &str,
+    may: May,
+    limit: std::time::Duration,
+) -> Result<String> {
+    let mut claude = Command::new(program);
     // It would go on for minutes, and somebody is waiting to hear what is wrong.
     claude.env("CLAUDE_CODE_MAX_RETRIES", "2");
-    claude.args(["--print", "--output-format", "json"]).args([
-        "--permission-mode",
-        "bypassPermissions",
-        "--model",
-        model,
-    ]);
+    claude.args(["--print", "--output-format", "json", "--model", model]);
+    match may {
+        // Without the last one it opens every file that the words name with an @, by itself.
+        May::OnlyAnswer => claude
+            .args(["--tools", "", "--strict-mcp-config"])
+            .env("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
+        May::LookInto(folder) => claude
+            .args(["--tools", "Read", "--strict-mcp-config", "--restricted"])
+            .current_dir(folder),
+        May::DoEverything => claude.args([
+            "--tools",
+            "default",
+            "--permission-mode",
+            "bypassPermissions",
+        ]),
+    };
     let (_, said, errors) = tell_within(&mut claude, prompt, limit).context("Claude")?;
-    let answer: Value = serde_json::from_str(said.trim())
-        .with_context(|| format!("Claude gave no answer: {}", errors.trim()))?;
+    let errors = errors.trim();
+    let answer: Value = match serde_json::from_str(said.trim()) {
+        Ok(answer) => answer,
+        Err(_) if errors.contains("unknown option") => {
+            return Err(TooOld(errors.to_string()).into());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Claude gave no answer: {errors}"));
+        }
+    };
     let said = answer["result"]
         .as_str()
         .unwrap_or_default()
@@ -132,10 +189,16 @@ pub fn ask(model: &str, prompt: &str, limit: std::time::Duration) -> Result<Stri
 
 /// [`ask`] for somebody in a chat. If it fails for a reason that only the owner can do something
 /// about, the keeper will tell them; [`sorry`] is for whoever is waiting.
-pub fn answer(wg: &Path, prompt: &str, model: &str, limit: std::time::Duration) -> Result<String> {
+pub fn answer(
+    wg: &Path,
+    prompt: &str,
+    may: May,
+    model: &str,
+    limit: std::time::Duration,
+) -> Result<String> {
     // Without the model that the family chose, nobody else is asked in its place.
     super::brain(wg)?;
-    let answer = ask(model, prompt, limit);
+    let answer = ask(model, prompt, may, limit);
     let house = House::new(wg)?;
     let noted = match &answer {
         Ok(_) => Reach::read(&house).and_then(|reach| match reach.trouble {
@@ -165,6 +228,11 @@ pub fn sorry(wg: &Path, error: &anyhow::Error) -> Option<String> {
         Ok(brain) => brain,
         Err(unusable) => return Some(format!("Sorry, I can't answer right now: {unusable}.")),
     };
+    if error.is::<TooOld>() {
+        let what = "The Claude program on the house computer is too old for it.";
+        let next = "Whoever looks after the house can update it.";
+        return Some(format!("Sorry, I can't answer that. {what} {next}"));
+    }
     let trouble = error.downcast_ref::<Refused>()?.trouble?;
     let next = match trouble {
         Trouble::Connection => "Please try me again in a few minutes.",
@@ -335,8 +403,75 @@ mod tests {
         Brain::of(&toml::from_str(&own).unwrap(), std::path::Path::new(".")).unwrap()
     }
 
+    /// Ask a program that stands in for Claude and ends with `answers`. Also returns how it was
+    /// started, each time.
+    fn asked(may: May, answers: &str) -> (Result<String>, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("claude");
+        let keep = "printf '[%s]' \"$@\"; echo \" in $(pwd -P), $CLAUDE_CODE_DISABLE_ATTACHMENTS\"";
+        let script =
+            format!("#!/bin/sh\n{{ {keep}; }} >> \"$0.how\"\ncat > /dev/null\n{answers}\n");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let limit = std::time::Duration::from_secs(60);
+        let answer = ask_this(&program, "opus", "What's for dinner?", may, limit);
+        let how = std::fs::read_to_string(folder.path().join("claude.how")).unwrap();
+        (answer, how)
+    }
+
     fn at(min: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_797_000_000, 0).unwrap() + Duration::minutes(min)
+    }
+
+    #[test]
+    fn whoever_asks_says_what_claude_may_do() {
+        let photos = tempfile::tempdir().unwrap();
+        let photos = photos.path().canonicalize().unwrap();
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        for (may, options, folder, words_only) in [
+            (
+                May::OnlyAnswer,
+                "[--tools][][--strict-mcp-config]",
+                &here,
+                "1",
+            ),
+            (
+                May::LookInto(&photos),
+                "[--tools][Read][--strict-mcp-config][--restricted]",
+                &photos,
+                "",
+            ),
+            (
+                May::DoEverything,
+                "[--tools][default][--permission-mode][bypassPermissions]",
+                &here,
+                "",
+            ),
+        ] {
+            let (answer, how) = asked(may, r#"echo '{"result": "Pasta."}'"#);
+            assert_eq!(answer.unwrap(), "Pasta.");
+            let usual = "[--print][--output-format][json][--model][opus]";
+            let folder = folder.display();
+            assert_eq!(how, format!("{usual}{options} in {folder}, {words_only}\n"));
+        }
+    }
+
+    #[test]
+    fn a_claude_program_that_is_too_old_is_not_asked_again_with_everything_allowed() {
+        // What Claude Code 2.0.30 says, and then it stops.
+        let says = r#"echo "error: unknown option '--tools'" >&2; exit 1"#;
+        let (answer, how) = asked(May::OnlyAnswer, says);
+        assert_eq!(how.lines().count(), 1, "{how}");
+        let error = answer.unwrap_err();
+        assert!(error.to_string().contains("too old"), "{error}");
+
+        let house = tempfile::tempdir().unwrap();
+        let heard = sorry(house.path(), &error.context("a photo")).unwrap();
+        assert!(heard.contains("house can update it"), "{heard}");
+
+        let (answer, _) = asked(May::OnlyAnswer, "echo 'out of memory' >&2; exit 1");
+        assert_eq!(sorry(house.path(), &answer.unwrap_err()), None);
     }
 
     #[test]
