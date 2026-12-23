@@ -208,6 +208,9 @@ const MEMORY_VERBS: &[&str] = &[
     "makes sense",
 ];
 
+/// How a helper begins an answer to something the house shall remember, as it is told to.
+pub const REMEMBERED: &str = "Noted, from now on";
+
 /// Standing-time markers — the statement is a durable rule, not a one-off.
 const STANDING_MARKERS: &[&str] = &[
     "from now on",
@@ -919,6 +922,7 @@ mod tests {
             "I'll remember that we work Monday to Friday.",
             "Noted! Always skip lunch planning on weekdays.",
             "Understood — going forward, weekends only for lunches.",
+            REMEMBERED,
         ] {
             let a = audit_promise(reply);
             assert_eq!(

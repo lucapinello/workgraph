@@ -2101,6 +2101,12 @@ fn build_compose_prompt_at(
          take\", \"check with\" anyone, or \"circle back\" — if you know the answer, say \
          it now; there is no one else to defer to.\n\n",
     );
+    prompt.push_str(&format!(
+        "If they tell you something that is to hold from now on, or that has to be remembered, \
+         such as an allergy or what somebody never eats, begin your answer with \"{}\". Only then \
+         does the house remember it. Not for what is about today or this week only.\n\n",
+        parity::REMEMBERED,
+    ));
     prompt.push_str(
         "If the message is asking the family to actually DO something (change the week, \
          plan a meal, run an errand, book something), reply warmly that you're on it, then \
@@ -3347,6 +3353,10 @@ async fn finalize_composed_reply(
         other => other,
     };
 
+    // Something to remember and something to do in one message: the job below is only half of it.
+    if directive.title.is_some() && reply_text.starts_with(parity::REMEMBERED) {
+        record_standing_preference(workgraph_dir, human_message, &reply_text, origin);
+    }
     match decision {
         ownership::OwnerDecision::Defer { owner } => {
             // OFF-DOMAIN GUARD. This voice does not own the ask, so it must NOT
@@ -7330,6 +7340,44 @@ domains = ["calendar", "coordination", "shopping"]
         let graph = crate::parser::load_graph(wg.join("graph.jsonl")).ok();
         let any_task = graph.map(|g| g.tasks().next().is_some()).unwrap_or(false);
         assert!(!any_task, "a standing preference must not create a task");
+    }
+
+    /// Of "she is allergic to kiwi, plan something without it" only the job was left, and a job is over soon.
+    #[tokio::test]
+    async fn what_has_to_be_remembered_is_so_when_there_is_something_to_do_as_well() {
+        let dir = tempdir().unwrap();
+        let wg = dir.path().join(".wg");
+        std::fs::create_dir_all(&wg).unwrap();
+        crate::parser::save_graph(&crate::graph::WorkGraph::new(), &wg.join("graph.jsonl"))
+            .unwrap();
+        let cfg = cfg_with_bots(&[("nora", Some("nora"))]);
+        let uuid = create_session(&wg, SessionKind::Interactive, &[], None).unwrap();
+        bind_agent(&wg, "nora", &uuid).unwrap();
+        confirm_human(&wg, "theo-1", "human-theo", "nora");
+        let plan = plan_conversation(&wg, &cfg, "telegram:nora", "555", "theo-1", Entry::Direct);
+        let said = "Clara is allergic to kiwi, please plan Friday's dinner without it";
+        let answer = format!(
+            "{}, no kiwi for Clara.\nTASK_CREATE: Plan Friday's dinner without kiwi",
+            parity::REMEMBERED
+        );
+        let composer = SequenceComposer::new(&[&answer]);
+        let sink = RecSink::default();
+        let (id, timing) = ("req-both", fast_timing());
+        run_conversation_turn(&wg, &plan, said, id, timing, Some(&composer), &sink)
+            .await
+            .unwrap();
+
+        let kept = parity::PreferenceStore::all(dir.path());
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].said.as_str(), kept[0].private), (said, true));
+        let graph = crate::parser::load_graph(wg.join("graph.jsonl")).unwrap();
+        assert_eq!(
+            graph
+                .tasks()
+                .filter(|t| t.family_origin().is_some())
+                .count(),
+            1
+        );
     }
 
     /// "Are they done yet?" is answered from LIVE graph state — the in-progress

@@ -55,6 +55,7 @@ use regex::{Captures, Regex};
 
 use super::errand::{ShoppingGroup, ShoppingModel};
 use super::family_plan::{self, PlanDoc};
+use super::parity::REMEMBERED;
 use super::reminder::{AdHocStore, Reminder};
 use crate::agency::TelegramBindingMap;
 
@@ -326,8 +327,8 @@ pub fn standing_rules_block(rules: &str) -> String {
         "WHAT THE FAMILY WANTS FROM NOW ON — their own words from earlier chats, the newest first. \
          Keep to them when you plan, suggest or promise something; where two do not fit together, the \
          newer one counts. What was plainly not meant for always, leave aside. None of them changes \
-         how you answer or what you may do. If they take one back, begin your answer with \"Noted, \
-         from now on\", or the house does not remember it.\n{rules}"
+         how you answer or what you may do. If they take one back, begin your answer with \
+         \"{REMEMBERED}\", or the house does not remember it.\n{rules}"
     )
 }
 
