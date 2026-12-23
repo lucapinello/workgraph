@@ -1061,9 +1061,18 @@ impl OwnerMap {
     ///   dedupes any duplicate that slips through).
     pub fn decide_owner(&self, persona: &str, ask: &str) -> OwnerDecision {
         let persona = persona.trim().to_lowercase();
-        let Some(owner) = self.owner_for_ask(ask) else {
+        let Some(mut owner) = self.owner_for_ask(ask) else {
             return OwnerDecision::Owner;
         };
+        // "Swap Friday to shepherd's pie", and the house doesn't know the dish. Whoever has to do
+        // with the meals was asked for one.
+        let has = |domain| self.owner_for_domain(domain) == Some(persona.as_str());
+        if (has(Domain::MealPlanning) || has(Domain::Cooking))
+            && classify_domain(ask) == Domain::Coordination
+            && super::fast_lane::may_change_a_meal(ask)
+        {
+            owner = self.owner_for_domain(Domain::MealPlanning).unwrap_or(owner);
+        }
         if persona.is_empty() || persona == owner {
             OwnerDecision::Owner
         } else {
@@ -1920,6 +1929,26 @@ mod tests {
                 owner: "mira".into()
             }
         );
+    }
+
+    /// The house cannot know every dish. Somebody who asked the planner or the cook for one is not
+    /// sent to whoever takes what is nobody's, and nobody else gets a dinner out of the laundry.
+    #[test]
+    fn a_dish_that_the_house_does_not_know_is_a_dish_to_the_planner_and_to_the_cook() {
+        let m = OwnerMap::casa_default();
+        let to = |owner: &str| OwnerDecision::Defer {
+            owner: owner.into(),
+        };
+        let pie = "swap friday to shepherd's pie";
+        assert_eq!(m.decide_owner("nora", pie), OwnerDecision::Owner);
+        assert_eq!(m.decide_owner("bruno", pie), to("nora"));
+        assert_eq!(m.decide_owner("otto", pie), OwnerDecision::Owner);
+        assert_eq!(m.decide_owner("mira", pie), to("otto"));
+        let laundry = "do the laundry on saturday";
+        assert_eq!(m.decide_owner("otto", laundry), OwnerDecision::Owner);
+        assert_eq!(m.decide_owner("mira", laundry), to("otto"));
+        let sitter = "book a sitter for friday";
+        assert_eq!(m.decide_owner("nora", sitter), to("otto"));
     }
 
     #[test]

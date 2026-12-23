@@ -87,6 +87,7 @@ pub fn run_shopping_language(
             Some(match r {
                 fast_lane::FallbackReason::Compound => "compound",
                 fast_lane::FallbackReason::NotASimpleEdit => "not-a-simple-edit",
+                fast_lane::FallbackReason::UnknownDish => "unknown-dish",
                 fast_lane::FallbackReason::Reminder => "reminder",
             }),
         ),

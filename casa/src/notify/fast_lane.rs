@@ -95,6 +95,9 @@ pub enum FallbackReason {
     /// Not one of the closed-set operations at all (open-ended ask, question,
     /// small talk, a plan change too broad to structure).
     NotASimpleEdit,
+    /// It would change a dinner, but the house knows no such food: "swap Friday to shepherd's
+    /// pie", and "do the laundry on Saturday" as well.
+    UnknownDish,
     /// A simple edit tangled with a second, open-ended instruction — e.g.
     /// "swap Friday to tacos and rebalance the week". The whole thing goes to the
     /// full pipeline so the compound intent is honoured, not half-applied.
@@ -237,8 +240,25 @@ pub fn classify(message: &str, today: NaiveDate) -> Classification {
     }
 
     match match_single_op(&s, today) {
-        Some(op) => Classification::FastLane(op),
+        Some(op) if is_food(&op, &s) => Classification::FastLane(op),
+        Some(_) => Classification::Fallback(FallbackReason::UnknownDish),
         None => Classification::Fallback(FallbackReason::NotASimpleEdit),
+    }
+}
+
+/// Whether the house may write that into the plan by itself. What the line calls the dinner is one,
+/// known to the house or not. In any other line, what is added has to have some food in it. A new
+/// dinner has to be nothing but food, because the one that stood there is gone then: "have squash
+/// with Tom on Thursday" names some, and is no dinner. Whatever is not sure goes to a helper.
+fn is_food(op: &FastLaneOp, s: &str) -> bool {
+    match op {
+        FastLaneOp::MealAdd { addition, .. } => {
+            said_to_be_dinner(s, 1).is_some() || super::ownership::names_a_dish(addition)
+        }
+        FastLaneOp::MealSwap { dish, .. } => {
+            said_to_be_dinner(s, 0).is_some() || super::ownership::is_only_food(dish)
+        }
+        _ => true,
     }
 }
 
@@ -751,18 +771,25 @@ pub(crate) fn names_two_days(text: &str) -> bool {
 /// a removal. The house's rule for whose a line is asks this, so that whoever plans
 /// the meals is the one who says a dinner was changed, whatever words it was asked in.
 pub(crate) fn changes_a_meal(message: &str) -> bool {
-    // The date says WHICH day "tomorrow" is, never whether the line changes a meal.
-    let Some(any_day) = NaiveDate::from_ymd_opt(2026, 1, 5) else {
-        return false;
-    };
     matches!(
-        classify(message, any_day),
+        on_any_day(message),
         Classification::FastLane(
             FastLaneOp::MealSwap { .. }
                 | FastLaneOp::MealAdd { .. }
                 | FastLaneOp::MealRemove { .. }
         )
     )
+}
+
+/// True when it does so if what it names is a dish. That can be anything: only somebody who has to
+/// do with the meals should take it for one.
+pub(crate) fn may_change_a_meal(message: &str) -> bool {
+    on_any_day(message) == Classification::Fallback(FallbackReason::UnknownDish)
+}
+
+/// The date says WHICH day "tomorrow" is, never whether the line changes a meal.
+fn on_any_day(message: &str) -> Classification {
+    classify(message, NaiveDate::default())
 }
 
 /// True when the turn mentions reminders at all.
@@ -911,10 +938,6 @@ fn match_meal_add(s: &str, today: NaiveDate) -> Option<FastLaneOp> {
     // Same ask → dish gate as the swap path: the addition must read like a dish
     // component, not the leftover of a raw request.
     let addition = ask_to_dish(&addition)?;
-    // It takes nothing away, so it is enough when some of it is food.
-    if said.is_none() && !super::ownership::names_a_dish(&addition) {
-        return None;
-    }
     Some(FastLaneOp::MealAdd { day, addition })
 }
 
@@ -987,12 +1010,6 @@ fn match_meal_swap(s: &str, today: NaiveDate) -> Option<FastLaneOp> {
     // on the result reading like a dish. A miss falls back to the full pipeline
     // rather than writing the raw sentence into the meal cell.
     let dish = ask_to_dish(&dish)?;
-    // The dinner that stood there is gone then. What the line calls the dinner is one, known to
-    // the house or not. In any other line every word has to be food: "have squash with Tom on
-    // Thursday" names some, and is no dinner. Whatever is not sure goes to a helper.
-    if said.is_none() && !super::ownership::is_only_food(&dish) {
-        return None;
-    }
     Some(FastLaneOp::MealSwap { day, dish })
 }
 
@@ -2821,7 +2838,7 @@ mod tests {
         // As Theo spelled it nobody can be sure that it is food, and a helper gets it.
         assert_eq!(
             fallback("hey can you swap monday with zuxxhini and tofu"),
-            FallbackReason::NotASimpleEdit
+            FallbackReason::UnknownDish
         );
         // A polite request husk on a swap is peeled to the dish.
         assert_eq!(
