@@ -355,8 +355,11 @@ class TheScreenWhileTelegramIsAway(HouseTest):
         if again:
             self.asks_on_the_website(text, turn=turn)
         on_the_phones = {receipt["feedId"]: receipt["status"] for receipt in self.rows("relay-receipts")}
-        rows = enumerate(self.rows("group-feed"), 1)
-        return [(row["text"], on_the_phones.get(id)) for id, row in rows if row["turnId"] == turn]
+        # A computer that has a lot to do says first that it is coming.
+        rows = [(row, on_the_phones.get(id)) for id, row in enumerate(self.rows("group-feed"), 1)]
+        coming = "On it \u2014 one sec"
+        return [(row["text"], there) for row, there in rows
+                if row["turnId"] == turn and not row["text"].startswith(coming)]
 
     def on_the_list(self):
         week = f"{datetime.date.today():%G-W%V}"
