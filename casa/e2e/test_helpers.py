@@ -1,7 +1,7 @@
 """What the helpers are told, and how they hand work on."""
 import json
 
-from house import SAM, HouseTest
+from house import BEN, SAM, HouseTest
 
 
 class Helpers(HouseTest):
@@ -31,6 +31,30 @@ class Helpers(HouseTest):
         [told] = self.told(task)
         self.assertIn("Ada looks after the coordination of this family.", told)
         self.assertIn("Thursday is always the long day.", told)
+
+    def test_what_the_family_wants_from_now_on(self):
+        """It was written down, and nobody was ever told. What Sam says to Ben alone stays between them."""
+        self.start("telegram", "listen")
+        self.claude_will_say("Noted, from now on never fish on Mondays.")
+        self.asks_on_the_website("never plan fish on Mondays")
+        self.claude_will_say("Noted, from now on never mushrooms.")
+        self.telegram.writes(SAM, BEN, "never plan mushrooms, Kim only pretends to like them")
+        self.until("Ben has noted it", lambda: self.telegram.to(SAM))
+        fish, mushrooms = 'Sam: "never plan fish on Mondays"', "Kim only pretends"
+
+        # A chat with Ben on the website is a task as well, and there he answers whoever it is with.
+        with_kim = ["casa-chat", "casa:channel=web-1:1", "casa:chat=kim__ben", "casa:requester=Kim"]
+        for helper, knows, tags in ("Ben", True, []), ("Ada", False, []), ("Ben", False, with_kim):
+            tags = [part for tag in tags for part in ("--tag", tag)]
+            task = self.add("Look at next week", "--assign", helper, *tags)
+            self.until_done(task)
+            [told] = self.told(task)
+            self.assertIn(fish, told)
+            self.assertEqual(mushrooms in told, knows, (helper, tags))
+        self.asks_on_the_website("any ideas for dinner on Monday?", who="Kitchen")
+        everybody = self.told("chat")[-1]
+        self.assertIn(fish, everybody)
+        self.assertNotIn(mushrooms, everybody)
 
     def test_they_can_say_what_they_are_doing(self):
         (self.dir / "takes").write_text("20")

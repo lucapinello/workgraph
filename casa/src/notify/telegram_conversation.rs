@@ -2182,6 +2182,18 @@ fn build_compose_prompt_at(
         prompt.push('\n');
     }
 
+    // What somebody said in a chat of their own comes up again there and nowhere else.
+    let inbox = chat::read_inbox_ref(workgraph_dir, session_ref).unwrap_or_default();
+    let alone = turn_of(&inbox, human_message).and_then(private_chat);
+    let may_know = |rule: &parity::PreferenceRecord| {
+        let here = alone.is_some() && rule.requester == writer && rule.persona == agent_id;
+        !rule.private || here
+    };
+    if let Some(rules) = parity::standing_rules(&root, may_know) {
+        prompt.push_str(&grounding::standing_rules_block(&rules));
+        prompt.push('\n');
+    }
+
     // FAMILY MEMORY (task p1-engine-memory-reader): the gateway's scoped, budgeted
     // Tier-1 block, wrapped with the "soft priors — everything above WINS"
     // instruction. It is injected LAST on purpose (docs/39 §6): the model reads the
@@ -3358,7 +3370,7 @@ async fn finalize_composed_reply(
                 created = try_create_origin_task(workgraph_dir, human_message, title, origin);
             } else if audit.kind == parity::PromiseKind::Preference {
                 // A standing rule: write it where every future weekly draft can read it.
-                record_standing_preference(workgraph_dir, &reply_text, origin);
+                record_standing_preference(workgraph_dir, human_message, &reply_text, origin);
             } else if audit.commits_action() && !answered {
                 // MISMATCH: the reply promised a one-off action but left no artifact.
                 // Retry the turn ONCE, explicitly instructing the persona to emit the
@@ -3847,9 +3859,16 @@ fn speaker_is_owner(origin: &crate::graph::TaskOrigin, owner: &str) -> bool {
 
 /// Persist a standing preference to the durable store under the project's
 /// `.casa/`, best-effort (a write failure must never block the reply).
-fn record_standing_preference(workgraph_dir: &Path, text: &str, origin: &crate::graph::TaskOrigin) {
+fn record_standing_preference(
+    workgraph_dir: &Path,
+    said: &str,
+    answer: &str,
+    origin: &crate::graph::TaskOrigin,
+) {
     let root = project_root_of(workgraph_dir);
-    match parity::PreferenceStore::record(&root, text, &origin.requester, &origin.persona) {
+    let (who, helper) = (&origin.requester, &origin.persona);
+    let private = origin.channel.is_private();
+    match parity::PreferenceStore::record_rule(&root, said, answer, who, helper, private) {
         Ok(_) => println!(
             "[{}] conversation recorded standing preference (chat {})",
             chrono::Utc::now().format("%H:%M:%S"),
@@ -8619,6 +8638,34 @@ domains = ["calendar", "coordination", "shopping"]
         let next = build_compose_prompt(&wg, &uuid, "otto", "", "what's for dinner?");
         assert!(next.to_lowercase().contains("correction"), "prompt: {next}");
         assert!(next.contains("Clara is not logged"));
+    }
+
+    /// What they want from now on is told to everybody; what one said to the helper alone comes up again
+    /// in that chat only.
+    #[tokio::test]
+    async fn what_was_said_in_private_stays_in_that_chat() {
+        let dir = tempdir().unwrap();
+        let wg = dir.path().join(".wg");
+        std::fs::create_dir_all(&wg).unwrap();
+        let uuid = create_session(&wg, SessionKind::Interactive, &[], None).unwrap();
+        for (said, private) in [("no fish on Mondays", false), ("no mushrooms", true)] {
+            let answer = "Noted, from now on.";
+            parity::PreferenceStore::record_rule(dir.path(), said, answer, "Theo", "otto", private)
+                .unwrap();
+        }
+        for (helper, writer, turn, private) in [
+            ("otto", "Theo", "tg-555-1-555", true),
+            ("nora", "Theo", "tg-555-2-555", false),
+            ("otto", "Clara", "tg-777-3-777", false),
+            ("otto", "Theo", "tg--100-4-555", false),
+            ("otto", "Theo", "web-request-5", false),
+        ] {
+            let asks = format!("any ideas for dinner? {turn}");
+            chat::append_inbox_ref(&wg, &uuid, &asks, turn).unwrap();
+            let prompt = build_compose_prompt(&wg, &uuid, helper, writer, &asks);
+            assert!(prompt.contains("- Theo: \"no fish on Mondays\""), "{turn}");
+            assert_eq!(prompt.contains("no mushrooms"), private, "{turn}");
+        }
     }
 
     /// The same question has the same answer. A check used to send "I already told you… I'm not going
