@@ -3665,6 +3665,16 @@ fn everybody_speaks(
     config
 }
 
+/// Does this, and does not wait for what it leaves behind: without internet the lookup of Telegram's
+/// address goes on for half a minute when nobody wants it any more, and the website hands over the next
+/// line only when this program has ended.
+fn run_async<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
+    let done = rt.block_on(work);
+    rt.shutdown_background();
+    done
+}
+
 pub fn run_web_inbound(
     workgraph_dir: &Path,
     sender: &str,
@@ -3988,8 +3998,7 @@ pub fn run_web_inbound(
         ReplyScope::Group,
         GuardPolicy::AlreadyGuarded,
     );
-    let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
-    match rt.block_on(run_web_fast_lane_occurrence(
+    match run_async(run_web_fast_lane_occurrence(
         workgraph_dir,
         &project_root(workgraph_dir),
         message,
@@ -4048,8 +4057,7 @@ pub fn run_web_inbound(
         }
     }
 
-    let rt = tokio::runtime::Runtime::new().context("Failed to create async runtime")?;
-    let outcome_label: String = rt.block_on(async {
+    let outcome_label: String = run_async(async {
         match &election {
             Election::Silence(reason) => {
                 // Small talk / no voice — the bots deliberately stay quiet, exactly
@@ -9353,6 +9361,20 @@ domains = ["coordination"]
             .unwrap();
         let answer = [["final", text, "Send Delivered"]];
         assert_eq!(on_the_website(&feed, root), answer);
+    }
+
+    #[test]
+    fn a_line_from_the_website_does_not_wait_for_what_it_leaves_behind() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        run_async(async {
+            drop(tokio::task::spawn_blocking(|| {
+                std::thread::sleep(Duration::from_secs(10))
+            }));
+            Ok(())
+        })
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     /// ITEM 7 — during a SEALED run an engine reply that carries no canonical
