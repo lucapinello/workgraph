@@ -664,7 +664,10 @@ pub(crate) fn asks_rather_than_tells(text: &str) -> bool {
         {
             return true;
         }
-        if (*word == "can" || *word == "could") && next == "we" && at(i + 2) == "still" {
+        if (*word == "can" || *word == "could")
+            && (next == "we" || next == "i")
+            && at(i + 2) == "still"
+        {
             return true;
         }
         if CHANGING_VERBS.contains(word) && !(*word == "have" && next == "to") {

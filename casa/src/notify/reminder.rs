@@ -522,8 +522,8 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
     //       risotto" asks the family memory; it is answered, never filed;
     //   (b) a day already elapsed — "remind me last Monday …" cannot be honoured
     //       by scheduling anything, so the composer asks instead;
-    //   (c) a cancellation — "cancel the reminder about the dentist" must never
-    //       create a second reminder (see [`parse_reminder_cancel`]);
+    //   (c) a word about cancelling one — neither "cancel the reminder about the dentist"
+    //       nor "don't cancel it" must ever create a second reminder;
     //   (d) a NEGATED request — "do not remind me to call the dentist next
     //       Monday" is the opposite of an ask, and filing it is the loudest
     //       possible way to get it wrong.
@@ -531,7 +531,7 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
         || names_past_day(&low)
         || negates_creation(&low)
         || again_and_again(&low)
-        || parse_reminder_cancel(text, now.date()).is_some()
+        || about_cancelling(&low).is_some()
     {
         return None;
     }
@@ -985,6 +985,17 @@ impl CancelRequest {
     }
 }
 
+/// The word in `low` that is about cancelling a reminder, and where it stands.
+fn about_cancelling(low: &str) -> Option<(usize, &'static str)> {
+    // "Remind me tomorrow to cancel the gym": that is what they want to be reminded of.
+    let to_do = |i: usize| low[..i].contains("remind ") && low[..i].ends_with(" to ");
+    CANCEL_VERBS
+        .iter()
+        .filter_map(|v| low.find(v).map(|i| (i, *v)))
+        .filter(|(i, _)| !to_do(*i))
+        .min_by_key(|(i, _)| *i)
+}
+
 /// Detect "cancel the reminder about the dentist" / "stop reminding me about
 /// the bins" / "delete my Friday reminder".
 ///
@@ -996,13 +1007,13 @@ pub fn parse_reminder_cancel(text: &str, today: NaiveDate) -> Option<CancelReque
     if !low.contains("remind") {
         return None;
     }
-    // "Remind me tomorrow to cancel the gym": that is what they want to be reminded of.
-    let to_do = |i: usize| low[..i].contains("remind ") && low[..i].ends_with(" to ");
-    let (idx, verb) = CANCEL_VERBS
-        .iter()
-        .filter_map(|v| low.find(v).map(|i| (i, *v)))
-        .filter(|(i, _)| !to_do(*i))
-        .min_by_key(|(i, _)| *i)?;
+    let (idx, verb) = about_cancelling(&low)?;
+    // "Don't cancel it", "why did you cancel it?": what stands before the verb says that this is no
+    // order.
+    let before = low[..idx].rsplit([',', '.', ';', '!', '?']).next();
+    if before.is_some_and(super::fast_lane::asks_rather_than_tells) {
+        return None;
+    }
     let tail = &low[idx + verb.len()..];
     let (date, _, kind) = resolve_day(tail, today);
     let day = (kind != DayKind::None).then(|| date.weekday());
@@ -1751,8 +1762,9 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// There are two "at 7" a day. With "tonight" it is the later one, and also when the earlier one is over.
-/// The answer says which it is, so that a wrong guess can be put right.
+/// There are two "at 7" a day. With "tonight" it is the later one, and also when the earlier one is over
+/// or would wake people: "tomorrow at 5". Late in the evening "at 1" is before they go to bed. The answer
+/// says which it is, so that a wrong guess can be put right.
 fn which_half_of_the_day(
     time: NaiveTime,
     label: String,
@@ -1766,10 +1778,15 @@ fn which_half_of_the_day(
     }
     let late = ["afternoon", "evening", "tonight", "night"];
     let late = late.iter().any(|part| contains_word(low, part));
-    let (later, over) = (time + Duration::hours(12), date.and_time(time) <= now);
-    let later = later.hour() >= 12 && (late || (over && date.and_time(later) > now));
-    let time = if later {
-        time + Duration::hours(12)
+    let later = time + Duration::hours(12);
+    let over = |time| date.and_time(time) <= now;
+    let both_over = over(time) && over(later);
+    let next = (date + Duration::days(both_over.into())).and_time(time);
+    let still_up = date == now.date() && next - now < Duration::hours(6);
+    let asleep = time.hour() < 6 && !still_up && !contains_word(low, "morning");
+    let is_later = late || asleep || (over(time) && !both_over);
+    let time = if is_later && later.hour() >= 12 {
+        later
     } else {
         time
     };
@@ -2201,6 +2218,18 @@ mod tests {
                 "tomorrow at 7am",
             ),
             (
+                "remind me tomorrow at 5 to call mum",
+                dt(2026, 12, 17, 17, 0),
+                "Call mum",
+                "tomorrow at 5pm",
+            ),
+            (
+                "remind me tomorrow morning at 5 to leave",
+                dt(2026, 12, 17, 5, 0),
+                "Leave",
+                "tomorrow at 5am",
+            ),
+            (
                 "remind me at 07:30 to leave",
                 dt(2026, 12, 17, 7, 30),
                 "Leave",
@@ -2238,6 +2267,26 @@ mod tests {
                 (due, text, format!("Will do — {promise} \u{2713}")),
                 "{said}"
             );
+        }
+    }
+
+    #[test]
+    fn nobody_is_woken_by_a_guess() {
+        for (hour, minute, said, day, at) in [
+            (18, 0, "remind me at 5 to call mum", 17, 17),
+            (23, 30, "remind me at 1 to stop the dryer", 17, 1),
+            (2, 0, "remind me at 5 to stop the dryer", 16, 5),
+            (11, 0, "remind me at 5 to call mum", 16, 17),
+            (23, 30, "remind me tomorrow at 1 to call mum", 17, 13),
+            (18, 0, "remind me at 7 to call mum", 16, 19),
+            (20, 0, "remind me at 7 to leave", 17, 7),
+            (14, 0, "remind me at 2 to call the bank", 17, 14),
+        ] {
+            let now = dt(2026, 12, 16, hour, minute);
+            let intent = parse_reminder_intent(said, now).expect(said);
+            assert_eq!(intent.due, dt(2026, 12, day, at, 0), "{said:?} at {now}");
+            let half = if at < 12 { "am" } else { "pm" };
+            assert!(intent.confirmation.contains(half), "{intent:?}");
         }
     }
 
@@ -2724,6 +2773,28 @@ mod tests {
         assert!(parse_reminder_cancel("cancel my reminders", now.date()).is_none());
         // Not about reminders at all.
         assert!(parse_reminder_cancel("cancel Thursday's dinner", now.date()).is_none());
+    }
+
+    #[test]
+    fn who_says_not_to_cancel_it_or_asks_about_that_keeps_it() {
+        let now = dt(2026, 7, 30, 17, 30);
+        for msg in [
+            "don't cancel the reminder about the dentist tomorrow",
+            "please don't delete my Friday reminder",
+            "you didn't cancel the reminder about the dentist tomorrow",
+            "why did you cancel tomorrow's reminder about the bins?",
+            "can I still cancel tomorrow's reminder about the bins?",
+        ] {
+            assert_eq!(parse_reminder_cancel(msg, now.date()), None, "{msg:?}");
+            assert_eq!(parse_reminder_intent(msg, now), None, "{msg:?}");
+        }
+        for msg in [
+            "could you please cancel the reminder about the dentist",
+            "I don't need it any more, cancel the reminder about the dentist",
+        ] {
+            let wish = parse_reminder_cancel(msg, now.date()).expect(msg);
+            assert_eq!(wish.target, "dentist", "{msg:?}");
+        }
     }
 
     #[test]
