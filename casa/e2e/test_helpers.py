@@ -37,6 +37,8 @@ class Helpers(HouseTest):
         self.start("telegram", "listen")
         self.claude_will_say("Noted, from now on never fish on Mondays.")
         self.asks_on_the_website("never plan fish on Mondays")
+        self.claude_will_say("Noted, from now on never salmon on Tuesdays.")
+        self.asks_on_the_website("Ada, never plan salmon on Tuesdays")  # what is eaten is Ben's matter
         self.claude_will_say("Noted, from now on never mushrooms.")
         self.telegram.writes(SAM, BEN, "never plan mushrooms, Kim only pretends to like them")
         self.until("Ben has noted it", lambda: self.telegram.to(SAM))
@@ -50,6 +52,7 @@ class Helpers(HouseTest):
             self.until_done(task)
             [told] = self.told(task)
             self.assertIn(fish, told)
+            self.assertIn('never plan salmon on Tuesdays"', told, "she said that it was noted")
             self.assertEqual(mushrooms in told, knows, (helper, tags))
         self.asks_on_the_website("any ideas for dinner on Monday?", who="Kitchen")
         everybody = self.told("chat")[-1]

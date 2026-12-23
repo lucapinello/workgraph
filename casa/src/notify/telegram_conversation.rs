@@ -3383,6 +3383,9 @@ async fn finalize_composed_reply(
                     reply_text.push_str("\n\n");
                     reply_text.push_str(&line);
                 }
+            } else if audit.kind == parity::PromiseKind::Preference {
+                // No matter whom they told it, all of the helpers go by it.
+                record_standing_preference(workgraph_dir, human_message, &reply_text, origin);
             }
         }
         ownership::OwnerDecision::Owner => {
