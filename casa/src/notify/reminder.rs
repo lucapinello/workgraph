@@ -543,6 +543,9 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
         return None;
     }
 
+    // "Remind me on Friday": of what?
+    let of_something = |intent: &AdHocIntent| !intent.text.is_empty();
+
     // "In 3 days" says when, and is no part of what to do. Behind the "to" it may be just that, if the time
     // was said already: "remind me on Friday at 5 to put the roast in an hour early".
     let to = low.find("remind").unwrap_or(0);
@@ -563,7 +566,8 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
                     due: now.with_nanosecond(0)? + after,
                     text: capitalize(what_to_do(&text)),
                     confirmation: format!("Will do — {} \u{2713}", &low[said]),
-                });
+                })
+                .filter(of_something);
             }
             (Some(now.date() + after), text)
         }
@@ -628,6 +632,7 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
         text: body,
         confirmation,
     })
+    .filter(of_something)
 }
 
 /// How many minutes from now, and where it says so: "in 20 minutes", "in half an hour", "in two weeks".
@@ -1706,10 +1711,12 @@ fn is_timeword(w: &str) -> bool {
 /// Remove trailing/leading day+time words so the body reads cleanly.
 fn strip_trailing_time(body: &str) -> String {
     let mut words: Vec<&str> = body.split_whitespace().collect();
-    let is_timeword = |w: &str| {
-        let w = w
-            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-            .to_ascii_lowercase();
+    let bare = |w: &str| {
+        w.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_ascii_lowercase()
+    };
+    let says_when = |w: &str| {
+        let w = bare(w);
         is_timeword(&w)
             // The pieces of a spelled-out date, so "call the dentist on Monday,
             // August 3, 2026 at 9:00 a.m." files as "Call the dentist".
@@ -1717,11 +1724,19 @@ fn strip_trailing_time(body: &str) -> String {
             || year_number(&w).is_some()
             || day_number(&w).is_some()
     };
+    // "A reminder for Friday: call Theo", but not "for 3 eggs".
+    let for_a_time = |words: &[&str]| match words {
+        [first, next, ..] if first.eq_ignore_ascii_case("for") => {
+            let next = bare(next);
+            is_timeword(&next) || month_number(&next).is_some()
+        }
+        _ => false,
+    };
     // Trim from both ends only (keep interior words intact).
-    while words.first().is_some_and(|w| is_timeword(w)) {
+    while words.first().is_some_and(|w| says_when(w)) || for_a_time(&words) {
         words.remove(0);
     }
-    while words.last().is_some_and(|w| is_timeword(w)) {
+    while words.last().is_some_and(|w| says_when(w)) {
         words.pop();
     }
     words.join(" ")
@@ -2247,9 +2262,27 @@ mod tests {
                 "Pick up the dry cleaning",
             ),
             ("remind erica about the vet tomorrow", "Erica about the vet"),
+            ("set a reminder for Friday: call Theo", "Call Theo"),
+            (
+                "remind me tomorrow to ask what it is for",
+                "Ask what it is for",
+            ),
         ] {
             let intent = parse_reminder_intent(said, dt(2026, 7, 12, 10, 0)).expect(said);
             assert_eq!(intent.text, text, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_reminder_of_nothing_is_not_set() {
+        for said in [
+            "remind me on Friday",
+            "remind me in 20 minutes",
+            "set a reminder for tomorrow",
+            "can you set me a reminder for 5pm?",
+        ] {
+            let intent = parse_reminder_intent(said, dt(2026, 7, 12, 10, 0));
+            assert_eq!(intent, None, "{said}: a helper asks of what");
         }
     }
 
