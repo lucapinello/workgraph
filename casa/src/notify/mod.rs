@@ -148,6 +148,9 @@ pub struct IncomingMessage {
     /// for Telegram. `None` when unknown. Group/supergroup inbound is subject
     /// to privacy-mode filtering (only @mentions, replies and commands route).
     pub chat_type: Option<String>,
+    /// The number this group has from now on. Telegram gives it one when it turns a group into a
+    /// supergroup, and says so in a message without words; `chat_id` is the number it had.
+    pub moved_to: Option<String>,
     /// Bot @usernames mentioned in this message via the transport's native
     /// mention entities (Telegram `entities` of type `mention`), lower-cased
     /// and stripped of the leading `@`. Empty when there are none. Used to

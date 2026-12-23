@@ -1255,6 +1255,7 @@ pub fn decode_update(update: &serde_json::Value, channel_tag: &str) -> Option<In
             message_id: None,
             chat_id,
             chat_type,
+            moved_to: None,
             mention_usernames: Vec::new(),
             reply_to_bot: None,
             // A button press is an action, not a slash command.
@@ -1329,6 +1330,7 @@ pub fn decode_update(update: &serde_json::Value, channel_tag: &str) -> Option<In
                 .and_then(|c| c.get("type"))
                 .and_then(|t| t.as_str())
                 .map(|s| s.to_string()),
+            moved_to: None,
             mention_usernames: Vec::new(),
             reply_to_bot: None,
             has_bot_command: false,
@@ -1417,6 +1419,12 @@ pub fn decode_update(update: &serde_json::Value, channel_tag: &str) -> Option<In
             .and_then(|c| c.get("type"))
             .and_then(|t| t.as_str())
             .map(|s| s.to_string());
+        // Both groups tell: the old one where it went, and the new one where it came from.
+        let number = |key| Some(message.get(key)?.as_i64()?.to_string());
+        let (chat_id, moved_to) = match number("migrate_from_chat_id") {
+            Some(old) => (Some(old), chat_id),
+            None => (chat_id, number("migrate_to_chat_id")),
+        };
         // A photo carries its words + entities under `caption`/`caption_entities`
         // instead of `text`/`entities`; fall back to those so a captioned photo's
         // @mention and leading-command signals parse identically to text.
@@ -1445,6 +1453,7 @@ pub fn decode_update(update: &serde_json::Value, channel_tag: &str) -> Option<In
             message_id,
             chat_id,
             chat_type,
+            moved_to,
             mention_usernames,
             reply_to_bot,
             has_bot_command,

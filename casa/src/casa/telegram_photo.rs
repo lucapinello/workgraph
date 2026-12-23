@@ -760,6 +760,7 @@ mod tests {
             message_id: Some("1".to_string()),
             chat_id: Some("-100".to_string()),
             chat_type: Some(chat_type.to_string()),
+            moved_to: None,
             mention_usernames: Vec::new(),
             reply_to_bot: None,
             has_bot_command,

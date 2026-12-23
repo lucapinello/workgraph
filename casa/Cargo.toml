@@ -36,6 +36,7 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "io-util", "net"] }
 toml = "0.8"
+toml_edit = "0.22"
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 
 [target.'cfg(unix)'.dependencies]

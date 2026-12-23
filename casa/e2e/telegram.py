@@ -78,6 +78,11 @@ class Telegram:
             said["entities"] = [{"type": "bot_command", "offset": 0, "length": length}]
         self._deliver(bot, message=said)
 
+    def moves(self, group, to, bot, whom):
+        """Telegram turns this group into a supergroup, which has a number of its own."""
+        said = {"message_id": self._next(), "migrate_to_chat_id": int(to), **self._from(whom)}
+        self._deliver(bot, message={**said, "chat": {"id": int(group), "type": "group"}})
+
     def sends(self, person, bot, **what):
         """Somebody sends a picture (photo=b"...") or a voice message (voice=b"...")."""
         [(kind, data)] = what.items()
@@ -141,6 +146,8 @@ class Telegram:
             return {"message_id": number}
         if method == "getFile":
             return {"file_path": asked["file_id"]}
+        if method == "getChat":
+            return {"id": int(asked["chat_id"]), "type": "group", "title": "Larks and friends"}
         if method == "getMe":
             return {"id": int(bot), "is_bot": True, "username": f"bot{bot}"}
         return True

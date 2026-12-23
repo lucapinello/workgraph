@@ -5,6 +5,7 @@
 //! so it can never become a merge conflict. See docs/UPSTREAM-DIVERGENCE.md.
 pub mod command_gate;
 pub mod digest;
+pub mod door;
 pub mod dryruns;
 pub mod elect;
 pub mod feed_write;

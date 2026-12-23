@@ -12,6 +12,8 @@ class Website:
         self.hears = ""  # what it makes of a voice message
         self.refuses = False  # whatever one wants of it
         self.notes = []  # what the helpers said in somebody's chat with one of them
+        self.invites = {}  # whom it gave a link to join by
+        self.came_by_a_link = []  # with which one, and the number Telegram has for them
         self._changes = 0
         (root / ".casa").mkdir(exist_ok=True)
         (root / ".casa/auth-confirm.secret").write_text("only this house knows")
@@ -50,6 +52,11 @@ class Website:
                 return 503, {"ok": False}
             self.notes.append(json.loads(body))
             return 200, {"ok": True}
+        if path in ("/auth/confirm", "/invite/redeem"):
+            link = json.loads(body)
+            self.came_by_a_link.append((link["nonce"], link["telegram_id"]))
+            name = path == "/invite/redeem" and self.invites.pop(link["nonce"], None)
+            return 200, {"ok": bool(name), "name": name or "", "reason": "expired"}
         if path != "/shopping.json":
             change = json.loads(body)
             if self.refuses or change["weekToken"] != self._changes:

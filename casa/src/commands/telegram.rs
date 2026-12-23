@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use crate::casa::door::Door;
 use crate::casa::reply_delivery::{FamilyReplyDelivery, GuardPolicy, MirrorOutcome, ReplyScope};
 use crate::casa::telegram_photo::handle_photo_shopping_turn;
 use crate::house::{again, people, website};
@@ -378,6 +379,95 @@ async fn found_household(
     }
 }
 
+/// What somebody hears who opened a bot through a link of the house: to sign in, to join, or, in a
+/// house without people, to make it theirs. `None`: they came with something else.
+///
+/// It takes their real number (`sender_id`), which nobody can make up. NEVER log what comes with the
+/// link: it is a single-use secret. See docs/16-web-identity.md §The listener side.
+async fn came_by_a_link(
+    client: &reqwest::Client,
+    founding: &mut std::collections::HashMap<String, PendingFounding>,
+    msg: &crate::notify::IncomingMessage,
+) -> Option<String> {
+    let in_private = matches!(msg.chat_type.as_deref(), Some("private") | None);
+    if !in_private || msg.action_id.is_some() {
+        return None;
+    }
+    let at = chrono::Utc::now().format("%H:%M:%S");
+    let number = msg.sender_id.as_deref();
+
+    if let Some(nonce) = parse_login_nonce(&msg.body).filter(|_| msg.has_bot_command) {
+        let Some(number) = number else {
+            return Some(WebLoginOutcome::LinkExpired.reply());
+        };
+        let outcome = confirm_web_login_outcome(client, nonce, number).await;
+        if outcome != WebLoginOutcome::EmptyRoster {
+            println!(
+                "[{at}] web sign-in confirm from {} -> {outcome:?}",
+                msg.sender
+            );
+            return Some(outcome.reply());
+        }
+        // FOUNDING WINDOW: a fresh deployment. Ask the owner to confirm, then hold the login nonce and
+        // their profile name until they reply YES/NO. A stray scan never silently founds a household.
+        let name = founding_display_name(&msg.sender);
+        let question = format!(
+            "You're setting up this home, {name} — are you the owner? \
+             Reply YES to make this your household, or NO to cancel."
+        );
+        let created = chrono::Utc::now().timestamp();
+        let nonce = nonce.to_string();
+        founding.insert(
+            number.into(),
+            PendingFounding {
+                nonce,
+                name,
+                created,
+            },
+        );
+        println!(
+            "[{at}] empty-roster founding offered to {} (awaiting YES/NO)",
+            msg.sender
+        );
+        return Some(question);
+    }
+
+    if let Some(nonce) = parse_join_nonce(&msg.body).filter(|_| msg.has_bot_command) {
+        let reply = match number {
+            Some(number) => redeem_invite(client, nonce, number).await,
+            None => "That invite link needs your Telegram profile — open it from your own chat with the bot.".into(),
+        };
+        let how = if reply.starts_with("Welcome") {
+            "joined"
+        } else {
+            "rejected"
+        };
+        println!("[{at}] invite redeem from {} -> {how}", msg.sender);
+        return Some(reply);
+    }
+
+    let pending = founding.get(number?).cloned()?;
+    let is_late = chrono::Utc::now().timestamp() - pending.created > FOUNDING_TTL_SECS;
+    let says_yes = worksgood::agency::human_binding::is_affirmative(&msg.body);
+    if !is_late && !says_yes && !is_negative(&msg.body) {
+        return Some("Just reply YES to set up this home as yours, or NO to cancel.".into());
+    }
+    founding.remove(number?);
+    if is_late {
+        return None;
+    }
+    if !says_yes {
+        println!("[{at}] founding declined by {}", msg.sender);
+        let reply = "No problem — nothing was set up. Tap the tablet again whenever you're ready.";
+        return Some(reply.into());
+    }
+    println!(
+        "[{at}] FOUNDED household — first member {} ({})",
+        pending.name, msg.sender
+    );
+    Some(found_household(client, &pending.nonce, number?, &pending.name).await)
+}
+
 /// Run the Telegram listener.
 ///
 /// Starts a long-running process that polls for incoming messages via the
@@ -597,6 +687,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
         // nonce (FOUNDING_TTL_SECS) so a late YES never founds a household.
         let mut pending_founding: std::collections::HashMap<String, PendingFounding> =
             std::collections::HashMap::new();
+        let mut door = Door::new(&workgraph_dir, &route_config, chat_id);
 
         // What came in while the photos of an album were being gathered.
         let mut later: VecDeque<crate::notify::IncomingMessage> = VecDeque::new();
@@ -610,6 +701,18 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 None => rx.recv().await,
             };
             let Some(mut msg) = next else { break };
+
+            if let (Some(from), Some(to)) = (&msg.chat_id, &msg.moved_to) {
+                let at = chrono::Utc::now().format("%H:%M:%S");
+                match door.follows(from, to) {
+                    Some(Ok(())) => println!("[{at}] the family's group has a new number"),
+                    Some(Err(e)) => {
+                        eprintln!("[{at}] could not keep the group's new number: {e:#}")
+                    }
+                    None => {}
+                }
+                continue;
+            }
 
             // Fix #0 — the bot-loop guard, FIRST (before dedupe, feed mirror,
             // commands, and election). The family bots run as group admins, so
@@ -644,6 +747,52 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 continue;
             }
 
+            if door.leads_elsewhere(&msg) {
+                door.asks_about(&msg);
+                continue;
+            }
+
+            if let Some(number) = &msg.sender_id {
+                if let Err(e) = people::learn_number(&workgraph_dir, number, &msg.sender) {
+                    let at = chrono::Utc::now().format("%H:%M:%S");
+                    eprintln!("[{at}] could not note who wrote: {e:#}");
+                }
+            }
+
+            // Reply target: the chat the message came from (in a group, the
+            // group itself — never the bot's default DM). Falls back to the
+            // configured chat when the transport didn't surface a chat id.
+            let reply_target = msg
+                .chat_id
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| effective_chat_id.clone());
+            let reply_scope = ReplyScope::from_chat_type(msg.chat_type.as_deref());
+            // In the group the coordinator speaks for the house. In a private chat only the bot
+            // that person wrote to can answer them.
+            let channel = channels
+                .iter()
+                .find(|c| {
+                    msg.chat_type.as_deref() == Some("private") && c.channel_type() == msg.channel
+                })
+                .unwrap_or(channel);
+
+            // Nobody gets past this whom the house doesn't know. They sign in, join or set the house
+            // up; with anything else they read one line.
+            let from_a_link = came_by_a_link(&auth_client, &mut pending_founding, &msg).await;
+            if from_a_link.is_some() || !door.lets_in(&msg) {
+                if let Some(answer) = from_a_link.or_else(|| door.turns_away(&msg)) {
+                    let said = family_delivery
+                        .send(reply_scope, channel.bot_id(), &reply_target, &answer)
+                        .await;
+                    if let Err(e) = said {
+                        let at = chrono::Utc::now().format("%H:%M:%S");
+                        eprintln!("[{at}] could not answer at the door: {e}");
+                    }
+                }
+                continue;
+            }
+
             // Every photo of an album is a message of its own, and they come right after each other.
             let mut album = vec![];
             if let Some(id) = msg.media_group_id.clone() {
@@ -659,13 +808,6 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 let words = |m: &crate::notify::IncomingMessage| !m.body.trim().is_empty();
                 if !words(&msg) && let Some(at) = album.iter().position(words) {
                     std::mem::swap(&mut msg, &mut album[at]);
-                }
-            }
-
-            if let Some(number) = &msg.sender_id {
-                if let Err(e) = people::learn_number(&workgraph_dir, number, &msg.sender) {
-                    let at = chrono::Utc::now().format("%H:%M:%S");
-                    eprintln!("[{at}] could not note who wrote: {e:#}");
                 }
             }
 
@@ -763,22 +905,6 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 }
             }
 
-            // Reply target: the chat the message came from (in a group, the
-            // group itself — never the bot's default DM). Falls back to the
-            // configured chat when the transport didn't surface a chat id.
-            let reply_target = msg
-                .chat_id
-                .clone()
-                .filter(|c| !c.is_empty())
-                .unwrap_or_else(|| effective_chat_id.clone());
-            let reply_scope = ReplyScope::from_chat_type(msg.chat_type.as_deref());
-            // In the group the coordinator speaks for the house. In a private chat only the bot
-            // that person wrote to can answer them.
-            let channel = channels
-                .iter()
-                .find(|c| msg.chat_type.as_deref() == Some("private") && c.channel_type() == msg.channel)
-                .unwrap_or(channel);
-
             // Fix #1 — startup stale-backlog policy. A text message sent well
             // before the listener came up is queued backlog, not a live turn: we
             // do NOT answer it (the household has moved on), and we post ONE
@@ -829,7 +955,9 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 );
 
                 // Action IDs follow the pattern "action:task_id" (e.g. "approve:my-task")
-                let response = handle_action(&workgraph_dir, action_id, &msg.sender);
+                let response = door
+                    .decides(&msg)
+                    .unwrap_or_else(|| handle_action(&workgraph_dir, action_id, &msg.sender));
 
                 if let Err(e) = family_delivery
                     .send(
@@ -1021,177 +1149,6 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
             // entity and is conversation — it flows to the election below and is
             // never parsed as a command. See `fix-command-leaks`.
             let gate = crate::casa::command_gate::command_gate(&msg);
-
-            // Web-identity sign-in: a 1:1 `/start login_<nonce>` deep link. The
-            // household member scans the kitchen-tablet QR, which opens the bot
-            // with `?start=login_<nonce>`; Telegram delivers `/start login_<nonce>`
-            // as a genuine slash command (bot_command entity at offset 0, so
-            // `gate.family` is set). We take the sender's REAL numeric telegram id
-            // (`sender_id`, never a forwarded/spoofable field) and POST it with the
-            // nonce to the loopback gateway, which resolves it against the binding
-            // roster and binds the browser session. One-directional, token-free.
-            // NEVER log the nonce — it is a single-use secret. Only fires in a
-            // private chat; a group `/start` is not a sign-in. See
-            // docs/16-web-identity.md §The listener side.
-            let is_private = matches!(msg.chat_type.as_deref(), Some("private") | None);
-            if gate.operator && is_private {
-                if let Some(nonce) = parse_login_nonce(&msg.body) {
-                    match msg.sender_id.as_deref() {
-                        Some(telegram_id) => {
-                            let outcome =
-                                confirm_web_login_outcome(&auth_client, nonce, telegram_id).await;
-                            if outcome == WebLoginOutcome::EmptyRoster {
-                                // FOUNDING WINDOW (item 1): a fresh deployment — do
-                                // NOT reject the very first scan. Ask the owner to
-                                // confirm, then hold the login nonce + their profile
-                                // name until they reply YES/NO. A stray scan never
-                                // silently founds a household.
-                                let name = founding_display_name(&msg.sender);
-                                pending_founding.insert(
-                                    telegram_id.to_string(),
-                                    PendingFounding {
-                                        nonce: nonce.to_string(),
-                                        name: name.clone(),
-                                        created: chrono::Utc::now().timestamp(),
-                                    },
-                                );
-                                println!(
-                                    "[{}] empty-roster founding offered to {} (awaiting YES/NO)",
-                                    chrono::Utc::now().format("%H:%M:%S"),
-                                    msg.sender,
-                                );
-                                let q = format!(
-                                    "You're setting up this home, {name} — are you the owner? \
-                                     Reply YES to make this your household, or NO to cancel."
-                                );
-                                if let Err(e) = family_delivery
-                                    .send(reply_scope, channel.bot_id(), &reply_target, &q)
-                                    .await
-                                {
-                                    eprintln!("Failed to send founding prompt: {e}");
-                                }
-                            } else {
-                                let reply = outcome.reply();
-                                // Redacted breadcrumb — the outcome, never the nonce.
-                                println!(
-                                    "[{}] web sign-in confirm from {} -> {:?}",
-                                    chrono::Utc::now().format("%H:%M:%S"),
-                                    msg.sender,
-                                    outcome,
-                                );
-                                if let Err(e) = family_delivery
-                                    .send(reply_scope, channel.bot_id(), &reply_target, &reply)
-                                    .await
-                                {
-                                    eprintln!("Failed to send web sign-in reply: {e}");
-                                }
-                            }
-                        }
-                        // No numeric id to verify — cannot bind a session.
-                        None => {
-                            let reply = "That sign-in link expired — reopen the Casa page and tap the fresh link.";
-                            if let Err(e) = family_delivery
-                                .send(reply_scope, channel.bot_id(), &reply_target, reply)
-                                .await
-                            {
-                                eprintln!("Failed to send web sign-in reply: {e}");
-                            }
-                        }
-                    }
-                    continue;
-                }
-                // INVITE (item 2): a 1:1 `/start join_<nonce>` deep link. The
-                // invitee taps the QR/link the operator generated in Manage
-                // household; we POST their REAL telegram id + the nonce to the
-                // loopback gateway `/invite/redeem`, which creates their binding
-                // under the invite's name and confirms it (the tap is the
-                // handshake). One-directional, token-free. NEVER log the nonce.
-                if let Some(nonce) = parse_join_nonce(&msg.body) {
-                    let reply = match msg.sender_id.as_deref() {
-                        Some(telegram_id) => redeem_invite(&auth_client, nonce, telegram_id).await,
-                        None => {
-                            "That invite link needs your Telegram profile — open it from your own chat with the bot.".to_string()
-                        }
-                    };
-                    // Redacted breadcrumb — outcome only, never the nonce.
-                    println!(
-                        "[{}] invite redeem from {} -> {}",
-                        chrono::Utc::now().format("%H:%M:%S"),
-                        msg.sender,
-                        if reply.starts_with("Welcome") { "joined" } else { "rejected" },
-                    );
-                    if let Err(e) = family_delivery
-                        .send(reply_scope, channel.bot_id(), &reply_target, &reply)
-                        .await
-                    {
-                        eprintln!("Failed to send invite reply: {e}");
-                    }
-                    continue;
-                }
-            }
-
-            // FOUNDING handshake reply (item 1): the empty-roster scanner answers
-            // YES/NO to Otto's "are you the owner?" prompt. This is a PLAIN message
-            // (no slash command), so we intercept it here — before family commands,
-            // confirmation routing, and the conversation composer — whenever the
-            // sender has a founding handshake in flight. On YES we found the
-            // household; on NO we cancel; anything else re-prompts. The window
-            // expires with the login nonce so a late reply is treated as a normal
-            // message. See docs/16-web-identity.md §The founding member.
-            if is_private {
-                if let Some(tid) = msg.sender_id.clone() {
-                    if let Some(pending) = pending_founding.get(&tid).cloned() {
-                        let now = chrono::Utc::now().timestamp();
-                        if now - pending.created > FOUNDING_TTL_SECS {
-                            // Expired — drop it and let the message fall through.
-                            pending_founding.remove(&tid);
-                        } else if worksgood::agency::human_binding::is_affirmative(&msg.body) {
-                            pending_founding.remove(&tid);
-                            let reply =
-                                found_household(&auth_client, &pending.nonce, &tid, &pending.name)
-                                    .await;
-                            println!(
-                                "[{}] FOUNDED household — first member {} ({})",
-                                chrono::Utc::now().format("%H:%M:%S"),
-                                pending.name,
-                                msg.sender,
-                            );
-                            if let Err(e) = family_delivery
-                                .send(reply_scope, channel.bot_id(), &reply_target, &reply)
-                                .await
-                            {
-                                eprintln!("Failed to send founding welcome: {e}");
-                            }
-                            continue;
-                        } else if is_negative(&msg.body) {
-                            pending_founding.remove(&tid);
-                            println!(
-                                "[{}] founding declined by {}",
-                                chrono::Utc::now().format("%H:%M:%S"),
-                                msg.sender,
-                            );
-                            let reply = "No problem — nothing was set up. Tap the tablet again whenever you're ready.";
-                            if let Err(e) = family_delivery
-                                .send(reply_scope, channel.bot_id(), &reply_target, reply)
-                                .await
-                            {
-                                eprintln!("Failed to send founding cancel: {e}");
-                            }
-                            continue;
-                        } else {
-                            // Ambiguous — re-prompt without consuming the window.
-                            let reply = "Just reply YES to set up this home as yours, or NO to cancel.";
-                            if let Err(e) = family_delivery
-                                .send(reply_scope, channel.bot_id(), &reply_target, reply)
-                                .await
-                            {
-                                eprintln!("Failed to send founding re-prompt: {e}");
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
 
             // Family command set (/dinner /shopping /week /reminders /standup
             // /help). Commands ride ABOVE the election table: the surviving
@@ -4896,6 +4853,7 @@ mod tests {
             message_id: Some("1".to_string()),
             chat_id: Some("-100".to_string()),
             chat_type: Some(chat_type.to_string()),
+            moved_to: None,
             mention_usernames: Vec::new(),
             reply_to_bot: None,
             has_bot_command,
@@ -5498,6 +5456,7 @@ mod tests {
             message_id: Some("1".to_string()),
             chat_id: Some("-100".to_string()),
             chat_type: Some("supergroup".to_string()),
+            moved_to: None,
             mention_usernames: Vec::new(),
             reply_to_bot: None,
             has_bot_command: false,
