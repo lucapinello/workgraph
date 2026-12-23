@@ -1,5 +1,7 @@
 """What the helpers do with the shopping list, which is on the website of the house."""
 import datetime
+import json
+import uuid
 
 from house import ADA, BEN, GROUP, SAM, HouseTest
 from website import Website
@@ -51,6 +53,15 @@ class Shopping(HouseTest):
         self.telegram.writes(SAM, ADA, "/shopping")
         [list] = self.until("the list itself", lambda: self.heard("lemons"))
         self.assertNotIn("Milk", list.text)
+
+    def test_a_line_that_is_handed_over_again(self):
+        """The website heard no answer to it, and tries once more."""
+        turn = f"web-turn-{uuid.uuid4()}"
+        for _ in range(2):
+            self.asks_on_the_website("add oat milk to the shopping list", turn=turn)
+        [week] = (self.root / ".casa/shopping").glob("*.json")
+        self.assertEqual([row["text"] for row in json.loads(week.read_text())["added"]], ["oat milk"])
+        self.assertEqual(len(self.telegram.to(GROUP)), 1)
 
     def the_photo_shows(self, have, need):
         says = f"The {have} are there. I put {need} on the list.\nSHOPPING_UPDATE: have=[{have}]; need=[{need}]"

@@ -3909,6 +3909,9 @@ pub fn run_web_inbound(
     };
     let physical_turn_key =
         crate::casa::plan_edits::web_physical_turn_key(&target, turn_body, turn_id, attempt_id);
+    // A change that is made at once is made once per turn, in whichever attempt.
+    let turn_alone =
+        crate::casa::plan_edits::web_physical_turn_key(&target, turn_body, turn_id, None);
 
     let category = match &election {
         Election::Silence(_) => "silence",
@@ -3992,7 +3995,7 @@ pub fn run_web_inbound(
         message,
         today,
         owner_map.owner_for_domain(ownership::Domain::Calendar),
-        &physical_turn_key,
+        &turn_alone,
         &bot_id,
         &chat,
         &auth_sender,
