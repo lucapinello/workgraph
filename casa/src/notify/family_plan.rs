@@ -63,7 +63,7 @@ pub struct ShoppingSection {
     pub items: Vec<String>,
 }
 
-/// One row of the `## 3. Calendar` projection table.
+/// One row of the table with everything that happens in the week, see [`begins_the_calendar`].
 ///
 /// The calendar merges cook slots, sessions, and standing events — and, crucially
 /// for the reminder engine, any **reminder rows** the family drafts, e.g.
@@ -220,6 +220,10 @@ impl PlanDoc {
             }
 
             // --- Section bodies ------------------------------------------------
+            if begins_the_calendar(line) {
+                section = Section::Calendar;
+                continue;
+            }
             match section {
                 Section::Meals => {
                     if let Some(cells) = table_row(line) {
@@ -480,6 +484,14 @@ fn table_row(line: &str) -> Option<Vec<String>> {
     }
     let inner = line.trim_matches('|');
     Some(inner.split('|').map(|c| c.trim().to_string()).collect())
+}
+
+/// Whether the table with everything that happens in the week begins with this line: "Day | Time | …". The
+/// section it stands in has whatever name the planner gives it, like "The week at a glance".
+pub fn begins_the_calendar(line: &str) -> bool {
+    let columns = table_row(line).unwrap_or_default();
+    let named = |i: usize, name| columns.get(i).is_some_and(|c| c.eq_ignore_ascii_case(name));
+    named(0, "day") && named(1, "time")
 }
 
 /// True for a header row (`Day | Slot | …`) or a `|---|---|` rule row, which we
@@ -937,6 +949,34 @@ mod tests {
             doc.meal_on(date(2026, 10, 7)).map(|m| m.dish.as_str()),
             Some("Weekday-only cell"),
             "a full weekday name must match the three-letter code for the same day"
+        );
+    }
+
+    /// The house's own planning job calls it "The week at a glance". Its appointments were not seen, and
+    /// a helper who was asked said that the day is free.
+    #[test]
+    fn the_week_is_known_by_its_columns_whatever_it_is_called() {
+        let plan = "# Family week\n\n**Week of Monday October 5 to Sunday October 11**\n\n\
+                    ## 1. Dinners\n\n\
+                    | Day | Kind | Dinner | Prep |\n|---|---|---|---|\n\
+                    | Wednesday October 7 | Meat | Roast chicken | 90 min |\n\n\
+                    ## 3. The week at a glance\n\n\
+                    | Day | Time | What's on |\n|---|---|---|\n\
+                    | Wednesday October 7 | 17:00 | Dentist |\n\
+                    | Wednesday October 7 | all day | School closed |\n\n\
+                    ## 4. Shopping\n\n- lemons\n";
+        let doc = PlanDoc::parse("2026-W41", plan);
+        let on = |day| -> Vec<_> {
+            let events = doc.calendar_on(date(2026, 10, day));
+            events
+                .map(|e| (e.time.as_str(), e.event.as_str()))
+                .collect()
+        };
+        assert_eq!(on(7), [("17:00", "Dentist"), ("all day", "School closed")]);
+        assert_eq!(on(8), []);
+        assert_eq!(
+            doc.meal_on(date(2026, 10, 7)).unwrap().dish,
+            "Roast chicken"
         );
     }
 

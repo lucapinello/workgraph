@@ -75,9 +75,9 @@ PLAN = """# Family week
 
 **Week of Monday {monday:%B} {monday.day}, {monday.year}**
 
-## 3. Calendar
+## 3. The week at a glance
 
-| Day | Time | Event | Source |
+| Day | Time | What's on | Source |
 |---|---|---|---|
 | {at:%A} {at:%m-%d} | {at:%H:%M} | {event} | Ada |
 """

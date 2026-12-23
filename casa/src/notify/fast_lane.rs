@@ -1861,6 +1861,8 @@ fn matching_reminder_rows(
         } else if in_calendar {
             let row = PlanDoc::parse(&plan.week_code, &format!("## Calendar\n{line}"));
             hits.extend(row.calendar.into_iter().filter(meant).map(|row| (i, row)));
+        } else {
+            in_calendar = family_plan::begins_the_calendar(line.trim());
         }
     }
     hits
@@ -3716,7 +3718,7 @@ mod tests {
 
 **Week of Monday 2026-07-13 to Sunday 2026-07-19**
 
-## 3. Calendar
+## 3. The week at a glance
 
 | Day | Time | Event | Source |
 |---|---|---|---|

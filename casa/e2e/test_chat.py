@@ -28,6 +28,16 @@ class Chat(HouseTest):
         self.until("this week has a list", this_week.exists)
         self.assertIn("lemons", this_week.read_text())
 
+    def test_what_stands_only_in_the_plan_is_on_that_day(self):
+        """The planner calls that table "The week at a glance". Whoever asked was told that the day is clear."""
+        self.plan(datetime.datetime.now() + datetime.timedelta(days=1), "Swimming lesson")
+        self.claude_will_say("There's the swimming lesson.")
+        self.telegram.writes(SAM, ADA, "what's on tomorrow?")
+        self.until("Ada answers", lambda: self.telegram.to(SAM))
+        [told] = self.told("chat")
+        [tomorrow] = [line for line in told.splitlines() if line.startswith("- tomorrow, ")]
+        self.assertIn("Swimming lesson", tomorrow)
+
     def test_the_same_question_again(self):
         self.claude_will_say("Pasta tonight.")
         for times in (1, 2):
