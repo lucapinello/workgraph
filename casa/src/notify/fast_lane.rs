@@ -882,7 +882,6 @@ const CANCEL_VERBS: &[&str] = &[
     "delete",
     "remove",
     "scrap",
-    "forget",
     "undo",
     "unset",
     "drop",
@@ -4130,13 +4129,32 @@ mod tests {
             "delete the reminder to defrost the trout",
             "remove my Friday reminder",
             "stop reminding me about the dentist",
-            "forget the reminder about the dentist",
         ] {
             match classify(msg, today()) {
                 Classification::FastLane(FastLaneOp::ReminderCancel { .. }) => {}
                 other => panic!("{msg:?} classified as {other:?}, expected a cancellation"),
             }
         }
+    }
+
+    // ---- "forget" --------------------------------------------------------
+
+    #[test]
+    fn what_is_not_to_be_forgotten_does_not_come_off_the_list() {
+        for said in [
+            "don't forget the eggs",
+            "don't forget the eggs on the shopping list",
+            "forget the eggs",
+            "don't forget to remind me about the dentist",
+        ] {
+            assert_eq!(fallback(said), FallbackReason::NotASimpleEdit, "{said:?}");
+        }
+        assert_eq!(
+            fast("don't forget to add milk to the shopping list"),
+            FastLaneOp::ShoppingAdd {
+                item: "milk".into()
+            }
+        );
     }
 
     // ---- fallback classification -----------------------------------------

@@ -868,6 +868,8 @@ pub(crate) const CREATION_NEGATIONS: &[&str] = &[
     "isnt a reminder",
     "no reminder needed",
     "without a reminder",
+    // Asks for one behind "don't" and for none without it: a helper reads which.
+    "forget ",
 ];
 
 /// True when `low` (already lowercased) DECLINES a reminder rather than asking
@@ -889,7 +891,6 @@ const CANCEL_VERBS: &[&str] = &[
     "delete",
     "remove",
     "scrap",
-    "forget",
     "undo",
     "unset",
     "drop",
@@ -2615,7 +2616,6 @@ mod tests {
             "delete the reminder to defrost the trout on Thursday",
             "remove my Friday reminder",
             "stop reminding me about the bins tomorrow",
-            "forget the reminder about the dentist Thursday morning",
         ] {
             assert!(
                 parse_reminder_intent(msg, now).is_none(),
@@ -2630,6 +2630,20 @@ mod tests {
         assert!(parse_reminder_cancel("cancel my reminders").is_none());
         // Not about reminders at all.
         assert!(parse_reminder_cancel("cancel Thursday's dinner").is_none());
+    }
+
+    #[test]
+    fn to_forget_neither_cancels_a_reminder_nor_sets_one() {
+        let now = dt(2026, 7, 12, 10, 0);
+        for msg in [
+            "don't forget to remind me about the dentist on Thursday",
+            "forget the reminder about the dentist Thursday morning",
+        ] {
+            assert_eq!(parse_reminder_cancel(msg), None, "{msg:?}");
+            assert_eq!(parse_reminder_intent(msg, now), None, "{msg:?}");
+        }
+        let so_that = "remind me on Thursday at 9 to call the dentist so I don't forget";
+        assert!(parse_reminder_intent(so_that, now).is_some());
     }
 
     #[test]
