@@ -869,14 +869,17 @@ pub(crate) const CREATION_NEGATIONS: &[&str] = &[
     "isnt a reminder",
     "no reminder needed",
     "without a reminder",
-    // Asks for one behind "don't" and for none without it: a helper reads which.
-    "forget ",
 ];
 
 /// True when `low` (already lowercased) DECLINES a reminder rather than asking
 /// for one. See [`CREATION_NEGATIONS`].
 pub(crate) fn negates_creation(low: &str) -> bool {
-    CREATION_NEGATIONS.iter().any(|n| low.contains(n))
+    // "Forget the reminder" asks for none, and "don't forget to remind me" for one: a helper reads which.
+    // "Remind me at 8 so I don't forget the bins" only says why.
+    let to_forget = low
+        .split_once("remind")
+        .is_some_and(|(before, _)| before.contains("forget"));
+    to_forget || CREATION_NEGATIONS.iter().any(|n| low.contains(n))
 }
 
 /// Verbs that cancel rather than create.
@@ -2677,8 +2680,28 @@ mod tests {
             assert_eq!(parse_reminder_cancel(msg), None, "{msg:?}");
             assert_eq!(parse_reminder_intent(msg, now), None, "{msg:?}");
         }
-        let so_that = "remind me on Thursday at 9 to call the dentist so I don't forget";
-        assert!(parse_reminder_intent(so_that, now).is_some());
+        for (msg, text) in [
+            (
+                "remind me on Thursday at 9 to call the dentist so I don't forget",
+                "Call the dentist so I don't forget",
+            ),
+            (
+                "remind me at 9pm to take my pills, I always forget to",
+                "Take my pills, I always forget to",
+            ),
+            (
+                "remind me at 8pm so I don't forget the bins",
+                "So I don't forget the bins",
+            ),
+            (
+                "remind me tonight not to forget my keys",
+                "Not to forget my keys",
+            ),
+        ] {
+            assert_eq!(parse_reminder_cancel(msg), None, "{msg:?}");
+            let intent = parse_reminder_intent(msg, now).expect(msg);
+            assert_eq!(intent.text, text, "{msg:?}");
+        }
     }
 
     #[test]
