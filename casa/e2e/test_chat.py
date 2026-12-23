@@ -290,7 +290,7 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
             f"do the laundry on {day}",  # it was the dinner "laundry"
             f"we are going to the lake on {day}",
             f"have grandma over on {day}",
-            f"set {day}'s dinner to grandma's special",  # food, and only a helper knows that
+            f"set {day}'s dinner to something without pork",  # only a helper finds that
         ):
             self.asks_on_the_website(asked)
             self.assertEqual(plan.read_text(), as_it_was, asked)
@@ -300,6 +300,8 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
         # A dish and no meal in the words: it was the cook who said so, and whoever plans the meals where
         # the same change was asked for as "set Friday's dinner to tacos".
         self.assertEqual(self.on_the_website("Done"), ["ben"])
+        self.asks_on_the_website(f"set {day}'s dinner to grandma's special")
+        self.assertIn("| Any | grandma's special |", plan.read_text(), "whatever they call the dinner is it")
         # Called out to everybody the words elect a round and no one helper. The change is one all the
         # same, and whoever plans the meals says so: not whoever speaks for the house, and not each of them.
         said_so_far = self.on_the_website("")
