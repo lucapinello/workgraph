@@ -615,6 +615,16 @@ pub(crate) fn names_a_dish(text: &str) -> bool {
     has_any(&words, DISH_WORDS) || has_any(&words, INGREDIENT_WORDS)
 }
 
+/// True when it is nothing but food that the house knows: "chicken and broccoli", and not "the
+/// chicken coop".
+pub(crate) fn is_only_food(text: &str) -> bool {
+    const JOINS_FOOD: &[&str] = &["a", "the", "some", "and", "with"];
+    let food = |word: &&str| DISH_WORDS.contains(word) || INGREDIENT_WORDS.contains(word);
+    let words = tokens(text);
+    let mut words = words.iter().map(String::as_str);
+    names_a_dish(text) && words.all(|word| JOINS_FOOD.contains(&word) || food(&word))
+}
+
 /// Words by which a question about a meal wants something DECIDED: changed, proposed, or
 /// weighed. That is for whoever plans the meals. A question with none of them only reads
 /// what the plan says.

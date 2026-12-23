@@ -956,6 +956,14 @@ static NEGATION_CANCEL_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     ]
 });
 
+/// "Don't skip the milk", "please don't take the eggs off the list": what stands right before
+/// the words that take something off says the opposite of them.
+fn denied_before(raw: &str, taken_off: &regex::Captures, item: &str) -> bool {
+    let start = taken_off.get(0).map_or(0, |all| all.start());
+    let before = raw[..start].rsplit([',', '.', ';', ':', '!', '?']).next();
+    super::fast_lane::denies(&format!("{} {item}", before.unwrap_or_default()))
+}
+
 /// Detect a negation around a shopping ask (⇄ `weekSource.detectShoppingNegation`).
 /// CANCEL shapes are checked before HOLD, exactly as on the gateway.
 pub fn detect_negation(text: &str) -> Option<Negation> {
@@ -964,7 +972,9 @@ pub fn detect_negation(text: &str) -> Option<Negation> {
         return None;
     }
     for re in NEGATION_CANCEL_RES.iter() {
-        if let Some(caps) = re.captures(&raw) {
+        if let Some(caps) = re.captures(&raw)
+            && !denied_before(&raw, &caps, "")
+        {
             let item = caps
                 .get(1)
                 .map(|m| tidy_item_tail(m.as_str()))
@@ -1069,6 +1079,9 @@ pub fn detect_remove_intent(text: &str) -> Option<RemoveIntent> {
         // Cut trailing clauses FIRST ("remove it now; otherwise never mind" → "it now"),
         // so the qualifier peel below sees a real end-of-ask to work against.
         let mut tail = first_clause(m.as_str());
+        if denied_before(&raw, &caps, &tail) {
+            return None;
+        }
         loop {
             let peeled = REMOVE_TAIL_RE.replace(&tail, "").trim().to_string();
             if peeled == tail || peeled.is_empty() {
@@ -1385,6 +1398,29 @@ mod tests {
     }
 
     // ---- removal (⇄ weekSource.detectShoppingRemoveIntent) ---------------
+
+    /// Each of these took the thing off.
+    #[test]
+    fn a_removal_that_is_denied_is_none() {
+        for line in [
+            "don't remove the milk",
+            "please don't take the eggs off the list",
+            "dont drop the eggs",
+            "don\u{2019}t scratch the eggs, we need them",
+            "never delete the milk",
+            "don't forget to take the milk off the list",
+        ] {
+            assert!(detect_remove_intent(line).is_none(), "{line:?}");
+        }
+        for line in ["don't skip the eggs", "please don't cancel the milk"] {
+            assert_eq!(detect_negation(line), None, "{line:?}");
+        }
+        // The denial is about something else.
+        let off = detect_remove_intent("we don't have a dog, remove the dog food").unwrap();
+        assert_eq!(off.item, "dog food");
+        let off = detect_negation("we don't need it now, skip the milk").unwrap();
+        assert_eq!(off.kind, NegationKind::Cancel);
+    }
 
     #[test]
     fn the_report_removal_phrasings_are_recognized() {

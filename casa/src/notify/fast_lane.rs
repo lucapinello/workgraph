@@ -26,7 +26,9 @@
 //! strings so the tests never need a live filesystem, gateway, or bot.
 
 use crate::graph::HouseholdTask;
+use regex::Regex;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Weekday};
 
@@ -569,6 +571,25 @@ fn names_a_day(word: &str) -> bool {
     })
 }
 
+/// The words of a line. Each keeps its apostrophe ("what's", "don't", "friday's"), straight or curly.
+fn as_said(text: &str) -> Vec<String> {
+    let lowered = text
+        .to_lowercase()
+        .replace(['\u{2018}', '\u{2019}', '\u{02bc}'], "'");
+    lowered
+        .split(|c: char| !(c.is_alphabetic() || c.is_numeric() || c == '\''))
+        .map(|word| word.trim_matches('\'').to_string())
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Whether something is denied in it: "don't …", "we can't …", "never …".
+pub(crate) fn denies(text: &str) -> bool {
+    as_said(text)
+        .iter()
+        .any(|word| DENYING_WORDS.contains(&word.as_str()))
+}
+
 /// True when the line asks, denies or reports, and so is not a meal change to apply
 /// at once, whatever day and verb it carries.
 ///
@@ -584,15 +605,8 @@ fn names_a_day(word: &str) -> bool {
 /// wrongly held back costs a slower answer from a helper; a line wrongly let through
 /// rewrites the family's dinner, so every doubt is settled towards holding back.
 pub(crate) fn asks_rather_than_tells(text: &str) -> bool {
-    // A word keeps its apostrophe ("what's", "don't", "friday's"), straight or curly.
-    let lowered = text
-        .to_lowercase()
-        .replace(['\u{2018}', '\u{2019}', '\u{02bc}'], "'");
-    let w: Vec<&str> = lowered
-        .split(|c: char| !(c.is_alphabetic() || c.is_numeric() || c == '\''))
-        .map(|word| word.trim_matches('\''))
-        .filter(|word| !word.is_empty())
-        .collect();
+    let said = as_said(text);
+    let w: Vec<&str> = said.iter().map(String::as_str).collect();
     let Some(first) = w.first() else {
         return false;
     };
@@ -863,13 +877,33 @@ fn match_meal_remove(s: &str, today: NaiveDate) -> Option<FastLaneOp> {
     Some(FastLaneOp::MealRemove { day, target })
 }
 
+/// Lines that say themselves that it is the dinner: "set Friday's dinner to osso buco", "add
+/// garlic bread to Monday's dinner".
+static SAYS_DINNER_RES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    let day = r"(?:(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?|today|tonight|tomorrow)(?:'s)?";
+    let dinner = r"(?:dinner|supper|meal)";
+    [
+        format!(
+            r"\b(?:set|change|swap|switch|make)\s+(?:the\s+)?(?:{day}\s+)?{dinner}(?:\s+(?:on|for)\s+{day})?\s*(?:\s(?:to|into)|:|=)\s+(.+)$"
+        ),
+        format!(r"\badd\s+(.+?)\s+to\s+(?:the\s+)?{day}\s+{dinner}\s*[.!]*$"),
+    ]
+    .map(|form| Regex::new(&form).expect("valid dinner regex"))
+});
+
+fn said_to_be_dinner(s: &str, form: usize) -> Option<String> {
+    let dish = SAYS_DINNER_RES[form].captures(s)?.get(1)?;
+    Some(dish.as_str().to_string())
+}
+
 fn match_meal_add(s: &str, today: NaiveDate) -> Option<FastLaneOp> {
     // Shopping already consumed list-scoped "add"s; here "add" means a dish/side.
     let (_, tail) = s.split_once("add ")?;
     let day = find_weekday(s)
         .map(|(w, _)| w)
         .or_else(|| relative_day(s, today))?;
-    let (_, tail) = pull_day(tail, today);
+    let said = said_to_be_dinner(s, 1);
+    let (_, tail) = pull_day(said.as_deref().unwrap_or(tail), today);
     let addition = scrub_fillers(&tail);
     if addition.is_empty() {
         return None;
@@ -877,6 +911,10 @@ fn match_meal_add(s: &str, today: NaiveDate) -> Option<FastLaneOp> {
     // Same ask → dish gate as the swap path: the addition must read like a dish
     // component, not the leftover of a raw request.
     let addition = ask_to_dish(&addition)?;
+    // It takes nothing away, so it is enough when some of it is food.
+    if said.is_none() && !super::ownership::names_a_dish(&addition) {
+        return None;
+    }
     Some(FastLaneOp::MealAdd { day, addition })
 }
 
@@ -897,15 +935,24 @@ fn match_meal_swap(s: &str, today: NaiveDate) -> Option<FastLaneOp> {
         return None;
     }
 
-    // Dish extraction, most-specific separator first.
-    let dish = if let Some((_, after)) = s.rsplit_once(" into ") {
-        after.to_string()
-    } else if let Some((_, after)) = s.rsplit_once(" to ") {
-        after.to_string()
-    } else if let Some((_, after)) = s.split_once(": ") {
-        after.to_string()
-    } else if let Some((_, after)) = s.split_once('=') {
-        after.to_string()
+    // Dish extraction, most-specific separator first. Before it stands the day, or its dinner:
+    // "change Friday to tacos". "He is allergic to salmon" says something else.
+    let said = said_to_be_dinner(s, 0);
+    let parted = [
+        s.rsplit_once(" into "),
+        s.rsplit_once(" to "),
+        s.split_once(": "),
+        s.split_once('='),
+    ];
+    let of_a_day = |(before, dish): (&str, &str)| {
+        let last = before.split_whitespace().last()?;
+        let is_it = is_day_word(last) || ["dinner", "supper", "meal"].contains(&last);
+        is_it.then(|| dish.to_string())
+    };
+    let dish = if let Some(dish) = &said {
+        dish.clone()
+    } else if let Some(dish) = parted.into_iter().flatten().find_map(of_a_day) {
+        dish
     } else {
         // "make friday tacos" / "friday dinner tacos" — dish is what follows the
         // day word and the leading swap verb (with an optional "dinner"/"lunch").
@@ -940,6 +987,12 @@ fn match_meal_swap(s: &str, today: NaiveDate) -> Option<FastLaneOp> {
     // on the result reading like a dish. A miss falls back to the full pipeline
     // rather than writing the raw sentence into the meal cell.
     let dish = ask_to_dish(&dish)?;
+    // The dinner that stood there is gone then. What the line calls the dinner is one, known to
+    // the house or not. In any other line every word has to be food: "have squash with Tom on
+    // Thursday" names some, and is no dinner. Whatever is not sure goes to a helper.
+    if said.is_none() && !super::ownership::is_only_food(&dish) {
+        return None;
+    }
     Some(FastLaneOp::MealSwap { day, dish })
 }
 
@@ -1167,10 +1220,10 @@ fn scrub_fillers(s: &str) -> String {
 // These two helpers close that gap with *semantics*: before an extracted dish is
 // accepted, [`ask_to_dish`] strips the greeting / request-verb / politeness husk
 // off it and [`looks_like_dish`] asserts what remains actually reads like a dish
-// (no "hey"/"can you"/"please", no question mark, a sensible length, and food in
-// it). If the transform cannot confidently produce a dish, it returns `None` and
-// the matcher falls back — the ask goes to the full pipeline rather than writing
-// a sentence into the plan.
+// (no "hey"/"can you"/"please", no question mark, a sensible length). If the
+// transform cannot confidently produce a dish, it returns `None` and the matcher
+// falls back — the ask goes to the full pipeline rather than writing a sentence into
+// the plan. Whether it is a dinner at all the matcher asks itself.
 
 /// Leading ask-shaped tokens/phrases peeled off the front of an extracted dish
 /// fragment. Greetings, polite request verbs, the swap verbs themselves, and the
@@ -1280,14 +1333,15 @@ fn ask_to_dish(raw: &str) -> Option<String> {
     }
 
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if looks_like_dish(&s) { Some(s) } else { None }
+    looks_like_dish(&s).then_some(s)
 }
 
 /// The semantic sanity gate: does `title` read like a dish rather than the raw
 /// ask that produced it? Rejects empty/over-long strings, question marks,
-/// leftover greeting/request markers, and what names no food. Kept pure and
-/// conservative — a false reject just sends the ask to the full pipeline (safe),
-/// while a false accept is exactly the garbage-in-the-plan bug this closes.
+/// leftover greeting/request markers, what is still to be found ("something without
+/// pork"), and a time. Kept pure and conservative — a false reject just sends the ask
+/// to the full pipeline (safe), while a false accept is exactly the
+/// garbage-in-the-plan bug this closes. That it is food is asked where it is written.
 fn looks_like_dish(title: &str) -> bool {
     let t = title.trim();
     if t.is_empty() || t.contains('?') {
@@ -1337,9 +1391,10 @@ fn looks_like_dish(title: &str) -> bool {
         return false;
     }
 
-    // "The laundry", "grandma over", "something nice" are no food. Nor is a dish the
-    // house does not know: a helper gets that.
-    super::ownership::names_a_dish(t)
+    const STILL_TO_BE_FOUND: &[&str] = &["something", "anything", "nothing", "whatever"];
+    !STILL_TO_BE_FOUND.contains(&words[0].as_str())
+        && !super::shopping_language::is_pronoun_item(t)
+        && !t.contains(|c: char| c.is_ascii_digit())
 }
 
 // ---------------------------------------------------------------------------
@@ -2332,6 +2387,12 @@ mod tests {
         ("let's have tacos for dinner on Tuesday", "meal-swap"),
         ("let's do pizza on Friday", "meal-swap"),
         ("we have to change Friday to tacos", "meal-swap"),
+        // The line calls it the dinner, so it is one, known to the house or not.
+        ("set Friday's dinner to osso buco", "meal-swap"),
+        ("change Thursday's dinner to fish and chips", "meal-swap"),
+        ("set tonight's dinner to leftovers", "meal-swap"),
+        ("change dinner on Friday to eating out", "meal-swap"),
+        ("add garlic bread to Monday's dinner", "meal-add"),
         ("add roast mushrooms on Tuesday", "meal-add"),
         ("add a broccoli side to Monday", "meal-add"),
         ("drop Monday's side salad", "meal-remove"),
@@ -2435,9 +2496,9 @@ mod tests {
         assert!(!changes_a_meal("remind me to make tacos on Friday"));
     }
 
-    /// What has the shape of a change to a dinner and names no food the house knows. The
-    /// last three are food; the helper who gets the line knows that.
-    const NOT_KNOWN_FOR_FOOD: &[&str] = &[
+    /// What has the shape of a change to a dinner and may be none: a helper gets these. The
+    /// last ones are food; whoever gets the line knows that.
+    const NOT_SURE: &[&str] = &[
         "do the laundry on saturday",
         "we are going to the lake on saturday",
         "have grandma over on sunday",
@@ -2447,14 +2508,27 @@ mod tests {
         "move the swimming lesson to Saturday morning",
         "add a dentist visit on tuesday",
         "add dinner with the neighbours on saturday",
-        "set Friday's dinner to grandma's special",
+        // Food is named, and what they say is something else.
+        "make sure to defrost the chicken on thursday",
+        "have squash with tom on thursday",
+        "do the chicken coop on saturday",
+        "make turkey sandwiches for the school trip on friday",
+        "have sam's pizza money ready on friday",
+        "make friday less beef",
+        "change friday's dinner for sam, he is allergic to salmon",
+        // Still to be found, or with a time in it.
+        "change friday's dinner to something without pork",
+        "set friday's dinner to anything but chicken",
+        "set friday's dinner to tacos at 7 and bath at 8",
+        "change friday's dinner to 7pm",
+        "make Friday osso buco",
         "add a dessert on Tuesday",
         "add a side salad to Monday",
     ];
 
     #[test]
-    fn only_food_is_written_as_a_dinner() {
-        for line in NOT_KNOWN_FOR_FOOD {
+    fn only_what_is_surely_a_dinner_is_written_as_one() {
+        for line in NOT_SURE {
             for front in ["", "hey ", "ok ", "please "] {
                 let line = format!("{front}{line}");
                 assert_eq!(lane_of(&line), "none", "{line:?}");
@@ -2505,7 +2579,8 @@ mod tests {
         ] {
             assert!(!names_two_days(tell), "{tell:?} names one day");
         }
-        assert_eq!(lane_of("make Friday sun-dried tomato pasta"), "meal-swap");
+        let sun_dried = "set Friday's dinner to sun-dried tomato pasta";
+        assert_eq!(lane_of(sun_dried), "meal-swap");
     }
 
     /// The real write, on the plan fixture: the released rule answered "Done — we have
@@ -2737,11 +2812,16 @@ mod tests {
         // Theo's exact sentence (2026-07-14): a raw greeting+request must be
         // transformed into a dish, never applied verbatim as the meal title.
         assert_eq!(
-            fast("hey can you swap monday with zuxxhini and tofu"),
+            fast("hey can you swap monday with zucchini and tofu"),
             FastLaneOp::MealSwap {
                 day: Weekday::Mon,
-                dish: "zuxxhini and tofu".into()
+                dish: "zucchini and tofu".into()
             }
+        );
+        // As Theo spelled it nobody can be sure that it is food, and a helper gets it.
+        assert_eq!(
+            fallback("hey can you swap monday with zuxxhini and tofu"),
+            FallbackReason::NotASimpleEdit
         );
         // A polite request husk on a swap is peeled to the dish.
         assert_eq!(
@@ -2777,32 +2857,36 @@ mod tests {
 
     #[test]
     fn looks_like_dish_gate_rejects_asks_and_accepts_dishes() {
-        // Accepts real dishes.
-        assert!(looks_like_dish("zucchini & tofu stir-fry"));
-        assert!(looks_like_dish("tacos"));
-        assert!(looks_like_dish("homemade margherita pizza"));
-        // Rejects raw asks, questions, vagueness, and sentences.
-        assert!(!looks_like_dish("hey can you swap with zuxxhini and tofu"));
-        assert!(!looks_like_dish("what's for dinner?"));
-        assert!(!looks_like_dish("something nice"));
-        assert!(!looks_like_dish(""));
-        assert!(!looks_like_dish(
-            "please could you change it to a really long rambling sentence about dinner tonight"
-        ));
+        for dish in [
+            "tacos",
+            "osso buco",
+            "zucchini & tofu stir-fry",
+            "eating out",
+        ] {
+            assert!(looks_like_dish(dish), "{dish:?}");
+        }
+        for none in [
+            "hey can you swap with zuxxhini and tofu",
+            "what's for dinner?",
+            "something without pork",
+            "tacos at 7",
+            "",
+            "please could you change it to a really long rambling sentence about dinner tonight",
+        ] {
+            assert!(!looks_like_dish(none), "{none:?}");
+        }
     }
 
     #[test]
     fn ask_to_dish_strips_husk_or_refuses() {
+        let dish = ask_to_dish;
         assert_eq!(
-            ask_to_dish("hey can you swap with tacos").as_deref(),
+            dish("hey can you swap with tacos").as_deref(),
             Some("tacos")
         );
-        assert_eq!(
-            ask_to_dish("please make it homemade pizza").as_deref(),
-            Some("homemade pizza")
-        );
-        assert_eq!(ask_to_dish("something nice for"), None);
-        assert_eq!(ask_to_dish("can you swap it"), None);
+        assert_eq!(dish("please make it pizza").as_deref(), Some("pizza"));
+        assert_eq!(dish("something nice for"), None);
+        assert_eq!(dish("can you swap it"), None);
     }
 
     #[test]
@@ -3983,7 +4067,11 @@ Keep what I just asked for: \"Set Tuesday's dinner to homemade pizza.\"";
         });
         held.recv().unwrap();
 
-        match run_fast_lane(dir.path(), "make tuesday dinner homemade pizza", today()) {
+        match run_fast_lane(
+            dir.path(),
+            "set tuesday's dinner to homemade pizza",
+            today(),
+        ) {
             FastLaneResult::Answered { reply, lane } => {
                 assert_eq!(lane, "week-lock-busy");
                 let low = reply.to_lowercase();
@@ -4001,7 +4089,11 @@ Keep what I just asked for: \"Set Tuesday's dinner to homemade pizza.\"";
         let _ = go.send(());
         other.join().unwrap();
         // And the same edit lands the moment the other writer lets go.
-        match run_fast_lane(dir.path(), "make tuesday dinner homemade pizza", today()) {
+        match run_fast_lane(
+            dir.path(),
+            "set tuesday's dinner to homemade pizza",
+            today(),
+        ) {
             FastLaneResult::Applied { .. } => {}
             other => panic!("expected the edit to apply once unlocked, got {other:?}"),
         }
