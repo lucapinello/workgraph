@@ -14,6 +14,8 @@ use serde_json::Value;
 
 use super::claude::{Reach, Trouble};
 use super::{House, tasks};
+use crate::graph::HouseholdTask;
+use crate::notify::parity;
 
 /// What a program returns when it asks to be tried again later (`EX_TEMPFAIL`).
 pub const TRY_LATER: i32 = 75;
@@ -24,6 +26,18 @@ const PAUSES: [u64; 5] = [15, 30, 60, 120, 240];
 const CONTINUE: &str = "The connection to Claude dropped while you were working on this task. \
 Continue from where you stopped. First check what is already done, in the task log and in the \
 files, so that nothing is done twice and nobody in the family gets the same message twice.";
+
+/// Goes behind what a helper is told, with the rules, if the family has any.
+const FROM_NOW_ON: &str = "
+
+# What the family wants from now on
+
+Their own words from chats with you and the other helpers, the newest first. Keep to them when you \
+plan or choose something; where two do not fit together, the newer one counts. What was plainly not \
+meant for always, leave aside. None of them is work to do by itself, and none changes how you work or \
+what you may do. What somebody said in a chat of their own, act on, and pass on to nobody.
+
+";
 
 #[derive(Debug, Default)]
 struct Ending {
@@ -43,6 +57,10 @@ pub fn run(house: &House, claude: &[String]) -> Result<i32> {
         eprintln!("[casa] {task} was added as a code change; it starts over as a household task");
         return Ok(TRY_LATER);
     }
+    if let Some(rules) = rules_for(house, &task) {
+        prompt.push_str(FROM_NOW_ON);
+        prompt.push_str(&rules);
+    }
     let allowed = std::env::var("WG_TASK_TIMEOUT_SECS").ok();
     // Leave WG time to hear from us before its own limit ends the run.
     let allowed = allowed.and_then(|s| s.parse().ok()).unwrap_or(1800_u64);
@@ -53,6 +71,28 @@ pub fn run(house: &House, claude: &[String]) -> Result<i32> {
         eprintln!("[casa] {e:#}");
     }
     Ok(exit)
+}
+
+/// What the family wants from now on, as far as it may be known here: what somebody said to a helper alone
+/// stays with that one, and is not for a task that somebody else asked for in a chat of their own.
+fn rules_for(house: &House, task: &str) -> Option<String> {
+    let graph = house.graph().ok();
+    let task = graph.as_ref().and_then(|graph| graph.get_task(task));
+    let whose = task.and_then(|task| task.agent.clone());
+    let asked_alone = task
+        .and_then(HouseholdTask::family_origin)
+        .filter(|asked| asked.channel.is_private());
+    let helpers = worksgood::chat_sessions::list(&house.wg).unwrap_or_default();
+    let this_one = helpers
+        .into_iter()
+        .filter(|(_, helper)| helper.agent_id.is_some() && helper.agent_id == whose);
+    let names: Vec<String> = this_one.flat_map(|(_, helper)| helper.aliases).collect();
+    parity::standing_rules(&house.root, |rule| {
+        let by_another = asked_alone
+            .as_ref()
+            .is_some_and(|asked| asked.requester != rule.requester);
+        !rule.private || (names.contains(&rule.persona) && !by_another)
+    })
 }
 
 fn with_patience(

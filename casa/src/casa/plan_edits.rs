@@ -51,32 +51,19 @@ pub fn run_shopping_language(
     text: &str,
     root: Option<&Path>,
     today: Option<&str>,
-    now: Option<&str>,
-    calendar_owner: Option<&str>,
     apply: bool,
     json: bool,
 ) -> Result<()> {
     use crate::notify::fast_lane::{self, Classification, FastLaneResult};
 
-    // `--now` is the full wall-clock pin (the reminder lane's elapsed-clock
-    // contract cannot be tested without one); `--today` keeps the older
-    // date-only behaviour for every caller that has no clock to pin.
-    let now = match now {
-        Some(stamp) => Some(
-            chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M")
-                .with_context(|| format!("--now must be YYYY-MM-DDTHH:MM, got {stamp:?}"))?,
-        ),
-        None => None,
-    };
-    let today = match (now, today) {
-        (Some(n), _) => n.date(),
-        (None, Some(d)) => chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
+    let text = &crate::notify::plain_apostrophes(text);
+    let today = match today {
+        Some(d) => chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
             .with_context(|| format!("--today must be YYYY-MM-DD, got {d:?}"))?,
-        (None, None) => chrono::Local::now().date_naive(),
+        None => chrono::Local::now().date_naive(),
     };
-    let now = now.unwrap_or_else(|| web_fast_lane_now(today));
 
-    let (lane, item, reply, reason) = match fast_lane::classify_at(text, now) {
+    let (lane, item, reply, reason) = match fast_lane::classify(text, today) {
         Classification::FastLane(op) => {
             let item = match &op {
                 fast_lane::FastLaneOp::ShoppingAdd { item }
@@ -100,6 +87,7 @@ pub fn run_shopping_language(
             Some(match r {
                 fast_lane::FallbackReason::Compound => "compound",
                 fast_lane::FallbackReason::NotASimpleEdit => "not-a-simple-edit",
+                fast_lane::FallbackReason::Reminder => "reminder",
             }),
         ),
     };
@@ -107,7 +95,7 @@ pub fn run_shopping_language(
     // The real write, against a SCRATCH project — the live proof seam.
     let applied = if apply {
         let root = root.ok_or_else(|| anyhow::anyhow!("--apply needs --root <project dir>"))?;
-        match fast_lane::run_fast_lane_at(root, text, now, calendar_owner) {
+        match fast_lane::run_fast_lane(root, text, today) {
             FastLaneResult::Applied {
                 report, week_code, ..
             } => Some(serde_json::json!({
@@ -139,7 +127,6 @@ pub fn run_shopping_language(
                 "reply": reply,
                 "reason": reason,
                 "today": today.to_string(),
-                "now": now.format("%Y-%m-%dT%H:%M").to_string(),
                 "applied": applied,
             }))?
         );
@@ -358,14 +345,7 @@ pub fn run_week_start(
                 "already_delivered": false,
             }),
             OccurrenceState::New => {
-                let owner_map = crate::notify::ownership::OwnerMap::load(root);
-                let owner = owner_map.owner_for_domain(crate::notify::ownership::Domain::Calendar);
-                match fast_lane::run_fast_lane_at(
-                    root,
-                    message,
-                    crate::casa::plan_edits::web_fast_lane_now(today),
-                    owner.as_deref(),
-                ) {
+                match fast_lane::run_fast_lane(root, message, today) {
                     FastLaneResult::Applied {
                         report,
                         op,

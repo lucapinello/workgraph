@@ -988,11 +988,8 @@ pub fn draft_week(
     root: &Path,
     today: NaiveDate,
     ask: &WeekStartAsk,
-    calendar_owner: Option<&str>,
 ) -> Result<DraftedWeek, WeekStartError> {
-    match project_lock::with_week_mutation_lock(root, || {
-        draft_week_locked(root, today, ask, calendar_owner)
-    }) {
+    match project_lock::with_week_mutation_lock(root, || draft_week_locked(root, today, ask)) {
         // See fast_lane: the draft stands; the retained release is reported by
         // the wrapper, and discarding the verdict here is a decision, not a
         // default.
@@ -1012,7 +1009,6 @@ fn draft_week_locked(
     root: &Path,
     today: NaiveDate,
     ask: &WeekStartAsk,
-    calendar_owner: Option<&str>,
 ) -> Result<DraftedWeek, WeekStartError> {
     let (week_code, monday, sunday) = iso_week_of(today);
 
@@ -1043,18 +1039,14 @@ fn draft_week_locked(
             day: entry.weekday,
             dish: entry.dish.clone(),
         };
-        content = fast_lane::apply_to_content_with_calendar_owner(
-            &week_code,
-            &content,
-            &op,
-            calendar_owner,
-        )
-        .map_err(|e| WeekStartError::ParkedLost {
-            dish: entry.dish.clone(),
-            reason: match &e {
-                FastLaneError::DayNotFound => "the drafted week has no row for that day".into(),
-                other => other.to_string(),
-            },
+        content = fast_lane::apply_to_content(&week_code, &content, &op).map_err(|e| {
+            WeekStartError::ParkedLost {
+                dish: entry.dish.clone(),
+                reason: match &e {
+                    FastLaneError::DayNotFound => "the drafted week has no row for that day".into(),
+                    other => other.to_string(),
+                },
+            }
         })?;
     }
 
@@ -1079,12 +1071,7 @@ fn draft_week_locked(
                 request: request.clone(),
             });
         }
-        match fast_lane::apply_to_content_with_calendar_owner(
-            &week_code,
-            &content,
-            &op,
-            calendar_owner,
-        ) {
+        match fast_lane::apply_to_content(&week_code, &content, &op) {
             Ok(edited) => {
                 content = edited;
                 preserved.push(PreservedEdit {
@@ -1532,7 +1519,7 @@ mod tests {
              \"Set Tuesday's dinner to homemade pizza.\"",
         )
         .unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, Some("planner")).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
 
         assert_eq!(out.week_code, "2026-W31");
         assert!(out.path.exists(), "no plan file was written");
@@ -1561,7 +1548,7 @@ mod tests {
     fn the_draft_inherits_the_households_shape() {
         let dir = scratch(true);
         let ask = detect("Please draft this week's family plan.").unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
         let written = std::fs::read_to_string(&out.path).unwrap();
         assert!(
             written.contains("## 1. Dinners (planner → cook)"),
@@ -1601,7 +1588,7 @@ mod tests {
              \"Set Tuesday's dinner to homemade pizza.\"",
         )
         .unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
         let written = std::fs::read_to_string(&out.path).unwrap();
         assert!(written.contains("| Tuesday July 28 |"), "{written}");
         assert!(
@@ -1615,7 +1602,7 @@ mod tests {
     fn a_first_ever_week_drafts_from_the_default_shape() {
         let dir = scratch(false);
         let ask = detect("Please draft this week's family plan — start the week.").unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
         let doc = PlanDoc::parse("2026-W31", &std::fs::read_to_string(&out.path).unwrap());
         assert_eq!(doc.meals.len(), 7);
         assert!(doc.covers(MON_W31()));
@@ -1630,7 +1617,7 @@ mod tests {
         let ask = WeekStartAsk {
             carried: vec!["Rebalance the whole week around the travel.".to_string()],
         };
-        let err = draft_week(dir.path(), MON_W31(), &ask, None).unwrap_err();
+        let err = draft_week(dir.path(), MON_W31(), &ask).unwrap_err();
         assert!(
             matches!(err, WeekStartError::CarriedNotUnderstood { .. }),
             "{err}"
@@ -1659,7 +1646,7 @@ mod tests {
              \"Set Tuesday's dinner to homemade pizza.\"",
         )
         .unwrap();
-        let err = draft_week(dir.path(), MON_W31(), &ask, None).unwrap_err();
+        let err = draft_week(dir.path(), MON_W31(), &ask).unwrap_err();
         assert!(
             matches!(err, WeekStartError::AlreadyPlanned { .. }),
             "{err}"
@@ -1677,7 +1664,7 @@ mod tests {
                 "Add olive oil to the shopping list.".to_string(),
             ],
         };
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
         let written = std::fs::read_to_string(&out.path).unwrap();
         let doc = PlanDoc::parse("2026-W31", &written);
         assert!(
@@ -1721,7 +1708,7 @@ These are ideas the family added before the plan was drafted.
         let dir = scratch(true);
         park(dir.path(), W31_SIDECAR);
         let ask = detect("Please draft this week's family plan — start the week.").unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
         let written = std::fs::read_to_string(&out.path).unwrap();
         assert!(
             !written.contains("Dinner suggestions for the week of"),
@@ -1742,7 +1729,7 @@ These are ideas the family added before the plan was drafted.
         let dir = scratch(true);
         park(dir.path(), W31_SIDECAR);
         let ask = detect("Please draft this week's family plan — start the week.").unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
 
         // FROM DISK, not from the return value.
         let doc = PlanDoc::parse("2026-W31", &std::fs::read_to_string(&out.path).unwrap());
@@ -1770,7 +1757,7 @@ These are ideas the family added before the plan was drafted.
              \u{b7} requested by the family \u{b7} recipe written in plans/2026-W31-recipes.md\n",
         );
         let ask = detect("Please draft this week's family plan.").unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
         let written = std::fs::read_to_string(&out.path).unwrap();
         assert!(written.contains("Mushroom risotto"), "{written}");
         for husk in ["requested by", "recipe written", "fits the veg slot", ".md"] {
@@ -1796,7 +1783,7 @@ These are ideas the family added before the plan was drafted.
              - **Monday** (2026-08-10) — Something next month\n",
         );
         let ask = detect("Please draft this week's family plan.").unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
         let doc = PlanDoc::parse("2026-W31", &std::fs::read_to_string(&out.path).unwrap());
         let dish_on = |d: u32| {
             doc.meal_on(NaiveDate::from_ymd_opt(2026, 7, d).unwrap())
@@ -1830,7 +1817,7 @@ These are ideas the family added before the plan was drafted.
              \"Set Tuesday's dinner to homemade pizza.\"",
         )
         .unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
         let doc = PlanDoc::parse("2026-W31", &std::fs::read_to_string(&out.path).unwrap());
         let tue = doc
             .meal_on(NaiveDate::from_ymd_opt(2026, 7, 28).unwrap())
@@ -1850,7 +1837,7 @@ These are ideas the family added before the plan was drafted.
         let dir = scratch(true);
         park(dir.path(), W31_SIDECAR);
         let ask = detect("Please draft this week's family plan.").unwrap();
-        draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        draft_week(dir.path(), MON_W31(), &ask).unwrap();
 
         let note = std::fs::read_to_string(
             dir.path()
@@ -1912,7 +1899,7 @@ These are ideas the family added before the plan was drafted.
              \"Set Tuesday's dinner to homemade pizza.\"",
         )
         .unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
         let written = std::fs::read_to_string(&out.path).unwrap();
         assert!(!written.contains("Workouts for the week"), "{written}");
         assert!(
@@ -1929,7 +1916,7 @@ These are ideas the family added before the plan was drafted.
              \"Set Tuesday's dinner to homemade pizza.\"",
         )
         .unwrap();
-        let out = draft_week(dir.path(), MON_W31(), &ask, None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &ask).unwrap();
         let line = report_line(&out);
         assert!(line.to_lowercase().contains("started"), "{line}");
         assert!(line.to_lowercase().contains("pizza"), "{line}");
@@ -1969,7 +1956,7 @@ These are ideas the family added before the plan was drafted.
                 }
             }
         });
-        draft_week(dir.path(), MON_W31(), &week_ask(), None).unwrap();
+        draft_week(dir.path(), MON_W31(), &week_ask()).unwrap();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         watcher.join().unwrap();
         assert!(
@@ -2008,7 +1995,7 @@ These are ideas the family added before the plan was drafted.
         });
         held.recv().unwrap();
 
-        let refused = draft_week(dir.path(), MON_W31(), &week_ask(), None).unwrap_err();
+        let refused = draft_week(dir.path(), MON_W31(), &week_ask()).unwrap_err();
 
         match &refused {
             WeekStartError::LockUnavailable {
@@ -2029,7 +2016,7 @@ These are ideas the family added before the plan was drafted.
         let _ = go.send(());
         other.join().unwrap();
         // And once the other writer lets go, the same ask lands.
-        let out = draft_week(dir.path(), MON_W31(), &week_ask(), None).unwrap();
+        let out = draft_week(dir.path(), MON_W31(), &week_ask()).unwrap();
         assert!(out.path.exists());
     }
 }

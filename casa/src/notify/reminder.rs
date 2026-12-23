@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic_file::write_atomic;
 use crate::notify::family_plan::{CalendarEvent, PlanDoc};
 use crate::notify::ownership::OwnerMap;
+use crate::notify::plain_apostrophes;
 
 /// The alarm-clock emoji that prefixes a reminder, both in the plan and the DM.
 const ALARM: char = '\u{23f0}';
@@ -168,7 +169,7 @@ pub fn is_reminder_event(event: &str) -> bool {
 
 /// Strip the leading `⏰` emoji and any `Reminder:` label from a plan event so the
 /// DM body reads cleanly. `"⏰ Reminder: Theo PT check-in"` → `"Theo PT check-in"`.
-fn clean_reminder_body(event: &str) -> String {
+pub(super) fn clean_reminder_body(event: &str) -> String {
     let mut s = event.trim();
     // Drop a leading alarm emoji (and stray whitespace).
     s = s.trim_start_matches(ALARM).trim();
@@ -530,7 +531,7 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
         || names_past_day(&low)
         || negates_creation(&low)
         || again_and_again(&low)
-        || parse_reminder_cancel(text).is_some()
+        || parse_reminder_cancel(text, now.date()).is_some()
     {
         return None;
     }
@@ -541,6 +542,9 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
     if scan_civil_date(&low, now.date()) == CivilDateScan::Impossible {
         return None;
     }
+
+    // "Remind me on Friday": of what?
+    let of_something = |intent: &AdHocIntent| !intent.text.is_empty();
 
     // "In 3 days" says when, and is no part of what to do. Behind the "to" it may be just that, if the time
     // was said already: "remind me on Friday at 5 to put the roast in an hour early".
@@ -562,7 +566,8 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
                     due: now.with_nanosecond(0)? + after,
                     text: capitalize(what_to_do(&text)),
                     confirmation: format!("Will do — {} \u{2713}", &low[said]),
-                });
+                })
+                .filter(of_something);
             }
             (Some(now.date() + after), text)
         }
@@ -627,6 +632,7 @@ pub fn parse_reminder_intent(text: &str, now: NaiveDateTime) -> Option<AdHocInte
         text: body,
         confirmation,
     })
+    .filter(of_something)
 }
 
 /// How many minutes from now, and where it says so: "in 20 minutes", "in half an hour", "in two weeks".
@@ -714,7 +720,7 @@ pub fn for_whom(text: &str, writer: &str, people: &[&str]) -> Option<Vec<String>
     }
     let known: Vec<(String, &str)> = [("me".to_string(), writer)]
         .into_iter()
-        .chain(people.iter().map(|name| (name.to_lowercase(), *name)))
+        .chain((people.iter()).map(|name| (plain_apostrophes(name).to_lowercase(), *name)))
         .collect();
     let mut whom = Vec::new();
     while let Some((long, name)) = known
@@ -873,7 +879,12 @@ pub(crate) const CREATION_NEGATIONS: &[&str] = &[
 /// True when `low` (already lowercased) DECLINES a reminder rather than asking
 /// for one. See [`CREATION_NEGATIONS`].
 pub(crate) fn negates_creation(low: &str) -> bool {
-    CREATION_NEGATIONS.iter().any(|n| low.contains(n))
+    // "Forget the reminder" asks for none, and "don't forget to remind me" for one: a helper reads which.
+    // "Remind me at 8 so I don't forget the bins" only says why.
+    let to_forget = low
+        .split_once("remind")
+        .is_some_and(|(before, _)| before.contains("forget"));
+    to_forget || CREATION_NEGATIONS.iter().any(|n| low.contains(n))
 }
 
 /// Verbs that cancel rather than create.
@@ -889,7 +900,6 @@ const CANCEL_VERBS: &[&str] = &[
     "delete",
     "remove",
     "scrap",
-    "forget",
     "undo",
     "unset",
     "drop",
@@ -947,6 +957,32 @@ pub struct CancelRequest {
     pub target: String,
     /// The weekday named, if any.
     pub day: Option<Weekday>,
+    /// The day itself where they named that: "tomorrow" is not the same weekday of another week.
+    pub date: Option<NaiveDate>,
+}
+
+impl CancelRequest {
+    /// Whether a reminder on `date` that says `text` can be the one that is meant: every word that
+    /// says something is in it, and it is on the day that was named, if one was.
+    pub(super) fn can_mean(&self, date: NaiveDate, text: &str) -> bool {
+        let on_that_day = match self.date {
+            Some(day) => date == day,
+            None => self.day.is_none_or(|day| date.weekday() == day),
+        };
+        if !on_that_day {
+            return false;
+        }
+        let text = plain_apostrophes(text).to_ascii_lowercase();
+        let mut words = self
+            .target
+            .split_whitespace()
+            .filter(|w| w.len() > 2)
+            .peekable();
+        if words.peek().is_none() {
+            return self.day.is_some();
+        }
+        words.all(|w| text.contains(w))
+    }
 }
 
 /// Detect "cancel the reminder about the dentist" / "stop reminding me about
@@ -955,26 +991,31 @@ pub struct CancelRequest {
 /// Returns `None` for anything that is not a reminder cancellation, and also for
 /// a cancellation too vague to act on ("cancel my reminders") — the caller then
 /// asks rather than guessing which one to drop.
-pub fn parse_reminder_cancel(text: &str) -> Option<CancelRequest> {
+pub fn parse_reminder_cancel(text: &str, today: NaiveDate) -> Option<CancelRequest> {
     let low = text.to_ascii_lowercase();
     if !low.contains("remind") {
         return None;
     }
+    // "Remind me tomorrow to cancel the gym": that is what they want to be reminded of.
+    let to_do = |i: usize| low[..i].contains("remind ") && low[..i].ends_with(" to ");
     let (idx, verb) = CANCEL_VERBS
         .iter()
         .filter_map(|v| low.find(v).map(|i| (i, *v)))
+        .filter(|(i, _)| !to_do(*i))
         .min_by_key(|(i, _)| *i)?;
     let tail = &low[idx + verb.len()..];
-    let day = named_weekday(tail);
+    let (date, _, kind) = resolve_day(tail, today);
+    let day = (kind != DayKind::None).then(|| date.weekday());
+    let date = (day.is_some() && kind != DayKind::BareWeekday).then_some(date);
     let target = scrub_cancel_noise(tail);
     if target.is_empty() && day.is_none() {
         return None;
     }
-    Some(CancelRequest { target, day })
+    Some(CancelRequest { target, day, date })
 }
 
-/// Strip reminder nouns, day words and connectors off a cancel tail, leaving the
-/// title fragment: "the reminder about the dentist" → "dentist".
+/// Strip reminder nouns, days, times and connectors off a cancel tail, leaving the
+/// title fragment: "the reminder about the dentist at 9am" → "dentist".
 fn scrub_cancel_noise(frag: &str) -> String {
     const NOISE: &[&str] = &[
         "reminder",
@@ -992,7 +1033,6 @@ fn scrub_cancel_noise(frag: &str) -> String {
         "about",
         "for",
         "to",
-        "on",
         "of",
         "please",
         "any",
@@ -1002,20 +1042,13 @@ fn scrub_cancel_noise(frag: &str) -> String {
         "have",
         "we",
         "i",
-        "today",
-        "tonight",
-        "tomorrow",
-        "morning",
-        "afternoon",
-        "evening",
-        "night",
+        "this",
     ];
     frag.split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\''))
         .filter(|w| {
-            !w.is_empty()
-                && !NOISE.contains(w)
-                && !WEEKDAYS.iter().any(|(names, _)| names.contains(w))
+            let bare = w.strip_suffix("'s").unwrap_or(w);
+            !w.is_empty() && !NOISE.contains(w) && !is_timeword(bare)
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -1482,6 +1515,9 @@ fn resolve_time(
         let (t, label) = which_half_of_the_day(t, label, low, now, date);
         return (t, Some(label), true);
     }
+    if contains_word(low, "midnight") {
+        return (nt(0, 0), Some("at 12am".to_string()), true);
+    }
     // Parts of the day.
     if contains_word(low, "morning") {
         return (nt(9, 0), Some("morning".to_string()), true);
@@ -1629,57 +1665,78 @@ fn what_to_do(text: &str) -> &str {
     let Some(remind) = low.find("remind") else {
         return text.trim();
     };
-    // Prefer " to <body>" after the first "remind".
+    // Prefer " to <body>" after the first "remind", and keep a "not" that stands in front of it.
     if let Some(to) = low[remind..].find(" to ") {
-        let body = text[remind + to + 4..].trim();
+        let to = remind + to;
+        let not = [" not", " never"]
+            .iter()
+            .find(|not| low[..to].ends_with(**not));
+        let body = text[not.map_or(to + " to ".len(), |not| to - not.len())..].trim();
         if !body.is_empty() {
             return body;
         }
     }
-    let rest = text[remind + "remind".len()..].trim();
+    let rest = remind + "remind".len();
+    let noun = low[rest..].starts_with("er"); // "reminder: dentist"
+    let rest = if noun { rest + "er".len() } else { rest };
+    let rest = text[rest..].trim_start_matches(':').trim();
     let me = rest
         .get(..2)
         .is_some_and(|me| me.eq_ignore_ascii_case("me"));
     if me { rest[2..].trim() } else { rest }
 }
 
+/// Whether `w` (already lowercased) is a day, a part of one or a time, or stands in front of it.
+fn is_timeword(w: &str) -> bool {
+    matches!(
+        w,
+        "today"
+            | "tonight"
+            | "tomorrow"
+            | "morning"
+            | "afternoon"
+            | "evening"
+            | "night"
+            | "noon"
+            | "midnight"
+            | "at"
+            | "on"
+            | "next"
+    ) || WEEKDAYS.iter().any(|(names, _)| names.contains(&w))
+        || meridiem(w).is_some()
+        || parse_time_token(w)
+            .is_some_and(|_| w.contains(':') || w.ends_with("am") || w.ends_with("pm"))
+}
+
 /// Remove trailing/leading day+time words so the body reads cleanly.
 fn strip_trailing_time(body: &str) -> String {
     let mut words: Vec<&str> = body.split_whitespace().collect();
-    let is_timeword = |w: &str| {
-        let w = w
-            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-            .to_ascii_lowercase();
-        matches!(
-            w.as_str(),
-            "today"
-                | "tonight"
-                | "tomorrow"
-                | "morning"
-                | "afternoon"
-                | "evening"
-                | "night"
-                | "noon"
-                | "at"
-                | "on"
-                | "next"
-        ) || WEEKDAYS
-            .iter()
-            .any(|(names, _)| names.contains(&w.as_str()))
+    let bare = |w: &str| {
+        w.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_ascii_lowercase()
+    };
+    let says_when = |w: &str| {
+        let w = bare(w);
+        is_timeword(&w)
             // The pieces of a spelled-out date, so "call the dentist on Monday,
             // August 3, 2026 at 9:00 a.m." files as "Call the dentist".
             || month_number(&w).is_some()
             || year_number(&w).is_some()
             || day_number(&w).is_some()
-            || meridiem(&w).is_some()
-            || parse_time_token(&w)
-                .is_some_and(|_| w.contains(':') || w.ends_with("am") || w.ends_with("pm"))
+    };
+    // "A reminder for Friday: call Theo", but not "for 3 eggs".
+    let for_a_time = |words: &[&str]| match words {
+        [first, next, ..] if first.eq_ignore_ascii_case("for") => {
+            let next = bare(next);
+            is_timeword(&next) || month_number(&next).is_some()
+        }
+        _ => false,
     };
     // Trim from both ends only (keep interior words intact).
-    while words.first().is_some_and(|w| is_timeword(w)) {
+    while words.first().is_some_and(|w| says_when(w)) || for_a_time(&words) {
         words.remove(0);
     }
-    while words.last().is_some_and(|w| is_timeword(w)) {
+    while words.last().is_some_and(|w| says_when(w)) {
         words.pop();
     }
     words.join(" ")
@@ -1801,36 +1858,16 @@ impl AdHocStore {
         true
     }
 
-    /// The PENDING reminders a cancel request matches, as of `now`.
+    /// The PENDING reminders a cancel request matches, as of `now`
+    /// ([`CancelRequest::can_mean`]).
     ///
-    /// Fuzzy on the title: every significant word of the fragment must appear in
-    /// the reminder text. An already-fired/elapsed reminder is never a match —
-    /// there is nothing left to cancel — and neither is one on another weekday
-    /// when a day was named. Returning the matches (rather than removing them)
-    /// lets the caller ASK when more than one qualifies.
+    /// An already-fired/elapsed reminder is never a match — there is nothing left to
+    /// cancel. Returning the matches (rather than removing them) lets the caller ASK
+    /// when more than one qualifies.
     pub fn matching(&self, req: &CancelRequest, now: NaiveDateTime) -> Vec<&Reminder> {
         self.reminders
             .iter()
-            .filter(|r| {
-                if r.due <= now {
-                    return false;
-                }
-                if let Some(wd) = req.day {
-                    if r.due.date().weekday() != wd {
-                        return false;
-                    }
-                }
-                let text = r.text.to_ascii_lowercase();
-                let mut words = req
-                    .target
-                    .split_whitespace()
-                    .filter(|w| w.len() > 2)
-                    .peekable();
-                if words.peek().is_none() {
-                    return req.day.is_some();
-                }
-                words.all(|w| text.contains(w))
-            })
+            .filter(|r| r.due > now && req.can_mean(r.due.date(), &r.text))
             .collect()
     }
 
@@ -2146,6 +2183,18 @@ mod tests {
                 "today at 7pm",
             ),
             (
+                "remind me at midnight to stop the dryer",
+                dt(2026, 12, 17, 0, 0),
+                "Stop the dryer",
+                "tomorrow at 12am",
+            ),
+            (
+                "remind me to stop the dryer on Friday at midnight",
+                dt(2026, 12, 18, 0, 0),
+                "Stop the dryer",
+                "Friday at 12am",
+            ),
+            (
                 "remind me tomorrow at 7 to leave",
                 dt(2026, 12, 17, 7, 0),
                 "Leave",
@@ -2189,6 +2238,51 @@ mod tests {
                 (due, text, format!("Will do — {promise} \u{2713}")),
                 "{said}"
             );
+        }
+    }
+
+    #[test]
+    fn it_says_what_was_said() {
+        for (said, text) in [
+            (
+                "remind me tomorrow morning not to eat before the blood test",
+                "Not to eat before the blood test",
+            ),
+            (
+                "remind me tonight never to lend him the car",
+                "Never to lend him the car",
+            ),
+            (
+                "remind me on Friday to tell Theo not to park there",
+                "Tell Theo not to park there",
+            ),
+            ("reminder: dentist on Friday at 10am", "Dentist"),
+            (
+                "Reminder: pick up the dry cleaning tomorrow",
+                "Pick up the dry cleaning",
+            ),
+            ("remind erica about the vet tomorrow", "Erica about the vet"),
+            ("set a reminder for Friday: call Theo", "Call Theo"),
+            (
+                "remind me tomorrow to ask what it is for",
+                "Ask what it is for",
+            ),
+        ] {
+            let intent = parse_reminder_intent(said, dt(2026, 7, 12, 10, 0)).expect(said);
+            assert_eq!(intent.text, text, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_reminder_of_nothing_is_not_set() {
+        for said in [
+            "remind me on Friday",
+            "remind me in 20 minutes",
+            "set a reminder for tomorrow",
+            "can you set me a reminder for 5pm?",
+        ] {
+            let intent = parse_reminder_intent(said, dt(2026, 7, 12, 10, 0));
+            assert_eq!(intent, None, "{said}: a helper asks of what");
         }
     }
 
@@ -2559,7 +2653,8 @@ mod tests {
         .expect("naming who to remind is still a reminder request");
         assert_eq!(named.due, dt(2026, 8, 3, 9, 0));
         // CONTROL: an explicit cancellation is still recognised AS a cancellation.
-        let cancel = parse_reminder_cancel("Do not remind me about the dentist").expect("cancel");
+        let cancel = parse_reminder_cancel("Do not remind me about the dentist", now.date())
+            .expect("cancel");
         assert_eq!(cancel.target, "dentist");
     }
 
@@ -2615,21 +2710,135 @@ mod tests {
             "delete the reminder to defrost the trout on Thursday",
             "remove my Friday reminder",
             "stop reminding me about the bins tomorrow",
-            "forget the reminder about the dentist Thursday morning",
         ] {
             assert!(
                 parse_reminder_intent(msg, now).is_none(),
                 "{msg:?} created a reminder instead of cancelling one"
             );
             assert!(
-                parse_reminder_cancel(msg).is_some(),
+                parse_reminder_cancel(msg, now.date()).is_some(),
                 "{msg:?} should parse as a cancellation"
             );
         }
         // Too vague to act on → no request at all, so the caller asks.
-        assert!(parse_reminder_cancel("cancel my reminders").is_none());
+        assert!(parse_reminder_cancel("cancel my reminders", now.date()).is_none());
         // Not about reminders at all.
-        assert!(parse_reminder_cancel("cancel Thursday's dinner").is_none());
+        assert!(parse_reminder_cancel("cancel Thursday's dinner", now.date()).is_none());
+    }
+
+    #[test]
+    fn to_forget_neither_cancels_a_reminder_nor_sets_one() {
+        let now = dt(2026, 7, 12, 10, 0);
+        for msg in [
+            "don't forget to remind me about the dentist on Thursday",
+            "forget the reminder about the dentist Thursday morning",
+        ] {
+            assert_eq!(parse_reminder_cancel(msg, now.date()), None, "{msg:?}");
+            assert_eq!(parse_reminder_intent(msg, now), None, "{msg:?}");
+        }
+        for (msg, text) in [
+            (
+                "remind me on Thursday at 9 to call the dentist so I don't forget",
+                "Call the dentist so I don't forget",
+            ),
+            (
+                "remind me at 9pm to take my pills, I always forget to",
+                "Take my pills, I always forget to",
+            ),
+            (
+                "remind me at 8pm so I don't forget the bins",
+                "So I don't forget the bins",
+            ),
+            (
+                "remind me tonight not to forget my keys",
+                "Not to forget my keys",
+            ),
+        ] {
+            assert_eq!(parse_reminder_cancel(msg, now.date()), None, "{msg:?}");
+            let intent = parse_reminder_intent(msg, now).expect(msg);
+            assert_eq!(intent.text, text, "{msg:?}");
+        }
+    }
+
+    #[test]
+    fn a_day_in_it_says_which_one_and_a_time_is_no_part_of_its_name() {
+        let now = dt(2026, 7, 30, 17, 30); // a Thursday
+        for (msg, target, day) in [
+            ("cancel tomorrow's reminder", "", Some(Weekday::Fri)),
+            ("cancel my reminder for tomorrow", "", Some(Weekday::Fri)),
+            (
+                "cancel tonight's reminder about the bins",
+                "bins",
+                Some(Weekday::Thu),
+            ),
+            ("delete Monday's reminder", "", Some(Weekday::Mon)),
+            ("cancel this Friday's reminder", "", Some(Weekday::Fri)),
+            (
+                "cancel the reminder to call the vet at 9am",
+                "call vet",
+                None,
+            ),
+            (
+                "do not remind me to call the vet next Monday at 9:00 a.m.",
+                "call vet",
+                Some(Weekday::Mon),
+            ),
+        ] {
+            let request = parse_reminder_cancel(msg, now.date()).expect(msg);
+            assert_eq!((request.target.as_str(), request.day), (target, day));
+        }
+    }
+
+    #[test]
+    fn tomorrow_is_not_the_same_day_next_week() {
+        let now = dt(2026, 7, 30, 17, 30); // a Thursday
+        let mut store = AdHocStore::default();
+        for (text, due) in [
+            ("Call the vet", dt(2026, 8, 7, 9, 0)),
+            ("Pay the rent", dt(2026, 8, 3, 9, 0)),
+        ] {
+            let (text, confirmation) = (text.to_string(), String::new());
+            let intent = AdHocIntent {
+                due,
+                text,
+                confirmation,
+            };
+            store.add(intent_to_reminder(&intent, "Theo", "otto"));
+        }
+        for (said, gone) in [
+            ("cancel tomorrow's reminder", None),
+            ("cancel tonight's reminder about the vet", None),
+            ("cancel Monday's reminder", Some("Pay the rent")),
+            ("cancel my Friday reminder", Some("Call the vet")),
+        ] {
+            let wish = parse_reminder_cancel(said, now.date()).expect(said);
+            let found = store.cancel(&wish, now).expect("no more than one");
+            assert_eq!(found.map(|r| r.text).as_deref(), gone, "{said}");
+        }
+    }
+
+    #[test]
+    fn to_cancel_something_can_be_what_the_reminder_is_about() {
+        let now = dt(2026, 7, 30, 17, 30);
+        for (msg, text) in [
+            (
+                "remind me tomorrow at 9 to cancel the gym",
+                "Cancel the gym",
+            ),
+            ("remind me to clear up tomorrow", "Clear up"),
+        ] {
+            assert_eq!(parse_reminder_cancel(msg, now.date()), None, "{msg:?}");
+            let intent = parse_reminder_intent(msg, now).expect(msg);
+            assert_eq!(intent.text, text, "{msg:?}");
+        }
+        for msg in [
+            "my reminder for tomorrow at 9, please delete it",
+            "the reminder about the bins tomorrow, cancel it",
+            "you don't have to remind me tomorrow at 9, cancel that one",
+            "I want to cancel the reminder about the bins tomorrow",
+        ] {
+            assert_eq!(parse_reminder_intent(msg, now), None, "{msg:?}");
+        }
     }
 
     #[test]
@@ -2651,7 +2860,8 @@ mod tests {
             });
         }
 
-        let req = parse_reminder_cancel("cancel the reminder about the dentist").unwrap();
+        let req =
+            parse_reminder_cancel("cancel the reminder about the dentist", now.date()).unwrap();
         let gone = store
             .cancel(&req, now)
             .expect("unambiguous")
@@ -2660,11 +2870,12 @@ mod tests {
         assert_eq!(store.reminders.len(), 2);
 
         // An elapsed reminder has nothing left to cancel.
-        let elapsed = parse_reminder_cancel("cancel the reminder about the deposit").unwrap();
+        let elapsed =
+            parse_reminder_cancel("cancel the reminder about the deposit", now.date()).unwrap();
         assert_eq!(store.cancel(&elapsed, now), Ok(None));
 
         // A day-only cancel picks the reminder on that day.
-        let friday = parse_reminder_cancel("delete my Friday reminder").unwrap();
+        let friday = parse_reminder_cancel("delete my Friday reminder", now.date()).unwrap();
         assert_eq!(
             store
                 .cancel(&friday, now)
@@ -2673,6 +2884,26 @@ mod tests {
                 .text,
             "Defrost the trout"
         );
+    }
+
+    /// What a phone wrote is on file with its own apostrophe, and so may be a name in the household.
+    #[test]
+    fn another_apostrophe_is_no_other_word() {
+        let now = dt(2026, 7, 12, 10, 0);
+        let intent = parse_reminder_intent("remind me on Thursday to get Mom\u{2019}s pills", now);
+        let mut store = AdHocStore::default();
+        store.add(intent_to_reminder(&intent.unwrap(), "Theo", "otto"));
+        let req =
+            parse_reminder_cancel("cancel the reminder about mom's pills", now.date()).unwrap();
+        let gone = store.cancel(&req, now).unwrap().expect("a hit");
+        assert_eq!(gone.text, "Get Mom\u{2019}s pills");
+
+        let whom = for_whom(
+            "remind D'Arcy on Friday to pack",
+            "Clara",
+            &["D\u{2019}Arcy"],
+        );
+        assert_eq!(whom, Some(vec!["D\u{2019}Arcy".to_string()]));
     }
 
     #[test]
@@ -2692,7 +2923,8 @@ mod tests {
                 source: ReminderSource::AdHoc,
             });
         }
-        let req = parse_reminder_cancel("cancel the reminder about the dentist").unwrap();
+        let req =
+            parse_reminder_cancel("cancel the reminder about the dentist", now.date()).unwrap();
         assert_eq!(store.cancel(&req, now), Err(2));
         assert_eq!(
             store.reminders.len(),

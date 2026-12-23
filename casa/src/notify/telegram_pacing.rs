@@ -8,6 +8,7 @@
 //! restart, nor fire four separate roster replies for a rapid burst.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 /// Default staleness threshold: a message sent more than this many seconds
 /// before the listener started is treated as backlog, not a live turn.
@@ -47,15 +48,15 @@ pub fn backlog_skipped_line() -> String {
 /// **Pending-only coalescing (BUG 2 fix, 2026-07-12).** Coalescing is valid ONLY
 /// while the prior turn is still *pending* — elected but not yet sent. The window
 /// exists to swallow a rapid flurry that lands during composition, not to swallow
-/// a genuine follow-up that arrives *after* the bots already answered. Once a
-/// turn's reply has been sent, the caller MUST record it via
-/// [`mark_collective_sent`] / [`mark_named_sent`]; the next message then starts a
+/// a genuine follow-up that arrives *after* the bots already answered. A named turn
+/// is over when its [`Busy`] is dropped; for a collective one the caller MUST say so
+/// with [`BurstCoalescer::mark_collective_sent`]. The next message then starts a
 /// fresh turn regardless of the 30 s window. This is the live failure where
 /// "why they don't reply?" arrived 21 s after the previous reply had already gone
 /// out and was wrongly logged "concierge coalesced (burst)" — no answer at all.
 ///
 /// The window still bounds a *pending* turn: if a turn is admitted but never
-/// marked sent (a composer that hangs), a later message beyond `window_secs`
+/// ends (a composer that hangs), a later message beyond `window_secs`
 /// still admits, so the group is never muted indefinitely by a stuck turn.
 #[derive(Debug, Clone)]
 pub struct BurstCoalescer {
@@ -114,7 +115,7 @@ impl BurstCoalescer {
     /// Decide whether a **named** reply to `agent` should proceed at `now`.
     /// Same pending-only anchoring as [`admit_collective`], keyed per agent so a
     /// burst to Nora coalesces without muting a message to Bruno.
-    pub fn admit_named(&mut self, agent: &str, now: i64) -> bool {
+    fn admit_named(&mut self, agent: &str, now: i64) -> bool {
         let admit = match self.last_named.get(agent) {
             Some(&prev)
                 if self.named_pending.contains(agent)
@@ -135,7 +136,7 @@ impl BurstCoalescer {
     /// ending its pending turn. A subsequent [`admit_named`] for the same agent
     /// then starts a fresh turn regardless of the window. A no-op if the agent has
     /// no pending turn.
-    pub fn mark_named_sent(&mut self, agent: &str) {
+    fn mark_named_sent(&mut self, agent: &str) {
         self.named_pending.remove(agent);
     }
 }
@@ -143,6 +144,31 @@ impl BurstCoalescer {
 impl Default for BurstCoalescer {
     fn default() -> Self {
         Self::new(DEFAULT_BURST_SECS)
+    }
+}
+
+/// A helper is at a message. Whoever deals with it holds this, and the helper is free
+/// for the next one as soon as it is dropped, whichever way that comes about.
+pub struct Busy {
+    helpers: Arc<Mutex<BurstCoalescer>>,
+    agent: String,
+}
+
+impl Busy {
+    /// `None` while `agent` is still at an earlier message, whose answer is for this one too.
+    pub fn with(helpers: &Arc<Mutex<BurstCoalescer>>, agent: &str, now: i64) -> Option<Self> {
+        let free = helpers.lock().unwrap().admit_named(agent, now);
+        free.then(|| Self {
+            helpers: helpers.clone(),
+            agent: agent.to_string(),
+        })
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut helpers = self.helpers.lock().unwrap_or_else(|e| e.into_inner());
+        helpers.mark_named_sent(&self.agent);
     }
 }
 
@@ -239,6 +265,24 @@ mod tests {
             c.admit_named("otto", 11_48_36),
             "a follow-up after the reply was SENT must start a new turn"
         );
+    }
+
+    #[test]
+    fn a_helper_is_free_again_whichever_way_a_message_is_dealt_with() {
+        let helpers = Arc::new(Mutex::new(BurstCoalescer::new(30)));
+        // At once, by whoever does not even know that somebody is busy.
+        drop(Busy::with(&helpers, "otto", 100).expect("free"));
+        let busy = Busy::with(&helpers, "otto", 105).expect("free again after five seconds");
+
+        // By an answer that takes a while.
+        assert!(Busy::with(&helpers, "otto", 106).is_none(), "still at it");
+        assert!(Busy::with(&helpers, "nora", 106).is_some(), "she is not");
+        let answer = std::thread::spawn(move || {
+            let _busy = busy;
+            panic!("and nothing comes of it");
+        });
+        assert!(answer.join().is_err());
+        assert!(Busy::with(&helpers, "otto", 107).is_some());
     }
 
     #[test]

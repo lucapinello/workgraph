@@ -45,6 +45,33 @@ class Chat(HouseTest):
         self.assertIn("You: Fish or noodles?\n", self.told("chat")[-1])
         says("and with what?", BEN, "With lemon.")
 
+    def test_what_is_written_right_after_something_was_done_at_once(self):
+        """Nobody is named in it, so the house chooses who answers. She was taken for busy for half a minute."""
+        noted = lambda: [m.bot for m in self.telegram.to(GROUP) if "Will do" in m.text]
+        self.telegram.writes(SAM, ADA, "remind me tomorrow at 9am to call the vet", group=GROUP)
+        self.until("Ada has noted it", lambda: noted() == [ADA])
+        self.telegram.writes(SAM, ADA, "remind me tomorrow at 10am to pay the milkman", group=GROUP)
+        self.until("and the next one", lambda: noted() == [ADA, ADA], 20)
+        self.says_in_the_group("What's on today?", ADA, "Nothing today.")
+
+    def test_an_apostrophe_as_a_phone_types_it(self):
+        """It is not the one of a keyboard, and the rules know only that: "don’t add milk" was "add milk"."""
+        said = "Ben, don’t add milk to the shopping list"
+        left_off = "Holding off on milk — say the word and it goes on the shopping list. 🛒"
+        for way, chat, writes in (
+            ("to Ben alone", SAM, lambda: self.telegram.writes(SAM, BEN, said)),
+            ("in the group", GROUP, lambda: self.telegram.writes(SAM, ADA, said, group=GROUP)),
+            ("on the website", GROUP, lambda: self.asks_on_the_website(said)),
+        ):
+            with self.subTest(way):
+                heard = lambda: [m.text for m in self.telegram.to(chat)]
+                before = len(heard())
+                writes()
+                self.until(way, lambda: len(heard()) > before)
+                self.assertEqual(heard()[-1], left_off)
+        self.assertFalse((self.root / ".casa/shopping").exists(), "nobody wants milk")
+        self.assertEqual(len(self.on_the_website(said)), 1, "and it is shown as Sam wrote it")
+
     def test_a_conversation_with_a_helper_lasts_ten_minutes(self):
         """As long as on the website. After that a word in the group is the family's own again."""
         says = self.says_in_the_group
@@ -227,7 +254,7 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
 
 
     def test_a_dinner_is_changed_when_the_house_is_told_to_and_whoever_plans_the_meals_says_so(self):
-        """On the website a dinner is changed at once. A question, a workout and two days are no dinner to change."""
+        """On the website a dinner is changed at once. A question, a workout, two days and the laundry are no dinner."""
         today = datetime.date.today()
         monday = today - datetime.timedelta(days=today.weekday())
         day, next_day = f"{today:%A}", f"{today + datetime.timedelta(days=1):%A}"
@@ -247,6 +274,10 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
             f"don't make {day} pizza",
             f"change {day}'s workout to yoga",  # it was the dinner "yoga"
             f"make {day} the same as {next_day}",  # it was the dinner "same as"
+            f"do the laundry on {day}",  # it was the dinner "laundry"
+            f"we are going to the lake on {day}",
+            f"have grandma over on {day}",
+            f"set {day}'s dinner to grandma's special",  # food, and only a helper knows that
         ):
             self.asks_on_the_website(asked)
             self.assertEqual(plan.read_text(), as_it_was, asked)

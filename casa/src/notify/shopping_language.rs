@@ -948,9 +948,9 @@ static NEGATION_CANCEL_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
             r"(?i)\b(?:we\s+)?(?:don't|do\s+not|dont)\s+need\s+(.+?)(?:\s+(?:any\s*more|anymore|after\s+all|now))?$",
         )
         .expect("valid cancel regex 2"),
-        // "never mind the olive oil" / "forget the batteries" / "skip the oats"
+        // "never mind the olive oil" / "skip the oats"
         Regex::new(
-            r"(?i)\b(?:never\s*mind|nevermind|forget|skip|cancel)\s+(?:about\s+)?(?:the\s+|that\s+|those\s+)?(.+)$",
+            r"(?i)\b(?:never\s*mind|nevermind|skip|cancel)\s+(?:about\s+)?(?:the\s+|that\s+|those\s+)?(.+)$",
         )
         .expect("valid cancel regex 3"),
     ]
@@ -1327,6 +1327,18 @@ mod tests {
         let neg = detect_negation("never mind the olive oil").expect("a cancel");
         assert_eq!(neg.kind, NegationKind::Cancel);
         assert_eq!(neg.item, "olive oil");
+    }
+
+    #[test]
+    fn what_is_not_to_be_forgotten_is_not_withdrawn() {
+        for said in [
+            "don't forget the eggs",
+            "please dont forget olive oil",
+            "don't forget to add milk to the shopping list",
+            "forget the eggs",
+        ] {
+            assert_eq!(detect_negation(said), None, "{said:?}");
+        }
     }
 
     // ---- an action sentence is not a list row (task shopping-engine-half) ----

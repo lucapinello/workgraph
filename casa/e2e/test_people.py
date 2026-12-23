@@ -39,11 +39,12 @@ class Questions(HouseTest):
         asking = self.add("Ada here - what should we bring on Sunday?", "--assign", "Sam")
         message = self.asked("Sunday")
         self.assertIn("force_reply", message.markup)
-        self.telegram.types(message, "lemon cake and two chairs")
+        said = "lemon cake and two chairs, but don’t bring the dog"  # with a phone's apostrophe
+        self.telegram.types(message, said)
         self.until_done(asking, f"{asking}-answered")
         self.until("Sam reads that it arrived", lambda: self.newest().startswith("Got it"))
         [told] = self.told(f"{asking}-answered")
-        self.assertIn("lemon cake and two chairs", told)
+        self.assertIn(said, told)
         self.assertIn("Make it so.", told, "what the house does with an answer")
 
     def test_whoever_asks_also_writes(self):

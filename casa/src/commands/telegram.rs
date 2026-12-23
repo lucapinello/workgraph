@@ -14,7 +14,6 @@ use crate::casa::door::Door;
 use crate::casa::reply_delivery::{FamilyReplyDelivery, GuardPolicy, MirrorOutcome, ReplyScope};
 use crate::casa::telegram_photo::handle_photo_shopping_turn;
 use crate::house::{again, people, website};
-use crate::notify::NotificationChannel;
 use crate::notify::casa_feed;
 use crate::notify::config::NotifyConfig;
 use crate::notify::fast_lane;
@@ -29,6 +28,7 @@ use crate::notify::telegram_group::{
     parse_at_mention_tokens, resolve_mentioned_bot,
 };
 use crate::notify::telegram_voice;
+use crate::notify::{NotificationChannel, plain_apostrophes};
 
 /// Loopback gateway endpoint the web-identity `/start login_<nonce>` gate POSTs
 /// the verified telegram id to. One-directional and token-free: the gateway takes
@@ -664,11 +664,11 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
         use crate::notify::telegram_pacing;
         let listener_start = chrono::Utc::now().timestamp();
         let mut backlog_notified = false;
-        // Shared so the OFF-LOOP conversation turn (spawned below) can mark its
-        // reply *sent* when it completes — that ends the pending turn so a genuine
-        // follow-up arriving after the answer is a NEW turn, never coalesced away
-        // (BUG 2, the 2026-07-12 swallowed "why they don't reply?"). Locked only
-        // for the trivial admit/mark calls, never across an `.await`.
+        // Shared so the OFF-LOOP conversation turn (spawned below) can end its
+        // pending turn when it completes, so that a genuine follow-up arriving after
+        // the answer is a NEW turn, never coalesced away (BUG 2, the 2026-07-12
+        // swallowed "why they don't reply?"). Locked only for the trivial admit/mark
+        // calls, never across an `.await`.
         let coalescer =
             std::sync::Arc::new(std::sync::Mutex::new(telegram_pacing::BurstCoalescer::default()));
 
@@ -811,6 +811,10 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 }
             }
 
+            // What is kept and shown of it. From here on `msg.body` is what the rules read.
+            let mut typed = msg.body.clone();
+            msg.body = plain_apostrophes(&typed);
+
             // Mirror the inbound GROUP message to the conversation pane's feed.
             // Only group/supergroup text messages (not 1:1 DMs, not button
             // presses) — the pane is "our end of the family group chat". This
@@ -833,7 +837,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 let src_id = match (msg.chat_id.as_deref(), msg.sent_at) {
                     (Some(cid), Some(date)) => {
                         let sender = msg.sender_id.as_deref().unwrap_or(msg.sender.as_str());
-                        Some(casa_feed::source_id(cid, sender, date, &msg.body))
+                        Some(casa_feed::source_id(cid, sender, date, &typed))
                     }
                     _ => None,
                 };
@@ -854,7 +858,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 let entry = casa_feed::group_entry(
                     &family_delivery.personas,
                     &feed_sender,
-                    &msg.body,
+                    &typed,
                     casa_feed::now_ms(),
                     src_id,
                 )
@@ -1088,7 +1092,8 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                         // ordinary typed message. NO `continue` — fall through to
                         // the UNCHANGED pipeline below (command gate, election,
                         // routing, fast lane, composer), which all read `msg.body`.
-                        msg.body = text;
+                        msg.body = plain_apostrophes(&text);
+                        typed = text;
                         msg.voice_file_id = None;
                     }
                     Ok(telegram_voice::TranscribeResult::Failed(failure)) => {
@@ -1266,11 +1271,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 ),
             );
 
-            // If the concierge (auto-routed otto) case admits below, this holds
-            // the agent id so the spawned turn can mark its reply sent (BUG 2).
-            let mut coalesced_named_agent: Option<String> = None;
-
-            let (route_channel, route_body) = match election {
+            let (route_channel, route_body, busy) = match election {
                 Election::Silence(_) => {
                     // Small-talk / no-chat-id / no-voice — bots stay quiet. The
                     // decision line above already recorded the reason.
@@ -1367,17 +1368,16 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                     // DOMAIN-elected auto-route (an unaddressed ask sent to its
                     // domain owner's voice) is the same kind of auto-routed team
                     // ask as the concierge case, so it coalesces the same way.
+                    let mut busy = None;
                     if matches!(
                         addressed_by,
                         crate::notify::telegram_group::AddressedBy::Concierge
                             | crate::notify::telegram_group::AddressedBy::Domain(_)
                     ) {
                         let agent = bot.agent_id.as_deref().unwrap_or(&bot.bot_id);
-                        if !coalescer
-                            .lock()
-                            .unwrap()
-                            .admit_named(agent, chrono::Utc::now().timestamp())
-                        {
+                        let now = chrono::Utc::now().timestamp();
+                        busy = telegram_pacing::Busy::with(&coalescer, agent, now);
+                        if busy.is_none() {
                             println!(
                                 "[{}] concierge coalesced (burst) — msg {}",
                                 chrono::Utc::now().format("%H:%M:%S"),
@@ -1385,13 +1385,10 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                             );
                             continue;
                         }
-                        // Remember the admitted agent so the spawned turn below can
-                        // mark its reply sent when it finishes composing (BUG 2).
-                        coalesced_named_agent = Some(agent.to_string());
                     }
-                    (bot.channel_type.clone(), body.clone())
+                    (bot.channel_type.clone(), body.clone(), busy)
                 }
-                Election::Private => (msg.channel.clone(), msg.body.clone()),
+                Election::Private => (msg.channel.clone(), msg.body.clone(), None),
             };
 
             // Family command with a leading @mention (e.g. "@otto /shopping").
@@ -1440,6 +1437,9 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
             } else {
                 None
             };
+            // An answer is kept as they typed it. In the group a name may stand in front of it.
+            let is_private = matches!(msg.chat_type.as_deref(), Some("private") | None);
+            let answer = if is_private { &typed } else { &route_body };
             if let Some(cmd) = operator_cmd {
                 println!(
                     "[{}] Command from {}: {}",
@@ -1463,8 +1463,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 {
                     eprintln!("Failed to send response: {e}");
                 }
-            } else if answers_a_question(&workgraph_dir, channel, &msg, &auth_sender, &route_body)
-            {
+            } else if answers_a_question(&workgraph_dir, channel, &msg, &auth_sender, answer) {
                 if let Err(e) = family_delivery
                     .send(reply_scope, channel.bot_id(), &reply_target, GOT_IT)
                     .await
@@ -1487,7 +1486,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                     &workgraph_dir,
                     &route_channel,
                     &auth_sender,
-                    &route_body,
+                    answer,
                 ) {
                     InboundOutcome::Confirmed { name, routed_task } => {
                         // A bound-but-unconfirmed human replied YES — the
@@ -1787,12 +1786,9 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                             ReplyScope::Private
                         };
                         let family_delivery_owned = family_delivery.clone();
-                        // Hand the coalescer + admitted agent into the spawn so it
-                        // marks the reply *sent* when it finishes — ending the
-                        // pending turn so the next follow-up is a new turn (BUG 2).
-                        let coalescer_spawn = coalescer.clone();
-                        let coalesced_agent_spawn = coalesced_named_agent.clone();
                         tokio::spawn(async move {
+                            // Until the answer is there, or nothing came of it.
+                            let _busy = busy;
                             let base = convo::BotReplySink::new(cfg_owned.clone());
                             let sink = family_delivery_owned.wrap(
                                 base,
@@ -1823,14 +1819,6 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                                     chrono::Utc::now().format("%H:%M:%S"),
                                     sender,
                                 ),
-                            }
-                            // The turn is done (reply sent, or failed fast into the
-                            // glitched follow-up) — end its pending window so a
-                            // genuine follow-up to the concierge is a NEW turn, not
-                            // coalesced away (BUG 2). Only set for the concierge
-                            // case; None for 1:1 / named turns that never coalesced.
-                            if let Some(agent) = coalesced_agent_spawn {
-                                coalescer_spawn.lock().unwrap().mark_named_sent(&agent);
                             }
                         });
                     }
@@ -2088,20 +2076,15 @@ fn try_reminder_readback(
 }
 
 /// Detect a "cancel the reminder about …" request and drop the ONE pending
-/// ad-hoc reminder it names, returning the one-line confirmation.
+/// reminder it names, returning the one-line confirmation. It can stand in the
+/// week's plan as well as among those somebody asked for, so both are looked
+/// through ([`fast_lane::cancel_one_reminder`]). When it can mean more than one,
+/// nothing goes, and what comes back is the question which one.
 ///
-/// Returns `None` — leaving the turn to the composer, which can ask — when the
-/// text is not a cancellation, when it matches no pending reminder, or when it
-/// matches more than one. It never creates anything: this runs BEFORE
-/// [`try_register_reminder`] precisely so a cancel phrase cannot be filed as a
-/// brand-new reminder (date-reminder-fail (c)).
-///
-/// AMBIGUITY IS DECIDED ACROSS BOTH SURFACES, NOT JUST THIS ONE (task
-/// cross-surface-reminder). The same words can name a `⏰ Reminder` row in the week
-/// plan as easily as an ad-hoc one, and this lane sees only the ad-hoc store — so
-/// "the one match" it used to act on could be one of two live reminders, and the
-/// family got "Cancelled — …" for a reminder they still had. It now surveys the
-/// plan too and stands down unless the ad-hoc row is the ONLY candidate anywhere.
+/// Returns `None` — leaving the turn to the composer — when the text is not a
+/// cancellation or when it matches no pending reminder. It never creates
+/// anything: this runs BEFORE [`try_register_reminder`] precisely so a cancel
+/// phrase cannot be filed as a brand-new reminder (date-reminder-fail (c)).
 ///
 /// SOMEBODY ELSE'S REMINDER. This is said in a private chat, so nobody else reads the
 /// "Cancelled". Anybody of the family may still take any reminder off, as they may read each
@@ -2114,38 +2097,18 @@ fn try_cancel_reminder(
     body: &str,
     now: chrono::NaiveDateTime,
 ) -> Option<String> {
-    use crate::notify::reminder::{self, AdHocStore};
+    use worksgood::agency::TelegramBindingMap;
 
-    let req = reminder::parse_reminder_cancel(body)?;
+    let req = crate::notify::reminder::parse_reminder_cancel(body, now.date())?;
     let root = project_root(workgraph_dir);
-
-    // ONE unambiguous target across both surfaces, or nothing goes. A plan row in
-    // the count means this lane is not the one to act: the fast lane owns the plan
-    // surface and will either remove that row or ask, and either way it must not
-    // find the ad-hoc reminder already deleted underneath it.
-    let survey = crate::notify::fast_lane::cancel_candidates(&root, &req.target, req.day, now);
-    if survey.total() != 1 || survey.adhoc != 1 {
-        return None;
-    }
-
-    let path = AdHocStore::path(&root);
-    let mut store = AdHocStore::load(&path);
-    let cancelled = match store.cancel(&req, now) {
-        Ok(Some(r)) => r,
-        // Nothing pending matches, or several do — the composer asks rather than
-        // dropping the wrong one.
-        Ok(None) | Err(_) => return None,
+    let bindings = TelegramBindingMap::load(&workgraph_dir.join("agency")).unwrap_or_default();
+    let members: Vec<String> = bindings.bindings.into_iter().map(|b| b.name).collect();
+    let owner_map = ownership::OwnerMap::load(&root);
+    let off = fast_lane::cancel_one_reminder(&root, &req, writer, now, &members, &owner_map)?;
+    let fast_lane::Cancelled { what, told } = match off {
+        Ok(off) => off,
+        Err(question) => return Some(question),
     };
-    let notes = reminder::cancelled_notes(&cancelled, writer, now);
-    let told: Vec<_> = notes.iter().map(|note| note.recipient.clone()).collect();
-    for note in notes {
-        store.add(note);
-    }
-    if let Err(e) = store.save(&path) {
-        eprintln!("Failed to persist the reminder cancellation: {e}");
-        return None;
-    }
-    let (what, _) = reminder::asked_by(&cancelled.text);
     let telling = match told.as_slice() {
         [] => String::new(),
         names => format!(" I'm telling {} that it's off.", names.join(" and ")),
@@ -3176,7 +3139,7 @@ async fn run_web_fast_lane_occurrence(
     root: &Path,
     message: &str,
     today: chrono::NaiveDate,
-    calendar_owner: Option<&str>,
+    _calendar_owner: Option<&str>, // nothing here is written into the calendar
     physical_turn_key: &str,
     bot_id: &str,
     chat_id: &str,
@@ -3185,7 +3148,7 @@ async fn run_web_fast_lane_occurrence(
     family_roster: &crate::notify::grounding::FamilyVoiceRoster,
     sink: &dyn crate::notify::telegram_conversation::ReplySink,
 ) -> Result<WebFastLaneDispatch> {
-    use crate::notify::fast_lane::{Classification, FastLaneResult};
+    use crate::notify::fast_lane::{Classification, FallbackReason, FastLaneResult};
     use crate::notify::telegram_conversation as convo;
     use crate::notify::telegram_occurrence::{OccurrenceJournal, OccurrenceState};
 
@@ -3210,8 +3173,10 @@ async fn run_web_fast_lane_occurrence(
     );
     let classified_fast_lane = readback.is_some()
         || matches!(
-            fast_lane::classify_at(message, crate::casa::plan_edits::web_fast_lane_now(today)),
-            Classification::FastLane(_) | Classification::Ask { .. }
+            fast_lane::classify(message, today),
+            Classification::FastLane(_)
+                | Classification::Ask { .. }
+                | Classification::Fallback(FallbackReason::Reminder)
         );
     let opened = if classified_fast_lane {
         Some(OccurrenceJournal::<
@@ -3246,26 +3211,18 @@ async fn run_web_fast_lane_occurrence(
                 journal.mark_applied(&outcome)?;
                 (outcome, false)
             } else {
-                // The CLOCK, not just the date: a bare same-day reminder whose
-                // time has already gone rolls forward instead of being filed in
-                // the past (task next-weekday-strict). `calendar_owner` still
-                // rides along — the owner decides whether a reminder op may
-                // touch the plan at all.
-                match fast_lane::run_fast_lane_at(
-                    root,
-                    message,
-                    crate::casa::plan_edits::web_fast_lane_now(today),
-                    calendar_owner,
-                ) {
+                match fast_lane::run_fast_lane(root, message, today) {
                     FastLaneResult::Fallback { .. } => {
-                        // A reminder does not need a plan: without one for that week it
-                        // goes where "remind me …" on Telegram goes.
-                        let Some(reply) = try_register_reminder(
-                            workgraph_dir,
-                            &writer,
-                            message,
-                            crate::casa::plan_edits::web_fast_lane_now(today),
-                        ) else {
+                        // What is said about a reminder on Telegram and here is read and done alike.
+                        let now = crate::casa::plan_edits::web_fast_lane_now(today);
+                        let done = try_cancel_reminder(workgraph_dir, &writer, message, now)
+                            .map(|reply| ("reminder-cancel", reply))
+                            .or_else(|| {
+                                let reply =
+                                    try_register_reminder(workgraph_dir, &writer, message, now)?;
+                                Some(("reminder-set", reply))
+                            });
+                        let Some((op_kind, reply)) = done else {
                             // This closed-set classifier did not ultimately own the turn
                             // (for example, no current plan could be edited). Persist that
                             // decision so a dispatcher refire takes the same normal path.
@@ -3273,8 +3230,11 @@ async fn run_web_fast_lane_occurrence(
                             return Ok(WebFastLaneDispatch::PassedThrough);
                         };
                         let outcome = crate::casa::plan_edits::WebFastLaneOutcome {
-                            op_kind: "reminder-set".to_string(),
-                            report: reply,
+                            op_kind: op_kind.to_string(),
+                            report: crate::notify::grounding::enforce_family_voice(
+                                &reply,
+                                family_roster,
+                            ),
                             bot_id: bot_id.to_string(),
                             chat_id: chat_id.to_string(),
                         };
@@ -3637,6 +3597,8 @@ pub fn run_web_inbound(
     use crate::notify::telegram_conversation as convo;
     use crate::notify::telegram_standup as standup;
 
+    // The website keeps and shows what they typed.
+    let message = &plain_apostrophes(message);
     let root = project_root(workgraph_dir);
     let owner_map = ownership::OwnerMap::load(&root);
     let personas = load_feed_persona_catalog(&root);
@@ -3925,7 +3887,7 @@ pub fn run_web_inbound(
 
     // ── FAST LANE ─────────────────────────────────────────────────────────
     // A closed set of simple plan edits — a single meal swap/add/remove, a
-    // shopping add, a reminder — applies DIRECTLY to the week's plan file right
+    // shopping add — and a reminder that is set or taken off are done right
     // here, in seconds, instead of spawning a full agent (worktree, edit, tests,
     // eval) that takes twenty minutes for "swap Friday to tacos". The edit is
     // round-tripped through the real plan parser before we confirm; anything
@@ -6423,14 +6385,12 @@ domains = ["coordination"]
         );
     }
 
-    /// cross-surface-reminder: this lane sees only the ad-hoc store, so "the one
-    /// match" it acts on may be one of TWO live reminders — the other being a
-    /// `⏰ Reminder` row in the week plan. It used to delete its own and confirm,
-    /// leaving the family a reminder they thought they had cancelled (and the fast
-    /// lane a plan row to remove or ask about, with its ad-hoc twin already gone).
-    /// Ambiguity is now decided across both surfaces before either is touched.
+    /// cross-surface-reminder: "the one match" may be one of TWO live reminders — the
+    /// other being a `⏰ Reminder` row in the week plan. It used to delete its own and
+    /// confirm, leaving the family a reminder they thought they had cancelled.
+    /// Ambiguity is decided across both surfaces before either is touched.
     #[test]
-    fn a_dm_cancel_stands_down_when_the_plan_holds_a_match_too() {
+    fn a_dm_cancel_asks_which_one_when_the_plan_holds_a_match_too() {
         use crate::notify::reminder::AdHocStore;
 
         let dir = tempfile::tempdir().unwrap();
@@ -6476,20 +6436,18 @@ domains = ["coordination"]
         );
         let before = std::fs::read(AdHocStore::path(root)).unwrap();
 
-        assert!(
-            try_cancel_reminder(
-                &wg,
-                "Household Member",
-                "cancel the reminder about the dentist",
-                now,
-            )
-            .is_none(),
-            "two live candidates across the two surfaces must not be resolved here"
-        );
+        let question = try_cancel_reminder(
+            &wg,
+            "Household Member",
+            "cancel the reminder about the dentist",
+            now,
+        )
+        .expect("they are asked");
+        assert!(question.contains("more than one reminder"), "{question}");
         assert_eq!(
             std::fs::read(AdHocStore::path(root)).unwrap(),
             before,
-            "the ad-hoc reminders must be byte-identical when the lane stands down"
+            "the ad-hoc reminders must be byte-identical when nothing is cancelled"
         );
 
         // CONTROL: with the plan's own row gone, the same words are unambiguous
