@@ -53,7 +53,9 @@ class Door(AtTheDoor):
         self.telegram.sends(SOMEBODY, ADA, voice=b"what are they doing on Friday")
         self.telegram.sends(SOMEBODY, ADA, photo=b"a list")
         self.telegram.writes(SAM, BEN, "what's for dinner?")
-        self.until("Sam is answered", lambda: self.newest() == "Pasta tonight.")
+        # The house may ask them which cake before or after that.
+        read = lambda: [m.text for m in self.telegram.to(SAM)]
+        self.until("Sam is answered", lambda: "Pasta tonight." in read())
 
         [line] = self.telegram.to(SOMEBODY)
         self.telegram.types(line, "chocolate")
