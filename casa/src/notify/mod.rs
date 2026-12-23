@@ -94,6 +94,14 @@ pub struct Action {
     pub style: ActionStyle,
 }
 
+/// What somebody wrote, for everything that reads it. A phone types another apostrophe than a keyboard
+/// ("don’t"), some keyboards have an accent for it ("don´t"), and the rules know the plain one alone.
+/// What is kept and shown stays as they typed it.
+pub fn plain_apostrophes(text: &str) -> String {
+    const TYPED: [char; 6] = ['\u{2018}', '\u{2019}', '\u{2bc}', '\u{2032}', '\u{b4}', '`'];
+    text.replace(TYPED, "'")
+}
+
 /// An incoming message from a human.
 #[derive(Debug, Clone)]
 pub struct IncomingMessage {
@@ -488,6 +496,18 @@ pub mod tests_common {
 mod tests {
     use super::*;
     use tests_common::mock;
+
+    #[test]
+    fn a_message_is_read_with_the_apostrophe_of_a_keyboard() {
+        for typed in [
+            "\u{2018}", "\u{2019}", "\u{2bc}", "\u{2032}", "\u{b4}", "`", "'",
+        ] {
+            assert_eq!(plain_apostrophes(&format!("don{typed}t")), "don't");
+        }
+        // The rest of what a phone makes nicer is read as it is.
+        let other = "\u{201c}oat milk\u{201d} \u{2013} 2\u{2013}3 \u{2014} please\u{2026}";
+        assert_eq!(plain_apostrophes(other), other);
+    }
 
     #[test]
     fn channels_for_event_returns_matching_rule() {

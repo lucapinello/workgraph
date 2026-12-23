@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic_file::write_atomic;
 use crate::notify::family_plan::{CalendarEvent, PlanDoc};
 use crate::notify::ownership::OwnerMap;
+use crate::notify::plain_apostrophes;
 
 /// The alarm-clock emoji that prefixes a reminder, both in the plan and the DM.
 const ALARM: char = '\u{23f0}';
@@ -714,7 +715,7 @@ pub fn for_whom(text: &str, writer: &str, people: &[&str]) -> Option<Vec<String>
     }
     let known: Vec<(String, &str)> = [("me".to_string(), writer)]
         .into_iter()
-        .chain(people.iter().map(|name| (name.to_lowercase(), *name)))
+        .chain((people.iter()).map(|name| (plain_apostrophes(name).to_lowercase(), *name)))
         .collect();
     let mut whom = Vec::new();
     while let Some((long, name)) = known
@@ -1821,7 +1822,7 @@ impl AdHocStore {
                         return false;
                     }
                 }
-                let text = r.text.to_ascii_lowercase();
+                let text = plain_apostrophes(&r.text).to_ascii_lowercase();
                 let mut words = req
                     .target
                     .split_whitespace()
@@ -2687,6 +2688,25 @@ mod tests {
                 .text,
             "Defrost the trout"
         );
+    }
+
+    /// What a phone wrote is on file with its own apostrophe, and so may be a name in the household.
+    #[test]
+    fn another_apostrophe_is_no_other_word() {
+        let now = dt(2026, 7, 12, 10, 0);
+        let intent = parse_reminder_intent("remind me on Thursday to get Mom\u{2019}s pills", now);
+        let mut store = AdHocStore::default();
+        store.add(intent_to_reminder(&intent.unwrap(), "Theo", "otto"));
+        let req = parse_reminder_cancel("cancel the reminder about mom's pills").unwrap();
+        let gone = store.cancel(&req, now).unwrap().expect("a hit");
+        assert_eq!(gone.text, "Get Mom\u{2019}s pills");
+
+        let whom = for_whom(
+            "remind D'Arcy on Friday to pack",
+            "Clara",
+            &["D\u{2019}Arcy"],
+        );
+        assert_eq!(whom, Some(vec!["D\u{2019}Arcy".to_string()]));
     }
 
     #[test]

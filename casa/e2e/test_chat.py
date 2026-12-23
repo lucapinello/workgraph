@@ -54,6 +54,24 @@ class Chat(HouseTest):
         self.until("and the next one", lambda: noted() == [ADA, ADA], 20)
         self.says_in_the_group("What's on today?", ADA, "Nothing today.")
 
+    def test_an_apostrophe_as_a_phone_types_it(self):
+        """It is not the one of a keyboard, and the rules know only that: "don’t add milk" was "add milk"."""
+        said = "Ben, don’t add milk to the shopping list"
+        left_off = "Holding off on milk — say the word and it goes on the shopping list. 🛒"
+        for way, chat, writes in (
+            ("to Ben alone", SAM, lambda: self.telegram.writes(SAM, BEN, said)),
+            ("in the group", GROUP, lambda: self.telegram.writes(SAM, ADA, said, group=GROUP)),
+            ("on the website", GROUP, lambda: self.asks_on_the_website(said)),
+        ):
+            with self.subTest(way):
+                heard = lambda: [m.text for m in self.telegram.to(chat)]
+                before = len(heard())
+                writes()
+                self.until(way, lambda: len(heard()) > before)
+                self.assertEqual(heard()[-1], left_off)
+        self.assertFalse((self.root / ".casa/shopping").exists(), "nobody wants milk")
+        self.assertEqual(len(self.on_the_website(said)), 1, "and it is shown as Sam wrote it")
+
     def test_a_conversation_with_a_helper_lasts_ten_minutes(self):
         """As long as on the website. After that a word in the group is the family's own again."""
         says = self.says_in_the_group

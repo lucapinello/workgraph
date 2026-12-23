@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use crate::casa::reply_delivery::{FamilyReplyDelivery, GuardPolicy, MirrorOutcome, ReplyScope};
 use crate::casa::telegram_photo::handle_photo_shopping_turn;
 use crate::house::{again, people, website};
-use crate::notify::NotificationChannel;
 use crate::notify::casa_feed;
 use crate::notify::config::NotifyConfig;
 use crate::notify::fast_lane;
@@ -28,6 +27,7 @@ use crate::notify::telegram_group::{
     parse_at_mention_tokens, resolve_mentioned_bot,
 };
 use crate::notify::telegram_voice;
+use crate::notify::{NotificationChannel, plain_apostrophes};
 
 /// Loopback gateway endpoint the web-identity `/start login_<nonce>` gate POSTs
 /// the verified telegram id to. One-directional and token-free: the gateway takes
@@ -662,6 +662,10 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 }
             }
 
+            // What is kept and shown of it. From here on `msg.body` is what the rules read.
+            let mut typed = msg.body.clone();
+            msg.body = plain_apostrophes(&typed);
+
             if let Some(number) = &msg.sender_id {
                 if let Err(e) = people::learn_number(&workgraph_dir, number, &msg.sender) {
                     let at = chrono::Utc::now().format("%H:%M:%S");
@@ -691,7 +695,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 let src_id = match (msg.chat_id.as_deref(), msg.sent_at) {
                     (Some(cid), Some(date)) => {
                         let sender = msg.sender_id.as_deref().unwrap_or(msg.sender.as_str());
-                        Some(casa_feed::source_id(cid, sender, date, &msg.body))
+                        Some(casa_feed::source_id(cid, sender, date, &typed))
                     }
                     _ => None,
                 };
@@ -712,7 +716,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 let entry = casa_feed::group_entry(
                     &family_delivery.personas,
                     &feed_sender,
-                    &msg.body,
+                    &typed,
                     casa_feed::now_ms(),
                     src_id,
                 )
@@ -960,7 +964,8 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                         // ordinary typed message. NO `continue` — fall through to
                         // the UNCHANGED pipeline below (command gate, election,
                         // routing, fast lane, composer), which all read `msg.body`.
-                        msg.body = text;
+                        msg.body = plain_apostrophes(&text);
+                        typed = text;
                         msg.voice_file_id = None;
                     }
                     Ok(telegram_voice::TranscribeResult::Failed(failure)) => {
@@ -1475,6 +1480,8 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
             } else {
                 None
             };
+            // An answer is kept as they typed it. In the group a name may stand in front of it.
+            let answer = if is_private { &typed } else { &route_body };
             if let Some(cmd) = operator_cmd {
                 println!(
                     "[{}] Command from {}: {}",
@@ -1498,8 +1505,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 {
                     eprintln!("Failed to send response: {e}");
                 }
-            } else if answers_a_question(&workgraph_dir, channel, &msg, &auth_sender, &route_body)
-            {
+            } else if answers_a_question(&workgraph_dir, channel, &msg, &auth_sender, answer) {
                 if let Err(e) = family_delivery
                     .send(reply_scope, channel.bot_id(), &reply_target, GOT_IT)
                     .await
@@ -1522,7 +1528,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                     &workgraph_dir,
                     &route_channel,
                     &auth_sender,
-                    &route_body,
+                    answer,
                 ) {
                     InboundOutcome::Confirmed { name, routed_task } => {
                         // A bound-but-unconfirmed human replied YES — the
@@ -3661,6 +3667,8 @@ pub fn run_web_inbound(
     use crate::notify::telegram_conversation as convo;
     use crate::notify::telegram_standup as standup;
 
+    // The website keeps and shows what they typed.
+    let message = &plain_apostrophes(message);
     let root = project_root(workgraph_dir);
     let owner_map = ownership::OwnerMap::load(&root);
     let personas = load_feed_persona_catalog(&root);

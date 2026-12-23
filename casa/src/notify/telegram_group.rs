@@ -19,6 +19,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::plain_apostrophes;
 use super::telegram::TelegramConfig;
 
 /// Extract the bot @usernames mentioned in a Telegram message via its native
@@ -1300,12 +1301,17 @@ pub fn election_decision_summary(
 }
 
 /// Lower-case whole-word set of `text` (alphanumeric runs, apostrophes kept so
-/// `y'all` survives). Used by the collective/ask heuristics.
+/// `y'all` survives), and with "the milk's gone" the milk as well. Used by the
+/// collective/ask heuristics.
 fn word_set(text: &str) -> std::collections::HashSet<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_ascii_lowercase())
-        .collect()
+    let words = word_list(text);
+    let bare: Vec<String> = words.iter().map(|w| before_apostrophe(w).into()).collect();
+    words.into_iter().chain(bare).collect()
+}
+
+/// "how" of "how's", and any other word as it is.
+fn before_apostrophe(word: &str) -> &str {
+    word.split('\'').next().unwrap_or(word)
 }
 
 /// Ordered, lower-cased whole-word list of `text` (same tokenizer as
@@ -1791,13 +1797,6 @@ fn has_imperative_discussion_verb(tokens: &[String]) -> bool {
     false
 }
 
-/// The apostrophe as a phone types it ("what’s") is the one a keyboard types ("what's"). The words
-/// that begin a request ([`ADDRESS_FOLLOWERS`]) are listed with the second, and the family writes to
-/// the house on phones: "Mira what’s for dinner" called nobody, and whoever had the topic answered.
-fn plain_apostrophes(text: &str) -> String {
-    text.replace(['\u{2018}', '\u{2019}', '\u{02bc}', '\u{2032}'], "'")
-}
-
 /// Find the first household-authored display name in `text` that is used to
 /// *address* an agent.
 ///
@@ -1989,7 +1988,7 @@ pub fn is_team_directed_ask(text: &str) -> bool {
     let is_question = lower.ends_with('?')
         || tokens
             .first()
-            .map(|w| INTERROGATIVE_LEADS.contains(&w.as_str()))
+            .map(|w| INTERROGATIVE_LEADS.contains(&before_apostrophe(w)))
             .unwrap_or(false);
     let has_indefinite = INDEFINITE_AGENTS.iter().any(|w| words.contains(*w));
     let has_staple = PANTRY_KEYWORDS.iter().any(|w| words.contains(*w));
@@ -5179,6 +5178,15 @@ domains = ["coordination", "calendar"]
         assert!(is_team_directed_ask("the fridge is empty"));
         assert!(is_team_directed_ask("we need more toilet paper"));
         assert!(is_team_directed_ask("coffee is finished"));
+
+        // (5) A WORD WITH AN APOSTROPHE IS STILL THAT WORD: the milk, the week, how.
+        assert!(is_team_directed_ask("the milk's gone"));
+        assert!(is_team_directed_ask(
+            "what did we settle on for next week's dinners?"
+        ));
+        assert!(is_team_directed_ask("how's it going with the dinner plan"));
+        assert!(!is_team_directed_ask("the neighbour's gone"));
+        assert!(!is_team_directed_ask("add milk if you're at the shop"));
 
         // NEGATIVE CONTROLS — every one of these was checked against the LIVE
         // classifier in a 23-turn sweep and none is answered.

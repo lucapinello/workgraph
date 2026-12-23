@@ -2514,7 +2514,7 @@ fn cancel_matches(
             return false;
         }
     }
-    let ev = event.to_lowercase();
+    let ev = super::plain_apostrophes(event).to_lowercase();
     let mut words = target
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\''))

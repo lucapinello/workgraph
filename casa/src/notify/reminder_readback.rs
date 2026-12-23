@@ -58,6 +58,7 @@
 
 use chrono::{Datelike, NaiveDateTime, Weekday};
 
+use super::plain_apostrophes;
 use super::reminder::Reminder;
 
 /// How many candidates an ambiguous answer names before it summarises the rest.
@@ -254,7 +255,7 @@ const WEEKDAYS: &[(&[&str], Weekday)] = &[
 /// matching (apostrophes are kept — "what's" is a distinct opener).
 fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    for ch in plain_apostrophes(text).chars() {
         if ch.is_alphanumeric() || ch == '\'' || ch.is_whitespace() {
             out.extend(ch.to_lowercase());
         } else {
@@ -672,6 +673,14 @@ mod tests {
             line,
             "Your reminder — defrost the trout — is set for Thursday, Jul 30 at 5:30 pm."
         );
+    }
+
+    #[test]
+    fn another_apostrophe_is_no_other_word() {
+        let store = vec![rem("get Mom\u{2019}s", "Theo", at(2026, 7, 30, 17, 30))];
+        let q = parse_readback("When is my reminder about mom's?").expect("a read");
+        let line = answer(&store, &q, "Theo", at(2026, 7, 27, 3, 20));
+        assert!(line.contains("get Mom\u{2019}s"), "{line}");
     }
 
     #[test]

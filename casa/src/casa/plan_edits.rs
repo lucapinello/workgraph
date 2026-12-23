@@ -58,6 +58,7 @@ pub fn run_shopping_language(
 ) -> Result<()> {
     use crate::notify::fast_lane::{self, Classification, FastLaneResult};
 
+    let text = &crate::notify::plain_apostrophes(text);
     // `--now` is the full wall-clock pin (the reminder lane's elapsed-clock
     // contract cannot be tested without one); `--today` keeps the older
     // date-only behaviour for every caller that has no clock to pin.
