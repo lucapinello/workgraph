@@ -608,6 +608,13 @@ pub fn classify_domain(ask: &str) -> Domain {
     Domain::Coordination
 }
 
+/// True when something to eat is named in it that the house knows, spelled as it knows it:
+/// with [`is_edible`]'s tolerance for a slip, "a park" would be pork.
+pub(crate) fn names_a_dish(text: &str) -> bool {
+    let words = tokens(text);
+    has_any(&words, DISH_WORDS) || has_any(&words, INGREDIENT_WORDS)
+}
+
 /// Words by which a question about a meal wants something DECIDED: changed, proposed, or
 /// weighed. That is for whoever plans the meals. A question with none of them only reads
 /// what the plan says.
@@ -736,7 +743,7 @@ pub fn reads_a_meal(ask: &str) -> bool {
         return false;
     }
     let judges = has_any(&words, NUTRITION_WORDS);
-    let names_a_dish = has_any(&words, DISH_WORDS) || has_any(&words, INGREDIENT_WORDS);
+    let names_a_dish = names_a_dish(ask);
     let proposes = words.windows(2).any(|pair| {
         (PROPOSING_MODALS.contains(&pair[0].as_str()) && matches!(pair[1].as_str(), "we" | "i"))
             || (pair[0] == "how" && pair[1] == "about")
@@ -2129,8 +2136,8 @@ mod tests {
 
     /// A dinner that is changed is changed in the plan, and the plan is the planner's:
     /// whatever the fast lane would apply to a meal is meal planning, whether or not it
-    /// names a meal. Before, "make Friday tacos" was the kitchen's (a dish) and "add a
-    /// dessert on Tuesday" nobody's, while "set Friday's dinner to tacos" was the planner's.
+    /// names a meal. Before, "make Friday tacos" was the kitchen's (a dish), while "set
+    /// Friday's dinner to tacos" was the planner's.
     #[test]
     fn what_changes_a_meal_is_meal_planning_whatever_it_is_called() {
         for ask in [
@@ -2141,7 +2148,7 @@ mod tests {
             "cook pasta for dinner on friday",
             "swap Friday to tacos",
             "set Friday's dinner to carbonara",
-            "add a dessert on Tuesday",
+            "add roast mushrooms on Tuesday",
             "drop Monday's side salad",
             "hey swap Friday to tacos",
         ] {

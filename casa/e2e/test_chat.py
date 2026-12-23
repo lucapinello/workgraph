@@ -254,7 +254,7 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
 
 
     def test_a_dinner_is_changed_when_the_house_is_told_to_and_whoever_plans_the_meals_says_so(self):
-        """On the website a dinner is changed at once. A question, a workout and two days are no dinner to change."""
+        """On the website a dinner is changed at once. A question, a workout, two days and the laundry are no dinner."""
         today = datetime.date.today()
         monday = today - datetime.timedelta(days=today.weekday())
         day, next_day = f"{today:%A}", f"{today + datetime.timedelta(days=1):%A}"
@@ -274,6 +274,10 @@ class ACookBesidesWhoPlansTheMeals(HouseTest):
             f"don't make {day} pizza",
             f"change {day}'s workout to yoga",  # it was the dinner "yoga"
             f"make {day} the same as {next_day}",  # it was the dinner "same as"
+            f"do the laundry on {day}",  # it was the dinner "laundry"
+            f"we are going to the lake on {day}",
+            f"have grandma over on {day}",
+            f"set {day}'s dinner to grandma's special",  # food, and only a helper knows that
         ):
             self.asks_on_the_website(asked)
             self.assertEqual(plan.read_text(), as_it_was, asked)

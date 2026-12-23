@@ -44,7 +44,7 @@ use super::shopping_overlay;
 pub enum FastLaneOp {
     /// Replace a day's dinner: "swap Friday to tacos".
     MealSwap { day: Weekday, dish: String },
-    /// Add a component to a day's dinner: "add a dessert on Tuesday".
+    /// Add a component to a day's dinner: "add roast mushrooms on Tuesday".
     MealAdd { day: Weekday, addition: String },
     /// Remove a named component from a day's dinner: "drop Monday's side salad".
     MealRemove { day: Weekday, target: String },
@@ -1614,10 +1614,10 @@ fn scrub_fillers(s: &str) -> String {
 // These two helpers close that gap with *semantics*: before an extracted dish is
 // accepted, [`ask_to_dish`] strips the greeting / request-verb / politeness husk
 // off it and [`looks_like_dish`] asserts what remains actually reads like a dish
-// (no "hey"/"can you"/"please", no question mark, a sensible length, and not a
-// bare vagueness like "something nice"). If the transform cannot confidently
-// produce a dish, it returns `None` and the matcher falls back — the ask goes to
-// the full pipeline rather than writing a sentence into the plan.
+// (no "hey"/"can you"/"please", no question mark, a sensible length, and food in
+// it). If the transform cannot confidently produce a dish, it returns `None` and
+// the matcher falls back — the ask goes to the full pipeline rather than writing
+// a sentence into the plan.
 
 /// Leading ask-shaped tokens/phrases peeled off the front of an extracted dish
 /// fragment. Greetings, polite request verbs, the swap verbs themselves, and the
@@ -1732,7 +1732,7 @@ fn ask_to_dish(raw: &str) -> Option<String> {
 
 /// The semantic sanity gate: does `title` read like a dish rather than the raw
 /// ask that produced it? Rejects empty/over-long strings, question marks,
-/// leftover greeting/request markers, and bare vagueness. Kept pure and
+/// leftover greeting/request markers, and what names no food. Kept pure and
 /// conservative — a false reject just sends the ask to the full pipeline (safe),
 /// while a false accept is exactly the garbage-in-the-plan bug this closes.
 fn looks_like_dish(title: &str) -> bool {
@@ -1784,51 +1784,9 @@ fn looks_like_dish(title: &str) -> bool {
         return false;
     }
 
-    // A "dish" made only of placeholders — "something nice", "anything",
-    // "whatever you like" — carries no actual food and cannot be applied.
-    !is_vague_dish(&words)
-}
-
-/// True when every word is a vague placeholder/adjective with no concrete food.
-fn is_vague_dish(words: &[String]) -> bool {
-    const VAGUE: &[&str] = &[
-        "something",
-        "anything",
-        "everything",
-        "whatever",
-        "some",
-        "any",
-        "nice",
-        "good",
-        "great",
-        "tasty",
-        "yummy",
-        "nicer",
-        "better",
-        "different",
-        "healthy",
-        "light",
-        "quick",
-        "easy",
-        "simple",
-        "you",
-        "like",
-        "for",
-        "dinner",
-        "lunch",
-        "supper",
-        "meal",
-        "food",
-        "thing",
-        "please",
-        "else",
-        "it",
-        "them",
-        "one",
-        "that",
-        "this",
-    ];
-    words.iter().all(|w| VAGUE.contains(&w.as_str()))
+    // "The laundry", "grandma over", "something nice" are no food. Nor is a dish the
+    // house does not know: a helper gets that.
+    super::ownership::names_a_dish(t)
 }
 
 // ---------------------------------------------------------------------------
@@ -3273,8 +3231,8 @@ mod tests {
         ("let's have tacos for dinner on Tuesday", "meal-swap"),
         ("let's do pizza on Friday", "meal-swap"),
         ("we have to change Friday to tacos", "meal-swap"),
-        ("add a dessert on Tuesday", "meal-add"),
-        ("add a side salad to Monday", "meal-add"),
+        ("add roast mushrooms on Tuesday", "meal-add"),
+        ("add a broccoli side to Monday", "meal-add"),
         ("drop Monday's side salad", "meal-remove"),
         ("remove Friday's dessert", "meal-remove"),
     ];
@@ -3378,6 +3336,34 @@ mod tests {
         assert!(!changes_a_meal("do we have pizza on Friday"));
         assert!(!changes_a_meal("add milk to the shopping list"));
         assert!(!changes_a_meal("remind me to make tacos on Friday"));
+    }
+
+    /// What has the shape of a change to a dinner and names no food the house knows. The
+    /// last three are food; the helper who gets the line knows that.
+    const NOT_KNOWN_FOR_FOOD: &[&str] = &[
+        "do the laundry on saturday",
+        "we are going to the lake on saturday",
+        "have grandma over on sunday",
+        "have the dentist on tuesday",
+        "have coffee with Anna on saturday",
+        "we have to wrap the presents on saturday",
+        "move the swimming lesson to Saturday morning",
+        "add a dentist visit on tuesday",
+        "add dinner with the neighbours on saturday",
+        "set Friday's dinner to grandma's special",
+        "add a dessert on Tuesday",
+        "add a side salad to Monday",
+    ];
+
+    #[test]
+    fn only_food_is_written_as_a_dinner() {
+        for line in NOT_KNOWN_FOR_FOOD {
+            for front in ["", "hey ", "ok ", "please "] {
+                let line = format!("{front}{line}");
+                assert_eq!(lane_of(&line), "none", "{line:?}");
+                assert!(!changes_a_meal(&line), "{line:?}");
+            }
+        }
     }
 
     /// What names two days: an exchange, a copy, a move.
@@ -3509,17 +3495,17 @@ mod tests {
     #[test]
     fn fast_lane_classifies_meal_add() {
         assert_eq!(
-            fast("add a dessert on Tuesday"),
+            fast("add roast mushrooms on Tuesday"),
             FastLaneOp::MealAdd {
                 day: Weekday::Tue,
-                addition: "dessert".into()
+                addition: "roast mushrooms".into()
             }
         );
         assert_eq!(
-            fast("add a side salad to Monday"),
+            fast("add a broccoli side to Monday"),
             FastLaneOp::MealAdd {
                 day: Weekday::Mon,
-                addition: "side salad".into()
+                addition: "broccoli side".into()
             }
         );
     }
@@ -4617,10 +4603,10 @@ domains = ["meals"]
             }
         );
         assert_eq!(
-            fast("add a dessert on Tuesday"),
+            fast("add roast mushrooms on Tuesday"),
             FastLaneOp::MealAdd {
                 day: Weekday::Tue,
-                addition: "dessert".into()
+                addition: "roast mushrooms".into()
             }
         );
         assert_eq!(
