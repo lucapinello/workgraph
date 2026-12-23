@@ -372,6 +372,9 @@ pub fn run_voice_dryrun(
                 fast_lane::Classification::Ask { reason, .. } => {
                     format!("ask:{}", reason.slug())
                 }
+                fast_lane::Classification::Fallback(fast_lane::FallbackReason::Reminder) => {
+                    "reminder".to_string()
+                }
                 fast_lane::Classification::Fallback(_) => "composer".to_string(),
             };
             if json {

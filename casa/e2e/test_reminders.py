@@ -62,9 +62,49 @@ class Reminders(HouseTest):
         self.assertEqual(len(self.heard(SAM, "⏰")), 1, "once")
         self.assertEqual(self.heard(KIM, "⏰"), [], "and the reminder itself is off")
 
-    def test_from_the_kitchen_screen_when_the_week_has_no_plan(self):
-        self.asks_on_the_website("remind me tomorrow at 9am to call the vet")
-        self.assertIn("Call the vet", self.casa("telegram", "remind", "--list").stdout)
+    def reminders(self):
+        """Every reminder the house knows of: when it comes, whom it is for, and what it says."""
+        listed = self.casa("telegram", "remind", "--list", "--json").stdout
+        return [(r["due"], r["recipient"], r["text"]) for r in json.loads(listed)]
+
+    def test_from_the_kitchen_screen(self):
+        now = datetime.datetime.now()
+        self.asks_on_the_website("remind me in 20 minutes to turn off the oven")
+        self.asks_on_the_website("remind me tomorrow at 9am to call the vet", who="Kitchen")
+        [oven, vet] = self.reminders()
+        self.assertEqual(oven[1:], ("Sam", "Turn off the oven"))
+        minutes = (datetime.datetime.fromisoformat(oven[0]) - now).total_seconds() / 60
+        self.assertTrue(19 <= minutes <= 21, f"it comes in {minutes:.0f} minutes")
+        tomorrow = now + datetime.timedelta(days=1)
+        self.assertEqual(vet, (f"{tomorrow:%Y-%m-%d}T09:00", "", "Call the vet"))
+        self.assertEqual(self.told("chat"), [], "nobody has to think about it")
+        self.claude_will_say("The vet, at nine.")
+        self.asks_on_the_website("what's on tomorrow?")
+        self.assertIn("⏰ Call the vet (9:00am)", self.told("chat")[-1])
+
+    def test_from_the_kitchen_screen_in_a_week_with_a_plan(self):
+        """It was written into the plan, for nine in the morning whatever was said."""
+        self.plan(datetime.datetime.now(), "Swimming")
+        self.test_from_the_kitchen_screen()
+
+    def test_wherever_it_stands_and_wherever_they_say_so_it_is_taken_off(self):
+        """On Telegram the house could not take one off that is in the plan."""
+        tomorrow = datetime.datetime.now().replace(hour=9, minute=0) + datetime.timedelta(days=1)
+        self.open_the_house("listen")
+        for where in ("on Telegram", "on the kitchen screen"):
+            with self.subTest(where):
+                self.plan(tomorrow, "⏰ Put the bins out")
+                self.casa("telegram", "remind", "--recipient", "Sam", "--add", "remind me tomorrow at 10am to call the vet")
+                self.assertEqual(len(self.reminders()), 2)
+                for word in ("bins", "vet"):
+                    cancel = f"cancel the reminder about the {word}"
+                    if where == "on Telegram":
+                        said = len(self.telegram.to(SAM))
+                        self.telegram.writes(SAM, ADA, cancel)
+                        self.until("Ada answers", lambda: len(self.telegram.to(SAM)) > said)
+                    else:
+                        self.asks_on_the_website(cancel)
+                self.assertEqual(self.reminders(), [])
         self.assertEqual(self.told("chat"), [], "nobody has to think about it")
 
     def test_one_in_the_plan_that_is_for_everybody(self):

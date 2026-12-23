@@ -7,7 +7,7 @@
 //!
 //! This module is that fast lane. It classifies a chat turn against a **closed
 //! set** of structured plan edits — a single meal swap / add / remove, a shopping
-//! add, a reminder — and, for a clean hit, applies the change **directly** to the
+//! add — and, for a clean hit, applies the change **directly** to the
 //! week's plan markdown (the same file the kiosk/`/week` surfaces read) within the
 //! turn itself. Every edit is a pure string transform that is then **round-tripped
 //! through the real plan parser** ([`super::family_plan::PlanDoc::parse`]) before
@@ -28,9 +28,11 @@
 use crate::graph::HouseholdTask;
 use std::path::{Path, PathBuf};
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Weekday};
 
-use super::family_plan::{self, PlanDoc};
+use super::family_plan::{self, CalendarEvent, PlanDoc};
+use super::ownership::OwnerMap;
+use super::reminder::{self, AdHocStore, CancelRequest, Reminder};
 use super::shopping_overlay;
 
 // ---------------------------------------------------------------------------
@@ -58,19 +60,6 @@ pub enum FastLaneOp {
     /// un-written, which is exactly the asymmetry a family notices. Crossing an item
     /// off (= bought) is deliberately NOT this op: that row stays, struck through.
     ShoppingRemove { item: String },
-    /// Set a reminder: "remind me to defrost the chicken Friday at 5pm".
-    ReminderSet {
-        text: String,
-        /// The weekday the family NAMED, when they named one. Copy only — the
-        /// row is written for `date`.
-        day: Option<Weekday>,
-        /// The resolved calendar date the reminder fires on. A bare weekday
-        /// always resolves FORWARD (the next occurrence on or after today), so a
-        /// reminder is never filed on a date that has already elapsed
-        /// (date-reminder-fail: "Monday" once meant the week's stale Jul 20).
-        date: NaiveDate,
-        time: Option<String>,
-    },
     /// START THIS WEEK: create the plan of record the calendar-current week does
     /// not have yet, carrying the requests quoted in the ask (task
     /// `week-start-engine`). This is the only op that CREATES a plan file rather
@@ -80,18 +69,6 @@ pub enum FastLaneOp {
     WeekStart {
         /// The family's own words, quoted into the dispatched ask.
         carried: Vec<String>,
-    },
-    /// Cancel a pending reminder: "cancel the reminder about the dentist".
-    /// NEVER a creation — a cancel phrase that matches nothing (or matches more
-    /// than one pending reminder) falls back so the family is ASKED.
-    ReminderCancel {
-        /// Fuzzy title fragment ("dentist"); empty when only a day was named.
-        target: String,
-        /// The weekday named, if any — matched against a pending row's own day.
-        day: Option<Weekday>,
-        /// Today, at classification time. A cancel never deletes an already
-        /// elapsed row; only pending reminders can be cancelled.
-        not_before: NaiveDate,
     },
 }
 
@@ -105,8 +82,6 @@ impl FastLaneOp {
             FastLaneOp::ShoppingAdd { .. } => "shopping-add",
             FastLaneOp::ShoppingRemove { .. } => "shopping-remove",
             FastLaneOp::WeekStart { .. } => "week-start",
-            FastLaneOp::ReminderSet { .. } => "reminder-set",
-            FastLaneOp::ReminderCancel { .. } => "reminder-cancel",
         }
     }
 }
@@ -122,6 +97,8 @@ pub enum FallbackReason {
     /// "swap Friday to tacos and rebalance the week". The whole thing goes to the
     /// full pipeline so the compound intent is honoured, not half-applied.
     Compound,
+    /// About a reminder. [`super::reminder`] reads those.
+    Reminder,
 }
 
 /// Why a turn is ANSWERED WITH A QUESTION instead of being applied — the safety lanes
@@ -210,26 +187,7 @@ const COMPLEX_MARKERS: &[&str] = &[
 
 /// Classify a chat turn against the closed set. Pure; `today` anchors relative
 /// day words ("today", "tomorrow", "tonight").
-///
-/// A DATE alone cannot decide whether a reminder for "Monday at 9" is still
-/// ahead — see [`classify_at`], which callers with a real clock should use.
-/// This entry anchors at midnight, so a same-day reminder always reads as ahead
-/// (the behaviour every caller had before the clock was available).
 pub fn classify(message: &str, today: NaiveDate) -> Classification {
-    classify_at(
-        message,
-        today.and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap_or_default()),
-    )
-}
-
-/// [`classify`] anchored at a wall-clock instant rather than a bare date.
-///
-/// The audit gap this closes: the fast lane received only a `NaiveDate`, so it
-/// could not tell that "remind me Monday at 9am", typed on a Monday at 09:30,
-/// names a moment thirty minutes GONE. It filed the row for that morning. The DM
-/// path has always rolled such an ask a whole week; now both do.
-pub fn classify_at(message: &str, now: NaiveDateTime) -> Classification {
-    let today = now.date();
     let text = message.trim();
     if text.is_empty() {
         return Classification::Fallback(FallbackReason::NotASimpleEdit);
@@ -264,31 +222,19 @@ pub fn classify_at(message: &str, now: NaiveDateTime) -> Classification {
         return Classification::Fallback(FallbackReason::NotASimpleEdit);
     }
 
-    // "Remind me WHAT was in Monday's risotto" is a memory/READ ask that merely
-    // opens with the reminder verb. It is answered, never written
-    // (date-reminder-fail (a): it once filed a reminder titled "was in risotto").
-    if is_reminder_read(&s) {
-        return Classification::Fallback(FallbackReason::NotASimpleEdit);
-    }
-
-    // A reminder ask that points at an ELAPSED day ("last Monday", "yesterday")
-    // cannot be honoured by scheduling anything; writing a past-dated row is the
-    // stale-date bug. Ask instead of writing.
-    if is_reminder_ask(&s) && names_past_day(&s) {
-        return Classification::Fallback(FallbackReason::NotASimpleEdit);
+    // Whatever else is in it: "remind me to add milk" is no change to the list.
+    if is_reminder_ask(&s) {
+        return Classification::Fallback(FallbackReason::Reminder);
     }
 
     // SHOPPING MUTATION LANGUAGE (task engine-shopping-language). Removals, negations
     // and implausible items are decided here, ahead of the meal ops which share the
-    // "add"/"remove" verbs. Reminders still win — they are checked first, exactly as
-    // before, so "remind me to add milk" is a reminder, not a list write.
-    if !is_reminder_ask(&s) {
-        if let Some(verdict) = shopping_turn(&s, today) {
-            return verdict;
-        }
+    // "add"/"remove" verbs.
+    if let Some(verdict) = shopping_turn(&s, today) {
+        return verdict;
     }
 
-    match match_single_op(&s, now) {
+    match match_single_op(&s, today) {
         Some(op) => Classification::FastLane(op),
         None => Classification::Fallback(FallbackReason::NotASimpleEdit),
     }
@@ -805,20 +751,6 @@ pub(crate) fn changes_a_meal(message: &str) -> bool {
     )
 }
 
-/// Words that make whatever follows `remind me` a QUESTION rather than a thing
-/// to be reminded of. "remind me what was in Monday's risotto" asks the family
-/// memory; "remind me when the dentist is" asks the calendar. Both are answered,
-/// never filed — and an ambiguous one ("remind me when to leave") is likewise
-/// left to the composer, which can ask, rather than written blind.
-const REMIND_INTERROGATIVES: &[&str] = &[
-    "what", "whats", "what's", "how", "when", "where", "who", "whom", "whose", "which", "why",
-    "whether", "if", "was", "were", "did", "does", "is", "are", "do",
-];
-
-/// Fillers that may sit between `remind me` and the interrogative
-/// ("remind me again what …").
-const REMIND_FILLERS: &[&str] = &["again", "please", "quickly", "quick", "once", "briefly"];
-
 /// True when the turn mentions reminders at all.
 fn is_reminder_ask(s: &str) -> bool {
     contains_word(s, "remind")
@@ -826,67 +758,6 @@ fn is_reminder_ask(s: &str) -> bool {
         || contains_word(s, "reminders")
         || contains_word(s, "reminding")
 }
-
-/// True when the text is `remind me/us <interrogative> …` — an interrogative
-/// after the reminder verb makes the turn a READ, never a write.
-fn is_reminder_read(s: &str) -> bool {
-    const OPENERS: &[&str] = &["remind me ", "remind us ", "reminder "];
-    for opener in OPENERS {
-        let Some(idx) = s.find(opener) else { continue };
-        let rest = &s[idx + opener.len()..];
-        let mut words = rest.split_whitespace().skip_while(|w| {
-            REMIND_FILLERS.contains(&w.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
-        });
-        let Some(first) = words.next() else { continue };
-        let first = first
-            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
-            .to_ascii_lowercase();
-        if REMIND_INTERROGATIVES.contains(&first.as_str()) {
-            return true;
-        }
-    }
-    false
-}
-
-/// True when the text explicitly points BACKWARD in time ("last Monday",
-/// "yesterday", "last night", "this past Friday").
-fn names_past_day(s: &str) -> bool {
-    if contains_word(s, "yesterday") || s.contains("last night") || s.contains("last week") {
-        return true;
-    }
-    for lead in ["last ", "this past ", "past "] {
-        let mut start = 0;
-        while let Some(pos) = s[start..].find(lead) {
-            let i = start + pos + lead.len();
-            let next = s[i..].split_whitespace().next().unwrap_or("");
-            if is_day_word(next) {
-                return true;
-            }
-            start = i;
-        }
-    }
-    false
-}
-
-/// Verbs that CANCEL something rather than create it. Matched as substrings so
-/// multi-word forms ("get rid of", "stop reminding") are caught.
-const CANCEL_VERBS: &[&str] = &[
-    "stop reminding",
-    "don't remind",
-    "dont remind",
-    "do not remind",
-    "no longer need",
-    "get rid of",
-    "call off",
-    "cancel",
-    "delete",
-    "remove",
-    "scrap",
-    "undo",
-    "unset",
-    "drop",
-    "clear",
-];
 
 /// Lowercase, collapse whitespace, and drop a trailing courtesy so extraction
 /// sees a tidy string. Dish/item casing is intentionally not preserved — a plan
@@ -931,27 +802,8 @@ fn segment_is_edit(seg: &str) -> bool {
     false
 }
 
-/// Match exactly one operation, in priority order. Reminder and shopping are
-/// checked before the meal ops because they share verbs ("add") but are pinned
-/// by their own keywords ("remind", "list"/"shopping").
-fn match_single_op(s: &str, now: NaiveDateTime) -> Option<FastLaneOp> {
-    let today = now.date();
-    // Cancellation is checked BEFORE creation: "cancel the reminder about the
-    // dentist" carries the reminder keyword and would otherwise be filed as a
-    // brand-new reminder titled "dentist" (date-reminder-fail (c)).
-    if is_reminder_ask(s) && names_cancel(s) {
-        return match_reminder_cancel(s, today);
-    }
-    if let Some(op) = match_reminder(s, now) {
-        return Some(op);
-    }
-    // A turn that MENTIONS reminders without requesting one (or that negates the
-    // request) is not a meal or shopping edit either — "next Monday at 9:00 a.m.
-    // is unrelated; this isn't a reminder request" names a weekday and must not
-    // be handed to the day-word matchers below. The composer answers it.
-    if is_reminder_ask(s) {
-        return None;
-    }
+/// Match exactly one operation on a meal, in priority order.
+fn match_single_op(s: &str, today: NaiveDate) -> Option<FastLaneOp> {
     // NB shopping is NOT matched here any more: `classify` decides the whole shopping
     // lane (add / remove / ask) in `shopping_turn` before reaching this point, because a
     // safe answer is sometimes a QUESTION and this function can only return an op.
@@ -984,203 +836,6 @@ fn match_single_op(s: &str, now: NaiveDateTime) -> Option<FastLaneOp> {
         return Some(op);
     }
     None
-}
-
-fn match_reminder(s: &str, now: NaiveDateTime) -> Option<FastLaneOp> {
-    let today = now.date();
-    // Reminder-REQUEST grammar, not a bare mention of the noun: "next Monday at
-    // 9:00 a.m. is unrelated; this isn't a reminder request" contains "reminder"
-    // and asks for nothing. The substring trigger filed it as a row.
-    if !super::reminder::is_reminder_request(s) {
-        return None;
-    }
-    // A NEGATED request is the opposite of an ask (`do not remind me …`).
-    if super::reminder::negates_creation(s) {
-        return None;
-    }
-    let markers = [
-        "remind me to ",
-        "remind me ",
-        "remind us to ",
-        "remind us ",
-        "remind everyone to ",
-        "set a reminder to ",
-        "set a reminder ",
-        "reminder to ",
-        "reminder: ",
-        "reminder ",
-    ];
-    let body = markers
-        .iter()
-        .find_map(|m| s.split_once(m).map(|(_, rest)| rest))
-        .unwrap_or(s);
-
-    // An EXPLICIT date outranks every weekday word beside it: "on Monday,
-    // August 3, 2026" means 3 August, and reading the "Monday" instead is how
-    // that ask once filed itself for today. Strip the phrase out of the body too,
-    // so the calendar row reads "Call the dentist", not the whole sentence.
-    // FAIL CLOSED on date SYNTAX the calendar refuses ("Monday, February 30,
-    // 2027"): absent syntax may fall through to the weekday rules, an impossible
-    // date may not, or the ask lands on a Monday the family never named.
-    let explicit = match super::reminder::scan_civil_date(body, today) {
-        super::reminder::CivilDateScan::Found(found) => Some(found),
-        super::reminder::CivilDateScan::Absent => None,
-        super::reminder::CivilDateScan::Impossible => return None,
-    };
-    let body: String = match explicit {
-        Some(found) => format!("{} {}", &body[..found.start], &body[found.end..]),
-        None => body.to_string(),
-    };
-    // "next Monday" is the STRICTLY following Monday — never today, even at 03:20
-    // on a Monday with the clock still ahead of it.
-    let strict_next = super::reminder::names_next_weekday(&body);
-    let (day, body) = pull_day(&body, today);
-    let (time, body) = pull_time(&body);
-    let text = scrub_fillers(&body);
-    if text.is_empty() {
-        return None;
-    }
-    // The date is resolved here, FORWARD from today — a named weekday means its
-    // next occurrence, a dayless ask means today. The plan week never anchors it
-    // (that is what filed "Monday" on the week's already-elapsed Monday).
-    let date = match (explicit, strict_next) {
-        (Some(found), _) => found.date,
-        (None, Some(wd)) => super::reminder::next_weekday_strict(today, wd),
-        (None, None) => day.map(|wd| upcoming_weekday(today, wd)).unwrap_or(today),
-    };
-
-    // FAIL CLOSED on a typed date that cannot be honoured as written: one already
-    // gone, or one its own weekday word contradicts ("Tuesday, August 3, 2026" —
-    // August 3 is a Monday). Which half the family meant is genuinely unknown,
-    // and guessing puts the reminder on the wrong day; fall back so they are ASKED.
-    // The clock the row will carry — an explicit time, else the 9am default both
-    // parsers use. Resolved BEFORE the honourability check, because a typed date
-    // is honourable or not as an INSTANT, not as a bare date.
-    let clock = time
-        .as_deref()
-        .and_then(parse_hhmm)
-        .unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default());
-
-    if let Some(found) = explicit {
-        // A typed date whose instant has already gone is refused, never filed in
-        // the past: at 03:20 on Monday, "on Monday, July 27 at 2:00 a.m." names a
-        // moment eighty minutes behind. An explicit date must not be silently
-        // rolled either, so the only honest answer is to ask.
-        if found.date.and_time(clock) <= now {
-            return None;
-        }
-        if let Some((named, _)) = find_weekday(s) {
-            if named != found.date.weekday() {
-                return None;
-            }
-        }
-    }
-
-    // An elapsed clock rolls exactly as the DM path rolls it: a BARE weekday a
-    // whole week on ("remind me Monday at 9am" typed on a Monday at 09:30), and a
-    // DAYLESS ask to tomorrow ("remind me at 2:00 a.m." typed at 03:20 means the
-    // next 2am, never the one that just passed). This lane could not see the time
-    // of day until `classify_at`, and even then only rolled the weekday half.
-    let date = if explicit.is_some() || strict_next.is_some() {
-        date
-    } else if day.is_some() {
-        if date.and_time(clock) <= now {
-            date + Duration::days(7)
-        } else {
-            date
-        }
-    } else if time.is_some() && date.and_time(clock) <= now {
-        // Dayless and timed only: a dayless ask with NO clock ("remind me to buy
-        // milk") carries no moment to have missed and stays on today.
-        date + Duration::days(1)
-    } else {
-        date
-    };
-
-    // Report the day the resolved DATE actually falls on, so the confirmation
-    // never names a weekday the row was not written for.
-    let day = if explicit.is_some() || strict_next.is_some() {
-        Some(date.weekday())
-    } else {
-        day
-    };
-    Some(FastLaneOp::ReminderSet {
-        text,
-        day,
-        date,
-        time,
-    })
-}
-
-/// True when the turn asks to CANCEL rather than create.
-fn names_cancel(s: &str) -> bool {
-    CANCEL_VERBS.iter().any(|v| s.contains(v))
-}
-
-/// Match a reminder CANCELLATION: "cancel the reminder about the dentist",
-/// "delete my Monday reminder", "stop reminding me about the bins".
-///
-/// Returns `None` — a fallback, so the family is asked — when the ask names
-/// neither a title fragment nor a day ("cancel my reminders" is too broad to act
-/// on blind). It NEVER returns a creation.
-fn match_reminder_cancel(s: &str, today: NaiveDate) -> Option<FastLaneOp> {
-    let verb = CANCEL_VERBS
-        .iter()
-        .filter_map(|v| s.find(v).map(|i| (i, *v)))
-        .min_by_key(|(i, _)| *i)?;
-    let tail = &s[verb.0 + verb.1.len()..];
-    let (day, tail) = pull_day(tail, today);
-    // The clock belongs to the reminder, not to its title: "do not remind me to
-    // call the dentist next Monday at 9:00 a.m." must look for "call dentist",
-    // never for "call dentist at 9:00 a.m" — which matches no row and reads back
-    // as gibberish in the confirmation.
-    let (_, tail) = pull_time(&tail);
-    let target = scrub_reminder_words(&tail);
-    if target.is_empty() && day.is_none() {
-        return None;
-    }
-    Some(FastLaneOp::ReminderCancel {
-        target,
-        day,
-        not_before: today,
-    })
-}
-
-/// Strip the reminder nouns and connectors off a cancel tail so what remains is
-/// the title fragment to match on: "the reminder about the dentist" → "dentist".
-fn scrub_reminder_words(frag: &str) -> String {
-    const NOISE: &[&str] = &[
-        "reminder",
-        "reminders",
-        "remind",
-        "reminding",
-        "me",
-        "us",
-        "my",
-        "our",
-        "the",
-        "that",
-        "a",
-        "an",
-        "about",
-        "for",
-        "to",
-        "on",
-        "of",
-        "please",
-        "any",
-        "more",
-        "anymore",
-        "set",
-        "have",
-        "we",
-        "i",
-    ];
-    frag.split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\''))
-        .filter(|w| !w.is_empty() && !NOISE.contains(&w.to_ascii_lowercase().as_str()))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn match_meal_remove(s: &str, today: NaiveDate) -> Option<FastLaneOp> {
@@ -1456,108 +1111,6 @@ fn strip_leading_words(frag: &str, words: &[&str]) -> String {
     out
 }
 
-/// Pull a clock time ("at 5pm", "5:30pm", "at 17:00", "at noon") out of a
-/// fragment, returning `HH:MM` and the fragment with the time phrase removed.
-fn pull_time(frag: &str) -> (Option<String>, String) {
-    let words: Vec<&str> = frag.split_whitespace().collect();
-    let mut out_words: Vec<String> = Vec::new();
-    let mut time: Option<String> = None;
-    // A meridiem written as its own word belongs to the clock before it: "9:00 am"
-    // is one time, not a time plus the word "am" left behind in the row text (and
-    // "9:00 p.m." is 21:00, not 09:00).
-    let glued = |i: usize| -> Option<(String, usize)> {
-        let head = words.get(i)?;
-        match words.get(i + 1).and_then(|w| meridiem(w)) {
-            Some(m) if !head.ends_with("am") && !head.ends_with("pm") => {
-                parse_clock(&format!("{head}{m}")).map(|t| (t, 2))
-            }
-            _ => parse_clock(head).map(|t| (t, 1)),
-        }
-    };
-    let mut i = 0;
-    while i < words.len() {
-        let w = words[i];
-        // "at <time>" — drop the "at" if the next token parses as a time.
-        if w == "at" && i + 1 < words.len() {
-            if let Some((t, used)) = glued(i + 1) {
-                time = Some(t);
-                i += 1 + used;
-                continue;
-            }
-            if words[i + 1] == "noon" {
-                time = Some("12:00".to_string());
-                i += 2;
-                continue;
-            }
-            if words[i + 1] == "midnight" {
-                time = Some("00:00".to_string());
-                i += 2;
-                continue;
-            }
-        }
-        if let Some((t, used)) = glued(i) {
-            time = Some(t);
-            i += used;
-            continue;
-        }
-        out_words.push(w.to_string());
-        i += 1;
-    }
-    (time, out_words.join(" "))
-}
-
-/// Read back the `HH:MM` [`pull_time`] produces.
-fn parse_hhmm(t: &str) -> Option<NaiveTime> {
-    let (h, m) = t.split_once(':')?;
-    NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)
-}
-
-/// `"am"` / `"pm"` when a standalone token is a meridiem however it was typed
-/// ("am", "a.m.", "pm.").
-fn meridiem(tok: &str) -> Option<&'static str> {
-    let letters: String = tok.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    match letters.as_str() {
-        "am" => Some("am"),
-        "pm" => Some("pm"),
-        _ => None,
-    }
-}
-
-/// Parse a single time token: "5pm", "5:30pm", "17:00", "9am". Returns `HH:MM`.
-fn parse_clock(tok: &str) -> Option<String> {
-    let t = tok.trim_end_matches(['.', ',']);
-    let (body, ampm) = if let Some(b) = t.strip_suffix("pm") {
-        (b, Some("pm"))
-    } else if let Some(b) = t.strip_suffix("am") {
-        (b, Some("am"))
-    } else {
-        (t, None)
-    };
-    let (h, m) = match body.split_once(':') {
-        Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
-        None => {
-            // A bare number is only a time when an am/pm suffix disambiguates it,
-            // else "add 3 eggs" would parse "3" as 03:00.
-            if ampm.is_none() {
-                return None;
-            }
-            (body.parse::<u32>().ok()?, 0)
-        }
-    };
-    if m > 59 || h > 23 {
-        return None;
-    }
-    let h = match ampm {
-        Some("pm") if h < 12 => h + 12,
-        Some("am") if h == 12 => 0,
-        _ => h,
-    };
-    if h > 23 {
-        return None;
-    }
-    Some(format!("{h:02}:{m:02}"))
-}
-
 /// Strip leading articles/prepositions and trailing courtesies from an extracted
 /// noun phrase.
 fn scrub_fillers(s: &str) -> String {
@@ -1819,33 +1372,6 @@ pub fn report_line(op: &FastLaneOp) -> String {
         // preserved ([`super::week_start::report_line`]); this is the shape-only
         // line for a caller that has the op but not the drafted week.
         FastLaneOp::WeekStart { .. } => "Done — this week's plan is started 🗓️".to_string(),
-        // NAME THE DATE. The weekday alone made three asks that mean two
-        // different days read back identically ("Monday at 09:00" for explicit
-        // 3 August, for "next Monday", and for today) — the very ambiguity the
-        // three-way parser fix exists to remove. The resolved date is what was
-        // written, so the resolved date is what the family is told.
-        FastLaneOp::ReminderSet {
-            text, date, time, ..
-        } => {
-            let day = format!(
-                "{}, {}",
-                weekday_name(date.weekday()),
-                super::reminder::month_day(*date)
-            );
-            let when = match time {
-                Some(t) => format!(" {day} at {t}"),
-                None => format!(" {day}"),
-            };
-            format!("Done — I'll remind you to {text}{when} ⏰")
-        }
-        FastLaneOp::ReminderCancel { target, day, .. } => {
-            let what = match (target.is_empty(), day) {
-                (false, _) => format!(" about {target}"),
-                (true, Some(d)) => format!(" for {}", weekday_name(*d)),
-                (true, None) => String::new(),
-            };
-            format!("Done — cancelled the reminder{what} ✓")
-        }
     }
 }
 
@@ -1956,19 +1482,6 @@ pub fn apply_to_content(
     content: &str,
     op: &FastLaneOp,
 ) -> Result<String, FastLaneError> {
-    apply_to_content_with_calendar_owner(week_code, content, op, None)
-}
-
-/// Apply one fast-lane operation with the project-configured owner for calendar
-/// rows. Reminder writes fail closed when no owner is available; every other
-/// operation is unchanged. Keeping this value caller-supplied prevents the plan
-/// from depending on a compiled household persona.
-pub fn apply_to_content_with_calendar_owner(
-    week_code: &str,
-    content: &str,
-    op: &FastLaneOp,
-    calendar_owner: Option<&str>,
-) -> Result<String, FastLaneError> {
     let edited = match op {
         FastLaneOp::MealSwap { day, dish } => {
             edit_meal_dish(content, *day, &DishEdit::Replace(dish.clone()))
@@ -1990,30 +1503,8 @@ pub fn apply_to_content_with_calendar_owner(
                 FastLaneError::NotApplicable(format!("'{item}' is not on the shopping list"))
             })?
         }
-        FastLaneOp::ReminderSet {
-            text, date, time, ..
-        } => {
-            let owner = calendar_owner
-                .map(str::trim)
-                .filter(|owner| {
-                    !owner.is_empty() && !owner.chars().any(|c| matches!(c, '|' | '\n' | '\r'))
-                })
-                .ok_or_else(|| {
-                    FastLaneError::NotApplicable(
-                        "no configured calendar owner for the reminder".into(),
-                    )
-                })?;
-            add_reminder_row(content, text, *date, time.as_deref(), owner).ok_or_else(|| {
-                FastLaneError::NotApplicable("no calendar to add a reminder to".into())
-            })?
-        }
-        FastLaneOp::ReminderCancel {
-            target,
-            day,
-            not_before,
-        } => remove_reminder_row(week_code, content, target, *day, *not_before)?,
         // Creating a week is a FILE-level draft, not a content edit — it has no
-        // document to transform. [`run_fast_lane_with_calendar_owner`] routes it
+        // document to transform. [`run_fast_lane`] routes it
         // to [`super::week_start::draft_week`] before ever reaching here.
         FastLaneOp::WeekStart { .. } => {
             return Err(FastLaneError::NotApplicable(
@@ -2024,16 +1515,12 @@ pub fn apply_to_content_with_calendar_owner(
 
     // Round-trip: the edited document MUST parse back to the change we intended.
     let doc = PlanDoc::parse(week_code, &edited);
-    verify_round_trip(&doc, op, calendar_owner)?;
+    verify_round_trip(&doc, op)?;
     Ok(edited)
 }
 
 /// Assert the parsed, re-read document actually reflects the operation.
-fn verify_round_trip(
-    doc: &PlanDoc,
-    op: &FastLaneOp,
-    calendar_owner: Option<&str>,
-) -> Result<(), FastLaneError> {
+fn verify_round_trip(doc: &PlanDoc, op: &FastLaneOp) -> Result<(), FastLaneError> {
     let dish_on = |wd: Weekday| -> Option<String> {
         doc.meals
             .iter()
@@ -2090,43 +1577,6 @@ fn verify_round_trip(
                 return Err(FastLaneError::RoundTrip(format!(
                     "'{item}' is still on the shopping list after re-parse"
                 )));
-            }
-        }
-        FastLaneOp::ReminderCancel {
-            target,
-            day,
-            not_before,
-        } => {
-            // The cancelled row must be GONE after the re-parse — and exactly one
-            // row was ever eligible, so a surviving match means the edit missed.
-            let still_there = doc
-                .calendar
-                .iter()
-                .any(|e| cancel_matches(&e.event, e.date, target, *day, *not_before));
-            if still_there {
-                return Err(FastLaneError::RoundTrip(
-                    "the cancelled reminder is still in the calendar after re-parse".into(),
-                ));
-            }
-        }
-        FastLaneOp::ReminderSet { text, .. } => {
-            let key: String = text
-                .split_whitespace()
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let present = doc.calendar.iter().any(|e| {
-                let ev = e.event.to_lowercase();
-                ev.contains("reminder")
-                    && ev.contains(&key.to_lowercase())
-                    && calendar_owner
-                        .map(|owner| e.source.eq_ignore_ascii_case(owner.trim()))
-                        .unwrap_or(false)
-            });
-            if !present {
-                return Err(FastLaneError::RoundTrip(
-                    "reminder row or configured owner absent after re-parse".into(),
-                ));
             }
         }
         // A drafted week is verified against the file that was WRITTEN, by
@@ -2317,185 +1767,28 @@ fn remove_shopping_item(content: &str, item: &str) -> Option<String> {
     }
 }
 
-/// Append a `⏰ Reminder` row to the calendar table for the already-resolved
-/// `date` (the classifier resolves it forward from today, so this never files a
-/// past day); the time defaults to 09:00. Returns `None` when there is no
-/// calendar table.
-fn add_reminder_row(
-    content: &str,
-    text: &str,
-    target: NaiveDate,
-    time: Option<&str>,
-    owner: &str,
-) -> Option<String> {
-    let short = weekday_short(target.weekday());
-    let mmdd = format!("{:02}-{:02}", target.month(), target.day());
-    let time = time.unwrap_or("09:00");
-    let row = format!("| {short} {mmdd} | {time} | ⏰ Reminder: {text} | {owner} |");
-
-    // Insert as the last row of the calendar table.
-    let mut in_cal = false;
-    let mut out: Vec<String> = Vec::new();
-    let mut inserted = false;
-    let lines: Vec<&str> = content.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if let Some(h2) = trimmed.strip_prefix("## ") {
-            if in_cal && !inserted {
-                out.push(row.clone());
-                inserted = true;
-            }
-            in_cal = h2.to_lowercase().contains("calendar");
-            out.push(line.to_string());
-            continue;
-        }
-        out.push(line.to_string());
-        if in_cal && !inserted && trimmed.starts_with('|') {
-            let next_is_row = lines
-                .get(i + 1)
-                .map(|l| l.trim().starts_with('|'))
-                .unwrap_or(false);
-            if !next_is_row {
-                out.push(row.clone());
-                inserted = true;
-            }
-        }
-    }
-    if in_cal && !inserted {
-        out.push(row.clone());
-        inserted = true;
-    }
-    if inserted {
-        Some(out.join("\n") + if content.ends_with('\n') { "\n" } else { "" })
-    } else {
-        None
-    }
-}
-
-/// Remove the ONE pending `⏰ Reminder` row a cancel ask matches.
-///
-/// Fails closed: no match, or more than one, is `NotApplicable` so the turn
-/// falls back and the family is asked which reminder they meant. An elapsed row
-/// (before `not_before`) or a row whose date will not parse is never eligible —
-/// a cancel only touches something still pending.
-fn remove_reminder_row(
-    week_code: &str,
-    content: &str,
-    target: &str,
-    day: Option<Weekday>,
-    not_before: NaiveDate,
-) -> Result<String, FastLaneError> {
-    let lines: Vec<&str> = content.lines().collect();
-    let hits = matching_reminder_rows(week_code, content, target, day, not_before);
-    match hits.len() {
-        0 => Err(FastLaneError::NotApplicable(
-            "no pending reminder matches that".into(),
-        )),
-        1 => {
-            let drop = hits[0];
-            let kept: Vec<String> = lines
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != drop)
-                .map(|(_, l)| (*l).to_string())
-                .collect();
-            Ok(kept.join("\n") + if content.ends_with('\n') { "\n" } else { "" })
-        }
-        _ => Err(FastLaneError::NotApplicable(
-            "more than one pending reminder matches that".into(),
-        )),
-    }
-}
-
-/// The line numbers of the pending `⏰ Reminder` rows a cancel ask matches.
-///
-/// The COUNTING and the REMOVING must never be able to disagree — a survey that
-/// said "one candidate" while the edit found two would be exactly the split the
-/// all-or-nothing rule exists to close — so [`remove_reminder_row`] and the
-/// cross-surface survey in [`cancel_one_reminder`] both read this one function.
+/// The reminders of a plan, from `today` on, that can be meant: the line each stands on, and the row.
 fn matching_reminder_rows(
-    week_code: &str,
-    content: &str,
-    target: &str,
-    day: Option<Weekday>,
-    not_before: NaiveDate,
-) -> Vec<usize> {
-    let year = year_of_week_code(week_code);
-    let mut in_cal = false;
-    let mut hits: Vec<usize> = Vec::new();
-    for (i, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if let Some(h2) = trimmed.strip_prefix("## ") {
-            in_cal = h2.to_lowercase().contains("calendar");
-            continue;
-        }
-        if !in_cal || !trimmed.starts_with('|') {
-            continue;
-        }
-        let Some(cells) = split_cells(trimmed) else {
-            continue;
-        };
-        if cells.len() < 3 {
-            continue;
-        }
-        let date = calendar_cell_date(&cells[0], year);
-        if cancel_matches(&cells[2], date, target, day, not_before) {
-            hits.push(i);
+    plan: &PlanFile,
+    wish: &CancelRequest,
+    today: NaiveDate,
+) -> Vec<(usize, CalendarEvent)> {
+    let meant = |row: &CalendarEvent| {
+        let coming = row.date.filter(|date| *date >= today);
+        reminder::is_reminder_event(&row.event)
+            && coming.is_some_and(|date| wish.can_mean(date, &row.event))
+    };
+    let mut in_calendar = false;
+    let mut hits = Vec::new();
+    for (i, line) in plan.content.lines().enumerate() {
+        if let Some(h2) = line.trim().strip_prefix("## ") {
+            in_calendar = h2.to_lowercase().contains("calendar");
+        } else if in_calendar {
+            let row = PlanDoc::parse(&plan.week_code, &format!("## Calendar\n{line}"));
+            hits.extend(row.calendar.into_iter().filter(meant).map(|row| (i, row)));
         }
     }
     hits
-}
-/// Does this calendar row name the pending reminder a cancel ask points at?
-///
-/// A row qualifies only when it IS a reminder, is still pending, and every
-/// significant word of the ask's title fragment appears in it. With no fragment
-/// the named weekday alone selects it — which is why a dayless, targetless
-/// cancel never reaches here (the classifier falls back instead).
-fn cancel_matches(
-    event: &str,
-    date: Option<NaiveDate>,
-    target: &str,
-    day: Option<Weekday>,
-    not_before: NaiveDate,
-) -> bool {
-    if !super::reminder::is_reminder_event(event) {
-        return false;
-    }
-    let Some(date) = date else {
-        return false; // unknown date — cannot prove it is pending, so never touch it
-    };
-    if date < not_before {
-        return false;
-    }
-    if let Some(wd) = day {
-        if date.weekday() != wd {
-            return false;
-        }
-    }
-    let ev = super::plain_apostrophes(event).to_lowercase();
-    let mut words = target
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\''))
-        .filter(|w| w.len() > 2)
-        .peekable();
-    if words.peek().is_none() {
-        // No usable fragment — the weekday (checked above) is the whole selector.
-        return day.is_some();
-    }
-    words.all(|w| ev.contains(&w.to_ascii_lowercase()))
-}
-
-/// The 4-digit year of a week code like `2026-W29`.
-fn year_of_week_code(week_code: &str) -> Option<i32> {
-    week_code.split('-').next()?.parse().ok()
-}
-
-/// The date of a calendar day cell (`"Mon 07-20"`) against a plan year.
-fn calendar_cell_date(cell: &str, year: Option<i32>) -> Option<NaiveDate> {
-    let year = year?;
-    let md = cell.split_whitespace().nth(1)?;
-    let (m, d) = md.split_once('-')?;
-    NaiveDate::from_ymd_opt(year, m.trim().parse().ok()?, d.trim().parse().ok()?)
 }
 
 /// Split a markdown table row `| a | b | c |` into its cell strings (trimmed).
@@ -2599,37 +1892,7 @@ struct PlanFile {
 /// plan, an edit that would not round-trip — returns [`FastLaneResult::Fallback`]
 /// and the caller runs the full pipeline exactly as today.
 pub fn run_fast_lane(root: &Path, message: &str, today: NaiveDate) -> FastLaneResult {
-    run_fast_lane_with_calendar_owner(root, message, today, None)
-}
-
-/// Run the file-level fast lane with the project-configured calendar owner.
-/// The caller derives this from `household.toml`; a missing owner makes only a
-/// reminder operation fall back without changing the plan.
-pub fn run_fast_lane_with_calendar_owner(
-    root: &Path,
-    message: &str,
-    today: NaiveDate,
-    calendar_owner: Option<&str>,
-) -> FastLaneResult {
-    run_fast_lane_at(
-        root,
-        message,
-        today.and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap_or_default()),
-        calendar_owner,
-    )
-}
-
-/// [`run_fast_lane_with_calendar_owner`] anchored at a wall-clock instant, so a
-/// bare same-day reminder whose time has passed rolls instead of being filed in
-/// the past. Callers that have a real clock should use this.
-pub fn run_fast_lane_at(
-    root: &Path,
-    message: &str,
-    now: NaiveDateTime,
-    calendar_owner: Option<&str>,
-) -> FastLaneResult {
-    let today = now.date();
-    let op = match classify_at(message, now) {
+    let op = match classify(message, today) {
         Classification::FastLane(op) => op,
         // A safety lane owns the turn and writes nothing (task engine-shopping-language).
         Classification::Ask { reply, reason } => {
@@ -2656,7 +1919,7 @@ pub fn run_fast_lane_at(
         let ask = week_start::WeekStartAsk {
             carried: carried.clone(),
         };
-        return match week_start::draft_week(root, today, &ask, calendar_owner) {
+        return match week_start::draft_week(root, today, &ask) {
             Ok(drafted) => FastLaneResult::Applied {
                 report: week_start::report_line(&drafted),
                 week_code: drafted.week_code.clone(),
@@ -2679,19 +1942,6 @@ pub fn run_fast_lane_at(
         };
     }
 
-    // A CANCEL SPANS TWO SURFACES AND IS ALL-OR-NOTHING ACROSS BOTH (task
-    // cross-surface-reminder). A reminder the family asked for in a DM lives in
-    // the ad-hoc store; one that came off the week lives in the plan's calendar —
-    // and "cancel the reminder about the dentist" cannot know which. This lane
-    // used to clear the ad-hoc match FIRST and only then go looking for the plan,
-    // which meant one cancel could take a row off each surface, and a plan leg
-    // that later turned out ambiguous (or was refused the lock) left the ad-hoc
-    // deletion already on disk. Both surfaces are now surveyed before either is
-    // touched: exactly one candidate is removed, or nothing is.
-    if matches!(op, FastLaneOp::ReminderCancel { .. }) {
-        return cancel_one_reminder(root, today, op, calendar_owner);
-    }
-
     // ── A FAMILY SHOPPING ADD IS A DELTA, NOT A PLAN EDIT (KNOWN-GAPS #7) ───────────
     //
     // The shopping list has TWO representations and they are not interchangeable. The plan's
@@ -2709,7 +1959,7 @@ pub fn run_fast_lane_at(
     // the `week-mutation` lock protects, and names Telegram as one of its writers. The engine was
     // simply not behaving like the writer the contract already described.
     //
-    // Intercepting HERE and not in the Telegram listener is deliberate: `run_fast_lane_at` is the
+    // Intercepting HERE and not in the Telegram listener is deliberate: `run_fast_lane` is the
     // single mutating entry, so the listener, the voice note and the web plan-editor all get the
     // durable store from this one seam, and no surface has to remember which store to use. That is
     // the general rule this bug is a case of — a surface emits intent, the operation owns the
@@ -2786,15 +2036,7 @@ pub fn run_fast_lane_at(
     // A day is the coming one: "swap Monday to tacos", said on a Saturday, is about the next
     // plan and not about the dinner they had five days ago. Without a plan for that week there is
     // nothing to change, and the composer says so.
-    //
-    // A reminder is filed on its RESOLVED date, which can fall in the next plan
-    // week ("remind me Monday", said on a Sunday). Write it to the plan that
-    // actually covers that date when we have one; otherwise this week's plan
-    // still carries the correct, never-past day cell.
     let located = match &op {
-        FastLaneOp::ReminderSet { date, .. } => {
-            plan_file_for(root, *date).or_else(|| plan_file_for(root, today))
-        }
         FastLaneOp::MealSwap { day, .. }
         | FastLaneOp::MealAdd { day, .. }
         | FastLaneOp::MealRemove { day, .. } => plan_file_for(root, upcoming_weekday(today, *day)),
@@ -2826,7 +2068,7 @@ pub fn run_fast_lane_at(
             }
         };
 
-        match apply_to_content_with_calendar_owner(&week_code, &content, &op, calendar_owner) {
+        match apply_to_content(&week_code, &content, &op) {
             Ok(edited) => {
                 if let Err(e) = crate::atomic_file::write_atomic(&path, edited.as_bytes()) {
                     return FastLaneResult::Fallback {
@@ -2879,69 +2121,6 @@ pub fn run_fast_lane_at(
     }
 }
 
-/// How many cancellable reminders a cancel ask matches, per surface.
-///
-/// The plan's `## 3. Calendar` rows and the DM path's ad-hoc store are two places
-/// the SAME ask can point at, so the count that decides "is this unambiguous?" is
-/// the count across both ([`CancelSurvey::total`]) — never one surface's own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CancelSurvey {
-    /// Pending `⏰ Reminder` rows in this week's plan and later ones that match.
-    pub plan: usize,
-    /// Pending ad-hoc reminders (`.casa/reminders-adhoc.json`) that match.
-    pub adhoc: usize,
-}
-
-impl CancelSurvey {
-    /// Candidates across BOTH surfaces. `1` is the only actionable count.
-    pub fn total(self) -> usize {
-        self.plan + self.adhoc
-    }
-}
-
-/// Survey both reminder surfaces for a cancel ask, WITHOUT removing anything.
-///
-/// `plans` is what the caller already holds — the fast lane
-/// reads them under the week lock, so the count and the removal cannot straddle
-/// another writer. `since` is the instant an ad-hoc reminder must still be ahead
-/// of to be cancellable, and the caller supplies it so the survey and that
-/// caller's own removal share ONE predicate: the fast lane passes the start of
-/// `not_before` (day-granular, matching the plan rows), the DM lane passes its
-/// wall clock. The loaded store and request are handed back so the caller does not
-/// re-read the file it just counted.
-fn survey_cancel_targets(
-    root: &Path,
-    plans: &[PlanFile],
-    target: &str,
-    day: Option<Weekday>,
-    not_before: NaiveDate,
-    since: NaiveDateTime,
-) -> (
-    CancelSurvey,
-    super::reminder::AdHocStore,
-    super::reminder::CancelRequest,
-) {
-    use super::reminder::{AdHocStore, CancelRequest};
-    let plan_hits = plans
-        .iter()
-        .map(|p| matching_reminder_rows(&p.week_code, &p.content, target, day, not_before).len())
-        .sum();
-    let store = AdHocStore::load(&AdHocStore::path(root));
-    let req = CancelRequest {
-        target: target.to_string(),
-        day,
-    };
-    let adhoc_hits = store.matching(&req, since).len();
-    (
-        CancelSurvey {
-            plan: plan_hits,
-            adhoc: adhoc_hits,
-        },
-        store,
-        req,
-    )
-}
-
 /// The line the family gets when a cancel points at more than one live reminder.
 ///
 /// Plain and specific: it says nothing went, and it asks for the one detail that
@@ -2958,162 +2137,84 @@ fn ambiguous_cancel_line(target: &str, day: Option<Weekday>) -> String {
     )
 }
 
-/// Cancel EXACTLY ONE reminder, or none, deciding across both surfaces first.
+/// A reminder that is off, and who else is told so.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Cancelled {
+    pub what: String,
+    pub told: Vec<String>,
+}
+
+/// Take EXACTLY ONE reminder off, or none, whether it stands in a plan or somebody asked for it.
 ///
-/// The whole turn — surveying the plan, surveying the ad-hoc store, and removing
-/// the single candidate — happens inside the `week-mutation` lock, so no other
-/// writer can add or take a reminder between the count and the removal, and a leg
-/// that cannot run removes nothing at all. Three outcomes:
+/// Counting and removing both happen under the lock of the week: whoever else changes a plan waits.
 ///
-/// * exactly one candidate anywhere → it is removed, and the OTHER surface is not
-///   rewritten (not even resaved: byte-identical);
-/// * two or more, on one surface or split across the two → `Answered` with an ask
-///   and nothing is touched;
-/// * none → `Fallback`, exactly as before, so the composer can answer.
-fn cancel_one_reminder(
+/// * One is meant: it is off, and whoever else counted on it is told ([`reminder::cancelled_notes`]).
+/// * More than one: nothing is touched, and `Err` is the question to ask them.
+/// * None, or one that could not be removed: `None`, and a helper has the line.
+pub fn cancel_one_reminder(
     root: &Path,
-    today: NaiveDate,
-    op: FastLaneOp,
-    calendar_owner: Option<&str>,
-) -> FastLaneResult {
-    let FastLaneOp::ReminderCancel {
-        ref target,
-        day,
-        not_before,
-    } = op
-    else {
-        return FastLaneResult::Fallback {
-            reason: "not a reminder cancellation".into(),
-        };
-    };
-    let target = target.clone();
-
+    wish: &CancelRequest,
+    by: &str,
+    now: NaiveDateTime,
+    members: &[String],
+    owners: &OwnerMap,
+) -> Option<Result<Cancelled, String>> {
     let locked = super::project_lock::with_week_mutation_lock(root, || {
-        // A plan we cannot READ is a surface we cannot count. Refusing here is the
-        // point of the ordering: the old code had already deleted the ad-hoc row by
-        // this line, so an unreadable plan meant a half-applied cancel.
-        let plans = match plans_from(root, today) {
-            Ok(plans) => plans,
-            Err(e) => {
-                return FastLaneResult::Fallback {
-                    reason: format!("read plan: {e}"),
-                };
-            }
-        };
-        // Pending as of the START of `not_before`, so a reminder due later today is
-        // still cancellable on BOTH surfaces — the plan rows' own day-granular rule.
-        let since = not_before.and_hms_opt(0, 0, 0).unwrap_or_default();
-        let (survey, mut store, req) =
-            survey_cancel_targets(root, &plans, &target, day, not_before, since);
+        // A plan that cannot be read may hold another one that is meant.
+        let plans = plans_from(root, now.date()).ok()?;
+        let in_a_plan = plans.iter().flat_map(|plan| {
+            let rows = matching_reminder_rows(plan, wish, now.date());
+            rows.into_iter().map(move |(line, row)| (plan, line, row))
+        });
+        let in_a_plan: Vec<_> = in_a_plan.collect();
+        let path = AdHocStore::path(root);
+        let mut store = AdHocStore::load(&path);
+        let asked_for = store.matching(wish, now).len();
 
-        match survey.total() {
-            // Nothing live matches on either surface — unchanged behaviour: the
-            // composer owns the turn and answers.
-            0 => FastLaneResult::Fallback {
-                reason: "no pending reminder matches that — deferring to full pipeline".to_string(),
-            },
-            1 if survey.plan == 1 => {
-                let holds_it = |p: &PlanFile| {
-                    let rows =
-                        matching_reminder_rows(&p.week_code, &p.content, &target, day, not_before);
-                    !rows.is_empty()
-                };
-                let plan = plans.into_iter().find(holds_it).expect("just counted it");
-                match apply_to_content_with_calendar_owner(
-                    &plan.week_code,
-                    &plan.content,
-                    &op,
-                    calendar_owner,
-                ) {
-                    Ok(edited) => {
-                        if let Err(e) =
-                            crate::atomic_file::write_atomic(&plan.path, edited.as_bytes())
-                        {
-                            return FastLaneResult::Fallback {
-                                reason: format!("write plan: {e}"),
-                            };
-                        }
-                        FastLaneResult::Applied {
-                            report: report_line(&op),
-                            op,
-                            week_code: plan.week_code,
-                        }
-                    }
-                    // The survey said one row and the edit disagreed. That should be
-                    // impossible — both read `matching_reminder_rows` — so it is
-                    // reported as a refusal rather than papered over: the ad-hoc
-                    // store has not been touched, and nothing is half-applied.
-                    Err(e) => FastLaneResult::Fallback {
-                        reason: format!("direct edit refused ({e}) — deferring to full pipeline"),
-                    },
-                }
+        let (what, notes) = match (in_a_plan.as_slice(), asked_for) {
+            ([], 0) => return None,
+            ([], 1) => {
+                let gone = store.cancel(wish, now).ok()??;
+                let (what, _) = reminder::asked_by(&gone.text);
+                (what.to_string(), reminder::cancelled_notes(&gone, by, now))
             }
-            1 => {
-                match store.cancel(&req, since) {
-                    Ok(Some(_)) => {
-                        let path = super::reminder::AdHocStore::path(root);
-                        match store.save(&path) {
-                            Ok(()) => FastLaneResult::Applied {
-                                report: report_line(&op),
-                                op,
-                                week_code: plan_file_for(root, today)
-                                    .map(|(_, week_code)| week_code)
-                                    .unwrap_or_default(),
-                            },
-                            Err(e) => FastLaneResult::Fallback {
-                                reason: format!("could not update the ad-hoc reminders: {e}"),
-                            },
-                        }
-                    }
-                    // Same impossible disagreement, on the other surface.
-                    Ok(None) | Err(_) => FastLaneResult::Fallback {
-                        reason:
-                            "the reminder to cancel changed under us — deferring to full pipeline"
-                                .to_string(),
-                    },
+            ([(plan, line, row)], 0) => {
+                let lines = plan.content.split_inclusive('\n').enumerate();
+                let left: String = lines.filter(|(i, _)| i != line).map(|(_, l)| l).collect();
+                if let Err(e) = crate::atomic_file::write_atomic(&plan.path, left.as_bytes()) {
+                    eprintln!("Failed to take a reminder out of the plan: {e}");
+                    return None;
                 }
+                let gone = Reminder::from_calendar_event(&plan.week_code, row, members, owners);
+                let notes = gone
+                    .filter(|gone| gone.due > now)
+                    .map(|gone| reminder::cancelled_notes(&gone, by, now));
+                let what = reminder::clean_reminder_body(&row.event);
+                (what, notes.unwrap_or_default())
             }
-            // TWO OR MORE, wherever they live: ask, and touch neither surface.
-            _ => FastLaneResult::Answered {
-                reply: ambiguous_cancel_line(&target, day),
-                lane: "reminder-cancel-ambiguous".to_string(),
-            },
+            _ => return Some(Err(ambiguous_cancel_line(&wish.target, wish.day))),
+        };
+        let told: Vec<_> = notes.iter().map(|note| note.recipient.clone()).collect();
+        for note in notes {
+            store.add(note);
         }
+        if asked_for == 1 || !told.is_empty() {
+            if let Err(e) = store.save(&path) {
+                eprintln!("Failed to persist the reminder cancellation: {e}");
+                return None;
+            }
+        }
+        Some(Ok(Cancelled { what, told }))
     });
     match locked {
         Ok(completed) => completed.regardless_of_release(),
-        // The plan leg could not run, so NOTHING ran — including the ad-hoc leg,
-        // which used to have gone already by this point (task
-        // cross-surface-reminder). The family is told plainly that nothing was
-        // saved, and that is now true of both surfaces.
-        Err(refusal) => FastLaneResult::Answered {
-            reply: "Someone else is changing this week's plan right now, so I didn't cancel that. \
-                    Give it a moment and say it again."
+        // Nothing was counted, so nothing is gone.
+        Err(_) => Some(Err(
+            "Someone else is changing this week's plan right now, so I didn't cancel that. \
+             Give it a moment and say it again."
                 .to_string(),
-            lane: if refusal.retryable() {
-                "week-lock-busy".to_string()
-            } else {
-                "week-lock-unavailable".to_string()
-            },
-        },
+        )),
     }
-}
-
-/// The cross-surface cancel survey for a caller OUTSIDE this lane (the DM
-/// reminder short-circuit in `commands::telegram`), which needs to know whether it
-/// may act at all before it touches the ad-hoc store.
-///
-/// With no plan of record on disk the ad-hoc store is the only surface, and its
-/// own count decides — `plan` is then `0`.
-pub fn cancel_candidates(
-    root: &Path,
-    target: &str,
-    day: Option<Weekday>,
-    now: NaiveDateTime,
-) -> CancelSurvey {
-    let today = now.date();
-    let plans = plans_from(root, today).unwrap_or_default();
-    survey_cancel_targets(root, &plans, target, day, today, now).0
 }
 
 /// Record a fast-lane edit as a brief `queued → done` node in the work graph so
@@ -3284,14 +2385,10 @@ mod tests {
         }
     }
 
-    /// The guard is in front of the MEAL matchers only. A reminder and a shopping line
-    /// carry question words and "not" as a matter of course and have their own lanes.
+    /// The guard is in front of the MEAL matchers only. A shopping line carries question
+    /// words and "not" as a matter of course and has its own lane.
     #[test]
-    fn the_question_guard_leaves_reminders_and_shopping_alone() {
-        assert_eq!(
-            lane_of("remind me to defrost the chicken when I get home on Friday"),
-            "reminder-set"
-        );
+    fn the_question_guard_leaves_shopping_alone() {
         assert_eq!(lane_of("add milk to the shopping list"), "shopping-add");
         assert_eq!(
             lane_of("we do not need milk, take it off the shopping list"),
@@ -3550,577 +2647,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fast_lane_classifies_reminder_set() {
-        assert_eq!(
-            fast("remind me to defrost the chicken Friday at 5pm"),
-            FastLaneOp::ReminderSet {
-                text: "defrost the chicken".into(),
-                day: Some(Weekday::Fri),
-                // today() is Tue 2026-07-14 → the UPCOMING Friday.
-                date: NaiveDate::from_ymd_opt(2026, 7, 17).unwrap(),
-                time: Some("17:00".into()),
-            }
-        );
-        assert_eq!(
-            fast("remind me to call the plumber"),
-            FastLaneOp::ReminderSet {
-                text: "call the plumber".into(),
-                day: None,
-                date: today(),
-                time: None
-            }
-        );
-    }
-
-    // ---- next-weekday-strict: bare vs "next" vs an explicit date -----------
+    // ---- reminders ---------------------------------------------------------
 
     #[test]
-    fn next_weekday_is_the_following_one_and_a_bare_weekday_is_not() {
-        // The live-cert C052 pin, on the fast lane: Monday 2026-07-27 03:20.
-        let monday = NaiveDate::from_ymd_opt(2026, 7, 27).unwrap();
-        assert_eq!(monday.weekday(), Weekday::Mon);
-        let aug3 = NaiveDate::from_ymd_opt(2026, 8, 3).unwrap();
-
-        let classify_on = |msg: &str| match classify(msg, monday) {
-            Classification::FastLane(op) => op,
-            other => panic!("expected fast lane for {msg:?}, got {other:?}"),
-        };
-
-        // (1) An explicit civil date wins over the weekday word beside it, and
-        // the date phrase is stripped out of the row text.
-        assert_eq!(
-            classify_on("remind me to call the dentist on Monday, August 3, 2026 at 9:00 am"),
-            FastLaneOp::ReminderSet {
-                text: "call the dentist".into(),
-                day: Some(Weekday::Mon),
-                date: aug3,
-                time: Some("09:00".into()),
-            }
-        );
-        // (2) "next Monday" is the STRICTLY following Monday, never this one.
-        assert_eq!(
-            classify_on("remind me to call the dentist next Monday at 9:00 am"),
-            FastLaneOp::ReminderSet {
-                text: "call the dentist".into(),
-                day: Some(Weekday::Mon),
-                date: aug3,
-                time: Some("09:00".into()),
-            }
-        );
-        // (3) A BARE weekday keeps today-or-later — unchanged, and correct.
-        assert_eq!(
-            classify_on("remind me to call the dentist Monday at 9:00 am"),
-            FastLaneOp::ReminderSet {
-                text: "call the dentist".into(),
-                day: Some(Weekday::Mon),
-                date: monday,
-                time: Some("09:00".into()),
-            }
-        );
-        // A detached meridiem belongs to the clock beside it — "9:00 p.m." is
-        // 21:00 and leaves no "p.m." stranded in the row text.
-        assert_eq!(
-            classify_on("remind me to call the dentist next Monday at 9:00 p.m."),
-            FastLaneOp::ReminderSet {
-                text: "call the dentist".into(),
-                day: Some(Weekday::Mon),
-                date: aug3,
-                time: Some("21:00".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn the_fast_lane_sees_the_clock_and_rolls_an_elapsed_bare_weekday() {
-        // The audit gap: this lane got only a NaiveDate, so "Monday at 9am" typed
-        // on a Monday at 09:30 filed a row half an hour in the PAST.
-        let monday = NaiveDate::from_ymd_opt(2026, 7, 27).unwrap();
-        let at = |h, mi| match classify_at(
-            "remind me to call the dentist Monday at 9:00 am",
-            monday.and_time(NaiveTime::from_hms_opt(h, mi, 0).unwrap()),
-        ) {
-            Classification::FastLane(FastLaneOp::ReminderSet { date, .. }) => date,
-            other => panic!("expected a reminder, got {other:?}"),
-        };
-        assert_eq!(at(3, 20), monday, "09:00 still ahead — today is right");
-        assert_eq!(
-            at(9, 30),
-            NaiveDate::from_ymd_opt(2026, 8, 3).unwrap(),
-            "an elapsed bare Monday must roll a week, not file in the past"
-        );
-        // The date-only entry keeps its old midnight anchoring exactly.
-        match classify("remind me to call the dentist Monday at 9:00 am", monday) {
-            Classification::FastLane(FastLaneOp::ReminderSet { date, .. }) => {
-                assert_eq!(date, monday)
-            }
-            other => panic!("expected a reminder, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn the_fast_lane_asks_about_a_date_it_cannot_honour() {
-        let monday = NaiveDate::from_ymd_opt(2026, 7, 27).unwrap();
-        // August 3 2026 is a MONDAY — the "Tuesday" contradicts it.
-        assert!(
-            matches!(
-                classify(
-                    "remind me to call the dentist on Tuesday, August 3, 2026 at 9:00 am",
-                    monday
-                ),
-                Classification::Fallback(_)
-            ),
-            "a weekday/date disagreement must fall back, never write a guess"
-        );
-        // A typed date already gone is never written either.
-        assert!(matches!(
-            classify(
-                "remind me to call the dentist on July 4, 2026 at 9:00 am",
-                monday
-            ),
-            Classification::Fallback(_)
-        ));
-    }
-
-    // ---- the exact-tree audit's fast-lane controls (task weekday-b-audit) ---
-    //
-    // Each of these was reproduced against this lane's public `classify_at` API
-    // at 2026-07-27T03:20 and came back as a written row. They are pinned here,
-    // in the same shapes, so the lane cannot drift away from the DM parser again.
-
-    /// Monday 2026-07-27 at `h:mi` — the audit's pin.
-    fn monday_at(h: u32, mi: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(2026, 7, 27)
-            .unwrap()
-            .and_time(NaiveTime::from_hms_opt(h, mi, 0).unwrap())
-    }
-
-    #[test]
-    fn a_typed_date_whose_clock_has_already_gone_is_asked_about() {
-        // `date < today` alone let a same-day civil INSTANT through: at 03:20 the
-        // lane filed a row for 02:00 that same morning.
-        assert!(
-            matches!(
-                classify_at(
-                    "remind me to call the dentist on Monday, July 27, 2026 at 2:00 a.m.",
-                    monday_at(3, 20)
-                ),
-                Classification::Fallback(_)
-            ),
-            "an elapsed same-day civil instant must not be written"
-        );
-        // CONTROL: the same typed date with a clock still AHEAD is written.
-        match classify_at(
-            "remind me to call the dentist on Monday, July 27, 2026 at 9:00 a.m.",
-            monday_at(3, 20),
-        ) {
-            Classification::FastLane(FastLaneOp::ReminderSet { date, .. }) => {
-                assert_eq!(date, NaiveDate::from_ymd_opt(2026, 7, 27).unwrap())
-            }
-            other => panic!("expected a reminder, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn an_impossible_typed_date_never_falls_through_to_the_weekday() {
-        // "February 30" is date SYNTAX naming a day no calendar has. Reading it
-        // as "no date here" sent the lane on to the adjacent "Monday" and it
-        // answered "Done — I'll remind you to call the vet … Monday at 09:00".
-        for msg in [
-            "remind me to call the vet on Monday, February 30, 2027 at 9:00 a.m.",
-            "remind me to call the vet on 2027-02-30 at 9:00 a.m.",
-            "remind me to call the vet on 2/30/2027 at 9:00 a.m.",
+    fn what_is_about_a_reminder_changes_neither_the_plan_nor_the_list() {
+        let (root, plan) = house_with_an_old_plan();
+        for said in [
+            "remind me to defrost the chicken when I get home on Friday",
+            "remind me to add milk to the shopping list on Friday",
+            "remind me to swap Friday to tacos",
+            "set a reminder for Friday: pizza",
+            "cancel Friday's reminder about the pizza",
+            "remind me what was in Monday's risotto",
+            "don't forget to remind me about the dentist",
         ] {
-            assert!(
-                matches!(
-                    classify_at(msg, monday_at(3, 20)),
-                    Classification::Fallback(_)
-                ),
-                "{msg:?} named an impossible date and was written anyway"
-            );
+            assert_eq!(fallback(said), FallbackReason::Reminder, "{said:?}");
+            let done = run_fast_lane(root.path(), said, today());
+            assert!(matches!(done, FastLaneResult::Fallback { .. }), "{done:?}");
         }
-        // CONTROL: absent date syntax still resolves by weekday.
-        match classify_at(
-            "remind me to call the vet Monday at 9:00 a.m.",
-            monday_at(3, 20),
-        ) {
-            Classification::FastLane(FastLaneOp::ReminderSet { date, .. }) => {
-                assert_eq!(date, NaiveDate::from_ymd_opt(2026, 7, 27).unwrap())
-            }
-            other => panic!("expected a reminder, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_dayless_elapsed_clock_rolls_to_tomorrow_exactly_as_the_dm_path_does() {
-        // The lane only rolled when a weekday was named, so a DAYLESS elapsed
-        // clock stayed on today while the DM parser rolled it — parser drift the
-        // two-parser contract does not allow.
-        match classify_at(
-            "remind me to call the dentist at 2:00 a.m.",
-            monday_at(3, 20),
-        ) {
-            Classification::FastLane(FastLaneOp::ReminderSet { date, time, .. }) => {
-                assert_eq!(date, NaiveDate::from_ymd_opt(2026, 7, 28).unwrap());
-                assert_eq!(time.as_deref(), Some("02:00"));
-            }
-            other => panic!("expected a reminder, got {other:?}"),
-        }
-        // A dayless clock still ahead stays today…
-        match classify_at(
-            "remind me to call the dentist at 9:00 a.m.",
-            monday_at(3, 20),
-        ) {
-            Classification::FastLane(FastLaneOp::ReminderSet { date, .. }) => {
-                assert_eq!(date, NaiveDate::from_ymd_opt(2026, 7, 27).unwrap())
-            }
-            other => panic!("expected a reminder, got {other:?}"),
-        }
-        // …and a dayless ask with NO clock has no missed moment: it stays today.
-        match classify_at("remind me to call the plumber", monday_at(3, 20)) {
-            Classification::FastLane(FastLaneOp::ReminderSet { date, time, .. }) => {
-                assert_eq!(date, NaiveDate::from_ymd_opt(2026, 7, 27).unwrap());
-                assert_eq!(time, None);
-            }
-            other => panic!("expected a reminder, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_negated_or_unrelated_mention_never_writes_a_reminder() {
-        for msg in [
-            "do not remind me to call the dentist next monday at 9:00 a.m.",
-            "please do not set a reminder for next monday at 9:00 a.m.",
-            "no need to remind me next monday at 9:00 a.m.",
-            "next monday at 9:00 a.m. is unrelated; this isn't a reminder request.",
-        ] {
-            assert!(
-                !matches!(
-                    classify_at(msg, monday_at(3, 20)),
-                    Classification::FastLane(FastLaneOp::ReminderSet { .. })
-                ),
-                "{msg:?} is not a reminder request and must not be written"
-            );
-        }
-        // CONTROL: the affirmative form still writes, on the following Monday.
-        match classify_at(
-            "remind me to call the dentist next monday at 9:00 a.m.",
-            monday_at(3, 20),
-        ) {
-            Classification::FastLane(FastLaneOp::ReminderSet { date, .. }) => {
-                assert_eq!(date, NaiveDate::from_ymd_opt(2026, 8, 3).unwrap())
-            }
-            other => panic!("expected a reminder, got {other:?}"),
-        }
-        // CONTROL: an explicit cancellation is still a CANCELLATION, and its
-        // target is the TITLE — the clock belongs to the reminder, not its name.
-        match classify_at(
-            "do not remind me to call the dentist next monday at 9:00 a.m.",
-            monday_at(3, 20),
-        ) {
-            Classification::FastLane(FastLaneOp::ReminderCancel { target, .. }) => {
-                assert_eq!(target, "call dentist")
-            }
-            other => panic!("expected a cancellation, got {other:?}"),
-        }
-        assert!(matches!(
-            classify_at(
-                "do not remind me about the dentist any more",
-                monday_at(3, 20)
-            ),
-            Classification::FastLane(FastLaneOp::ReminderCancel { .. })
-        ));
-    }
-
-    #[test]
-    fn the_confirmation_names_the_resolved_date_not_just_a_weekday() {
-        // Three asks meaning two different days produced the IDENTICAL reply
-        // ("Done — I'll remind you to call the dentist Monday at 09:00 ⏰"),
-        // recreating the ambiguity the three-way parser fix removed.
-        let line = |msg: &str| match classify_at(msg, monday_at(3, 20)) {
-            Classification::FastLane(op) => report_line(&op),
-            other => panic!("expected a reminder for {msg:?}, got {other:?}"),
-        };
-        let explicit = line("remind me to call the dentist on Monday, August 3, 2026 at 9:00 a.m.");
-        let next = line("remind me to call the dentist next Monday at 9:00 a.m.");
-        let bare = line("remind me to call the dentist Monday at 9:00 a.m.");
-        assert_eq!(
-            explicit,
-            "Done — I'll remind you to call the dentist Monday, August 3 at 09:00 ⏰"
-        );
-        assert_eq!(
-            next, explicit,
-            "both name the same date and must read alike"
-        );
-        assert_eq!(
-            bare,
-            "Done — I'll remind you to call the dentist Monday, July 27 at 09:00 ⏰"
-        );
-        assert_ne!(
-            bare, explicit,
-            "two different dates must not read back identically"
-        );
-        // A dayless rolled ask says WHICH day it rolled to.
-        assert_eq!(
-            line("remind me to call the dentist at 2:00 a.m."),
-            "Done — I'll remind you to call the dentist Tuesday, July 28 at 02:00 ⏰"
-        );
-    }
-
-    #[test]
-    fn a_next_weekday_reminder_writes_the_following_weeks_row() {
-        // The row the family actually gets: filed for Jul 20 (the Monday AFTER
-        // today's Tue Jul 14), not for the Monday inside this plan week.
-        let op = fast("remind me next Monday to take the bins out");
-        match &op {
-            FastLaneOp::ReminderSet { date, .. } => {
-                assert_eq!(*date, NaiveDate::from_ymd_opt(2026, 7, 20).unwrap());
-            }
-            other => panic!("expected a reminder, got {other:?}"),
-        }
-        let edited = apply_to_content_with_calendar_owner("2026-W29", W29, &op, Some("otto"))
-            .expect("reminder row");
-        assert!(
-            edited.contains("Mon 07-20"),
-            "'next Monday' did not land on the following Monday:\n{edited}"
-        );
-    }
-
-    // ---- date-reminder-fail: the three live-cert P0 preflight phrases ------
-
-    #[test]
-    fn repro_a_remind_me_what_is_a_read_never_a_write() {
-        // (a) "Remind me what was in Monday's risotto" is a MEMORY/READ ask. It
-        // must never classify as a write.
-        assert_eq!(
-            fallback("Remind me what was in Monday's risotto"),
-            FallbackReason::NotASimpleEdit
-        );
-    }
-
-    #[test]
-    fn repro_b_bare_weekday_resolves_forward_never_stale() {
-        // (b) On Tue 2026-07-14 (inside W29 = Jul 13–19), "Monday" must mean the
-        // UPCOMING Monday (Jul 20), never the week's already-elapsed Jul 13.
-        let op = fast("remind me Monday to take the bins out");
-        let edited = apply_to_content_with_calendar_owner("2026-W29", W29, &op, Some("otto"))
-            .expect("reminder row");
-        assert!(
-            edited.contains("Mon 07-20"),
-            "reminder landed on a stale past Monday:\n{edited}"
-        );
-        assert!(
-            !edited.contains("Mon 07-13 | 09:00 | ⏰ Reminder"),
-            "reminder wrote a PAST date:\n{edited}"
-        );
-    }
-
-    #[test]
-    fn repro_c_cancel_phrase_never_creates_another_reminder() {
-        // (c) A cancel phrase must never be classified as a reminder CREATION.
-        match classify("cancel the reminder about the dentist", today()) {
-            Classification::FastLane(FastLaneOp::ReminderSet { .. }) => {
-                panic!("a cancel phrase created another reminder")
-            }
-            _ => {}
-        }
-    }
-
-    #[test]
-    fn reminder_read_covers_every_interrogative_after_remind_me() {
-        // Each of these ASKS something; none of them files anything.
-        for msg in [
-            "Remind me what was in Monday's risotto",
-            "remind me what we said about the school run",
-            "remind me how the oven timer works",
-            "remind me when the dentist is",
-            "remind me again what Tuesday's dinner was",
-            "can you remind me who is picking up the kids friday",
-            "remind me why we moved swimming",
-        ] {
-            assert_eq!(
-                classify(msg, today()),
-                Classification::Fallback(FallbackReason::NotASimpleEdit),
-                "{msg:?} should be answered, never written"
-            );
-        }
-        // …while a real reminder request still fast-lanes.
-        assert!(matches!(
-            classify("remind me Friday to defrost the chicken", today()),
-            Classification::FastLane(FastLaneOp::ReminderSet { .. })
-        ));
-    }
-
-    #[test]
-    fn reminder_forward_resolution_crosses_the_week_boundary() {
-        // Sat 2026-07-18: "Monday" is the NEXT week's Monday (Jul 20), and a
-        // dayless ask lands on today — never the plan week's Monday (Jul 13).
-        let sat = NaiveDate::from_ymd_opt(2026, 7, 18).unwrap();
-        let mon = match classify("remind me Monday to take the bins out", sat) {
-            Classification::FastLane(op) => op,
-            other => panic!("expected a reminder, got {other:?}"),
-        };
-        assert_eq!(
-            mon,
-            FastLaneOp::ReminderSet {
-                text: "take the bins out".into(),
-                day: Some(Weekday::Mon),
-                date: NaiveDate::from_ymd_opt(2026, 7, 20).unwrap(),
-                time: None,
-            }
-        );
-        // Said ON a Monday, "Monday" means today (the gateway resolver's rule).
-        let on_monday = NaiveDate::from_ymd_opt(2026, 7, 20).unwrap();
-        assert!(matches!(
-            classify("remind me Monday at 6pm to take the bins out", on_monday),
-            Classification::FastLane(FastLaneOp::ReminderSet { date, .. }) if date == on_monday
-        ));
-    }
-
-    #[test]
-    fn reminder_pointing_at_an_elapsed_day_asks_instead_of_writing() {
-        for msg in [
-            "remind me last Monday to take the bins out",
-            "set a reminder for yesterday to call the plumber",
-        ] {
-            assert_eq!(
-                classify(msg, today()),
-                Classification::Fallback(FallbackReason::NotASimpleEdit),
-                "{msg:?} must not file a past-dated reminder"
-            );
-        }
-    }
-
-    // A W29 plan carrying two pending reminder rows (Thu/Fri) plus one already
-    // elapsed (Mon), so cancellation can be tested against real rows.
-    fn w29_with_reminders() -> String {
-        let owner = "harbor";
-        let base = apply_to_content_with_calendar_owner(
-            "2026-W29",
-            W29,
-            &FastLaneOp::ReminderSet {
-                text: "book the dentist".into(),
-                day: Some(Weekday::Thu),
-                date: NaiveDate::from_ymd_opt(2026, 7, 16).unwrap(),
-                time: Some("09:00".into()),
-            },
-            Some(owner),
-        )
-        .expect("dentist row");
-        let base = apply_to_content_with_calendar_owner(
-            "2026-W29",
-            &base,
-            &FastLaneOp::ReminderSet {
-                text: "defrost the trout".into(),
-                day: Some(Weekday::Fri),
-                date: NaiveDate::from_ymd_opt(2026, 7, 17).unwrap(),
-                time: Some("17:00".into()),
-            },
-            Some(owner),
-        )
-        .expect("trout row");
-        apply_to_content_with_calendar_owner(
-            "2026-W29",
-            &base,
-            &FastLaneOp::ReminderSet {
-                text: "pay the deposit".into(),
-                day: Some(Weekday::Mon),
-                date: NaiveDate::from_ymd_opt(2026, 7, 13).unwrap(),
-                time: Some("09:00".into()),
-            },
-            Some(owner),
-        )
-        .expect("elapsed row")
-    }
-
-    #[test]
-    fn reminder_cancel_removes_the_matching_pending_row() {
-        let plan = w29_with_reminders();
-        let op = fast("cancel the reminder about the dentist");
-        assert_eq!(
-            op,
-            FastLaneOp::ReminderCancel {
-                target: "dentist".into(),
-                day: None,
-                not_before: today(),
-            }
-        );
-        let edited = apply_to_content_with_calendar_owner("2026-W29", &plan, &op, Some("harbor"))
-            .expect("cancel applies");
-        assert!(
-            !edited.to_lowercase().contains("book the dentist"),
-            "the dentist reminder survived the cancel:\n{edited}"
-        );
-        // Only that one went.
-        assert!(edited.contains("defrost the trout"));
-        assert!(edited.contains("pay the deposit"));
-        assert_eq!(
-            report_line(&op),
-            "Done — cancelled the reminder about dentist ✓"
-        );
-    }
-
-    #[test]
-    fn reminder_cancel_by_weekday_only_picks_the_pending_day() {
-        let plan = w29_with_reminders();
-        let op = fast("delete my Friday reminder");
-        let edited = apply_to_content_with_calendar_owner("2026-W29", &plan, &op, Some("harbor"))
-            .expect("cancel applies");
-        assert!(!edited.contains("defrost the trout"));
-        assert!(edited.contains("book the dentist"));
-    }
-
-    #[test]
-    fn reminder_cancel_never_touches_an_elapsed_reminder() {
-        // Monday 07-13 is behind today() (Tue 07-14) — a cancel cannot reach it,
-        // so the ask falls back and the family is asked rather than a stale row
-        // being silently deleted.
-        let plan = w29_with_reminders();
-        let op = fast("cancel the reminder about the deposit");
-        assert!(matches!(
-            apply_to_content_with_calendar_owner("2026-W29", &plan, &op, Some("harbor")),
-            Err(FastLaneError::NotApplicable(_))
-        ));
-    }
-
-    #[test]
-    fn ambiguous_cancel_asks_instead_of_deleting() {
-        // Two pending reminders, no fragment that separates them → refuse.
-        let plan = w29_with_reminders();
-        // A cancel that names neither a title nor a day is not a fast-lane op at
-        // all — the composer asks which reminder they meant.
-        for vague in ["cancel the reminder", "cancel my reminders"] {
-            assert_eq!(
-                classify(vague, today()),
-                Classification::Fallback(FallbackReason::NotASimpleEdit),
-                "{vague:?} must ask, not guess"
-            );
-        }
-        // A fragment that matches BOTH pending rows is refused at apply time.
-        let both = FastLaneOp::ReminderCancel {
-            target: "the".into(), // too short to be significant → day-only selector
-            day: None,
-            not_before: today(),
-        };
-        assert!(matches!(
-            apply_to_content_with_calendar_owner("2026-W29", &plan, &both, Some("harbor")),
-            Err(FastLaneError::NotApplicable(_))
-        ));
-    }
-
-    #[test]
-    fn cancel_phrases_all_route_to_cancellation_never_creation() {
-        for msg in [
-            "cancel the reminder about the dentist",
-            "delete the reminder to defrost the trout",
-            "remove my Friday reminder",
-            "stop reminding me about the dentist",
-        ] {
-            match classify(msg, today()) {
-                Classification::FastLane(FastLaneOp::ReminderCancel { .. }) => {}
-                other => panic!("{msg:?} classified as {other:?}, expected a cancellation"),
-            }
-        }
+        assert_eq!(std::fs::read_to_string(plan).unwrap(), W29);
+        assert!(!root.path().join(".casa/shopping").exists());
     }
 
     // ---- "forget" --------------------------------------------------------
@@ -4131,7 +2677,6 @@ mod tests {
             "don't forget the eggs",
             "don't forget the eggs on the shopping list",
             "forget the eggs",
-            "don't forget to remind me about the dentist",
         ] {
             assert_eq!(fallback(said), FallbackReason::NotASimpleEdit, "{said:?}");
         }
@@ -4376,42 +2921,6 @@ mod tests {
     }
 
     #[test]
-    fn fast_lane_apply_reminder_round_trips() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("household.toml"),
-            r#"
-[[agent]]
-id = "harbor"
-domains = ["calendar", "coordination"]
-
-[[agent]]
-id = "cedar"
-domains = ["meals"]
-"#,
-        )
-        .unwrap();
-        let owners = crate::notify::ownership::OwnerMap::load(root.path());
-        let calendar_owner = owners.owner_for_domain(crate::notify::ownership::Domain::Calendar);
-        let op = FastLaneOp::ReminderSet {
-            text: "defrost the chicken".into(),
-            day: Some(Weekday::Fri),
-            date: NaiveDate::from_ymd_opt(2026, 7, 17).unwrap(),
-            time: Some("17:00".into()),
-        };
-        let edited = apply_to_content_with_calendar_owner("2026-W29", W29, &op, calendar_owner)
-            .expect("reminder applies");
-        let doc = PlanDoc::parse("2026-W29", &edited);
-        assert!(doc.calendar.iter().any(|e| {
-            e.event.to_lowercase().contains("reminder")
-                && e.event.to_lowercase().contains("defrost")
-                && e.weekday == "Fri"
-                && e.time == "17:00"
-                && e.source == "harbor"
-        }));
-    }
-
-    #[test]
     fn fast_lane_apply_unknown_day_errors_not_corrupts() {
         // A plan without that weekday row → DayNotFound, never a silent no-op write.
         let plan = "# Plan\n\n**Week of Monday 2026-07-13 → Sunday 2026-07-19**\n\n## 1. Meal plan\n\n| Day | Slot | Dish |\n|---|---|---|\n| Mon 07-13 | Veg | Curry |\n";
@@ -4652,15 +3161,6 @@ domains = ["meals"]
                 item: "gift for the party".into()
             }
         );
-    }
-
-    #[test]
-    fn a_reminder_about_the_list_is_still_a_reminder() {
-        // Reminders keep priority over the shopping lane.
-        assert!(matches!(
-            fast("remind me to add milk to the shopping list on Friday"),
-            FastLaneOp::ReminderSet { .. }
-        ));
     }
 
     #[test]
@@ -5063,25 +3563,6 @@ domains = ["meals"]
     }
 
     #[test]
-    fn a_reminder_in_next_weeks_plan_can_be_cancelled() {
-        let (root, plan) = house_with_an_old_plan();
-        let next = plan.with_file_name("2026-W30-family-plan.md");
-        std::fs::write(&next, a_week_later(W29)).unwrap();
-        let say = |what| match run_fast_lane_with_calendar_owner(
-            root.path(),
-            what,
-            on(2026, 7, 18),
-            Some("harbor"),
-        ) {
-            FastLaneResult::Applied { week_code, .. } => assert_eq!(week_code, "2026-W30"),
-            other => panic!("{what}: {other:?}"),
-        };
-        say("remind me Monday to take the bins out");
-        say("cancel the bins reminder");
-        assert!(!std::fs::read_to_string(next).unwrap().contains("bins"));
-    }
-
-    #[test]
     fn what_the_website_shows_from_an_earlier_list_can_be_taken_off() {
         let (root, _) = house_with_an_old_plan();
         let root = root.path();
@@ -5107,34 +3588,6 @@ domains = ["meals"]
         assert!(!take_off("batteries"), "somebody took them off there");
     }
 
-    #[test]
-    fn fast_lane_reminder_without_calendar_owner_leaves_plan_unchanged() {
-        let root = tempfile::tempdir().unwrap();
-        let plans = root.path().join("plans");
-        std::fs::create_dir_all(&plans).unwrap();
-        let plan_path = plans.join("2026-W29-family-plan.md");
-        std::fs::write(&plan_path, W29).unwrap();
-        let before = std::fs::read(&plan_path).unwrap();
-
-        let result = run_fast_lane_with_calendar_owner(
-            root.path(),
-            "remind me to defrost the chicken Friday at 5pm",
-            today(),
-            None,
-        );
-        assert!(
-            matches!(result, FastLaneResult::Fallback { .. }),
-            "a missing project owner must fall back, got {result:?}"
-        );
-        assert_eq!(
-            std::fs::read(&plan_path).unwrap(),
-            before,
-            "a refused reminder must not mutate the plan"
-        );
-    }
-
-    // ---- date-reminder-fail end-to-end ------------------------------------
-
     fn a_week_later(plan: &str) -> String {
         plan.replace("2026-07-13", "2026-07-20")
             .replace("2026-07-19", "2026-07-26")
@@ -5147,248 +3600,151 @@ domains = ["meals"]
             .replace("Sun 07-19", "Sun 07-26")
     }
 
-    #[test]
-    fn e2e_forward_weekday_writes_the_next_weeks_plan_not_a_stale_row() {
-        // Sat 2026-07-18: "Monday" is Jul 20 — which lives in the NEXT plan file.
-        // The reminder must land there, dated Mon 07-20, and W29 must be untouched.
-        let root = tempfile::tempdir().unwrap();
-        let plans = root.path().join("plans");
-        std::fs::create_dir_all(&plans).unwrap();
-        std::fs::write(plans.join("2026-W29-family-plan.md"), W29).unwrap();
-        std::fs::write(plans.join("2026-W30-family-plan.md"), a_week_later(W29)).unwrap();
-
-        let result = run_fast_lane_with_calendar_owner(
-            root.path(),
-            "remind me Monday to take the bins out",
-            NaiveDate::from_ymd_opt(2026, 7, 18).unwrap(),
-            Some("harbor"),
-        );
-        match &result {
-            FastLaneResult::Applied { week_code, .. } => assert_eq!(week_code, "2026-W30"),
-            other => panic!("expected Applied, got {other:?}"),
-        }
-        let after30 = std::fs::read_to_string(plans.join("2026-W30-family-plan.md")).unwrap();
-        assert!(
-            after30.contains("| Mon 07-20 | 09:00 | ⏰ Reminder: take the bins out | harbor |"),
-            "the reminder must be filed on the UPCOMING Monday:\n{after30}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(plans.join("2026-W29-family-plan.md")).unwrap(),
-            W29,
-            "the elapsed week's plan must not be touched"
-        );
-    }
-
-    #[test]
-    fn e2e_cancel_clears_the_adhoc_reminder_the_dm_path_filed() {
-        use crate::notify::reminder::{AdHocStore, Reminder, ReminderSource};
-
-        let root = tempfile::tempdir().unwrap();
-        let plans = root.path().join("plans");
-        std::fs::create_dir_all(&plans).unwrap();
-        std::fs::write(plans.join("2026-W29-family-plan.md"), W29).unwrap();
-
-        let store_path = AdHocStore::path(root.path());
-        let mut store = AdHocStore::default();
-        store.add(Reminder {
-            id: "adhoc:dentist".into(),
-            due: NaiveDate::from_ymd_opt(2026, 7, 16)
-                .unwrap()
-                .and_hms_opt(9, 0, 0)
-                .unwrap(),
-            recipient: "Household Member".into(),
-            bot: "harbor".into(),
-            text: "Book the dentist".into(),
-            source: ReminderSource::AdHoc,
-        });
-        store.save(&store_path).unwrap();
-
-        let result = run_fast_lane_with_calendar_owner(
-            root.path(),
-            "cancel the reminder about the dentist",
-            today(),
-            Some("harbor"),
-        );
-        match &result {
-            FastLaneResult::Applied { report, op, .. } => {
-                assert_eq!(report, "Done — cancelled the reminder about dentist ✓");
-                assert_eq!(op.kind_label(), "reminder-cancel");
-            }
-            other => panic!("expected Applied, got {other:?}"),
-        }
-        assert!(
-            AdHocStore::load(&store_path).reminders.is_empty(),
-            "the ad-hoc reminder should be gone"
-        );
-    }
-
-    // ── A CANCEL SPANS TWO SURFACES AND IS ALL-OR-NOTHING ACROSS BOTH ───────
-    //
-    // Task `cross-surface-reminder`, from the C052 engine-contract audit's
-    // "Cancellation caveat": the lane used to clear the matching ad-hoc reminder
-    // BEFORE it ever located, locked or edited the plan. So one cancel could take
-    // a row off EACH surface; a plan leg that then turned ambiguous, or was
-    // refused the lock, left the ad-hoc removal already on disk; and "is this
-    // ambiguous?" was asked once per surface instead of once per turn.
-
-    /// A scratch project holding `plan` (when given) as the W29 plan of record and
-    /// one pending ad-hoc reminder per `(text, due date)`.
-    fn cross_surface_fixture(
-        plan: Option<&str>,
-        adhoc: &[(&str, NaiveDate)],
-    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
-        use crate::notify::reminder::{AdHocStore, Reminder, ReminderSource};
-
-        let root = tempfile::tempdir().unwrap();
-        let plan_path = root.path().join("plans").join("2026-W29-family-plan.md");
-        if let Some(content) = plan {
-            std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
-            std::fs::write(&plan_path, content).unwrap();
-        }
-        let store_path = AdHocStore::path(root.path());
-        let mut store = AdHocStore::default();
-        for (text, date) in adhoc {
-            store.add(Reminder {
-                id: format!("adhoc:{}", text.to_lowercase().replace(' ', "-")),
-                due: date.and_hms_opt(9, 0, 0).unwrap(),
-                recipient: "Household Member".into(),
-                bot: "harbor".into(),
-                text: (*text).to_string(),
-                source: ReminderSource::AdHoc,
-            });
-        }
-        store.save(&store_path).unwrap();
-        (root, plan_path, store_path)
-    }
-
     fn on(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
     }
 
-    #[test]
-    fn a_cancel_matching_on_both_surfaces_removes_nothing_and_asks() {
-        // ONE pending plan row and ONE pending ad-hoc row both answer to
-        // "the dentist". Two candidates is two candidates — it does not matter
-        // that they sit on different surfaces — so the turn removes NOTHING and
-        // asks which one was meant.
-        let (root, plan_path, store_path) = cross_surface_fixture(
-            Some(&w29_with_reminders()),
-            &[("Book the dentist", on(2026, 7, 16))],
-        );
-        let plan_before = std::fs::read(&plan_path).unwrap();
-        let adhoc_before = std::fs::read(&store_path).unwrap();
+    // ── one reminder comes off, or none, wherever it stands ─────────────────
 
-        match run_fast_lane_with_calendar_owner(
-            root.path(),
-            "cancel the reminder about the dentist",
-            today(),
-            Some("harbor"),
-        ) {
-            FastLaneResult::Answered { reply, lane } => {
-                assert_eq!(lane, "reminder-cancel-ambiguous");
-                let low = reply.to_lowercase();
-                assert!(
-                    low.contains("more than one"),
-                    "the ask must say why nothing was cancelled: {reply:?}"
-                );
-                assert!(
-                    !low.starts_with("done"),
-                    "nothing was cancelled, so nothing is 'done': {reply:?}"
-                );
+    /// The plan of a week in which it is Tuesday noon. Its days are written in both ways that plans have.
+    const PLAN_WITH_REMINDERS: &str = "\
+# Family week
+
+**Week of Monday 2026-07-13 to Sunday 2026-07-19**
+
+## 3. Calendar
+
+| Day | Time | Event | Source |
+|---|---|---|---|
+| Mon 07-13 | 09:00 | ⏰ Reminder: pay the deposit | Otto |
+| Wed 07-15 | 16:00 | Dentist | Otto |
+| Thu 07-16 | 09:00 | ⏰ Reminder: book the dentist | Otto |
+| Friday July 17 | 17:00 | ⏰ Theo takes the trout out | Otto |
+| Sat 07-18 |  | ⏰ flowers for the party | nobody we know |
+
+## 5. Notes
+
+| Thu 07-16 | 09:00 | ⏰ Reminder: book the dentist | Otto |
+";
+
+    struct Reminders {
+        root: tempfile::TempDir,
+        plan: PathBuf,
+        store: PathBuf,
+    }
+
+    impl Reminders {
+        /// A house with that plan, in which somebody asked for these as well, for Thursday at nine.
+        fn with(asked_for: &[&str]) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let plan = root.path().join("plans/2026-W29-family-plan.md");
+            std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+            std::fs::write(&plan, PLAN_WITH_REMINDERS).unwrap();
+            let mut all = AdHocStore::default();
+            for text in asked_for {
+                let intent = reminder::AdHocIntent {
+                    due: on(2026, 7, 16).and_hms_opt(9, 0, 0).unwrap(),
+                    text: text.to_string(),
+                    confirmation: String::new(),
+                };
+                all.add(reminder::intent_to_reminder(&intent, "Clara", "otto"));
             }
-            other => panic!("a cancel matching both surfaces must ASK, got {other:?}"),
+            let store = AdHocStore::path(root.path());
+            all.save(&store).unwrap();
+            Self { root, plan, store }
         }
 
-        assert_eq!(
-            std::fs::read(&plan_path).unwrap(),
-            plan_before,
-            "the plan must be byte-identical after an ambiguous cancel"
-        );
-        assert_eq!(
-            std::fs::read(&store_path).unwrap(),
-            adhoc_before,
-            "the ad-hoc reminders must be byte-identical after an ambiguous cancel"
-        );
+        /// Clara says this on Tuesday at noon.
+        fn hears(&self, words: &str) -> Option<Result<Cancelled, String>> {
+            let now = today().and_hms_opt(12, 0, 0).unwrap();
+            let wish = reminder::parse_reminder_cancel(words, now.date()).unwrap();
+            let family = ["Clara".to_string(), "Theo".to_string()];
+            let owners = OwnerMap::casa_default();
+            cancel_one_reminder(self.root.path(), &wish, "Clara", now, &family, &owners)
+        }
+
+        fn plan(&self) -> String {
+            std::fs::read_to_string(&self.plan).unwrap()
+        }
+
+        fn asked_for(&self) -> Vec<(String, String)> {
+            let all = AdHocStore::load(&self.store).reminders.into_iter();
+            all.map(|r| (r.recipient, r.text)).collect()
+        }
+    }
+
+    fn off(what: &str, told: &[&str]) -> Option<Result<Cancelled, String>> {
+        let told = told.iter().map(|name| name.to_string()).collect();
+        let what = what.to_string();
+        Some(Ok(Cancelled { what, told }))
     }
 
     #[test]
-    fn exactly_one_target_across_both_surfaces_is_removed_and_the_other_surface_is_untouched() {
-        // (a) The one match is a PLAN row; the ad-hoc store holds something else
-        //     entirely and must not be rewritten at all.
-        let (root, plan_path, store_path) = cross_surface_fixture(
-            Some(&w29_with_reminders()),
-            &[("Water the plants", on(2026, 7, 16))],
-        );
-        let adhoc_before = std::fs::read(&store_path).unwrap();
-        match run_fast_lane_with_calendar_owner(
-            root.path(),
-            "cancel the reminder about the dentist",
-            today(),
-            Some("harbor"),
-        ) {
-            FastLaneResult::Applied { report, .. } => {
-                assert_eq!(report, "Done — cancelled the reminder about dentist ✓");
-            }
-            other => panic!("the single plan match must be removed, got {other:?}"),
+    fn a_reminder_in_the_plan_comes_off_and_nothing_else_does() {
+        for (said, what, row) in [
+            (
+                "cancel the reminder about the dentist",
+                "book the dentist",
+                "| Thu 07-16 | 09:00 | ⏰ Reminder: book the dentist | Otto |\n",
+            ),
+            (
+                "delete my Saturday reminder",
+                "flowers for the party",
+                "| Sat 07-18 |  | ⏰ flowers for the party | nobody we know |\n",
+            ),
+        ] {
+            let house = Reminders::with(&["Water the plants"]);
+            assert_eq!(house.hears(said), off(what, &[]));
+            assert_eq!(house.plan(), PLAN_WITH_REMINDERS.replacen(row, "", 1));
+            let left = [("Clara".to_string(), "Water the plants".to_string())];
+            assert_eq!(house.asked_for(), left);
         }
-        let after = std::fs::read_to_string(&plan_path).unwrap();
-        assert!(
-            !after.to_lowercase().contains("book the dentist"),
-            "the plan row the family named survived:\n{after}"
-        );
-        assert!(
-            after.contains("defrost the trout"),
-            "only the named row may go:\n{after}"
-        );
-        assert_eq!(
-            std::fs::read(&store_path).unwrap(),
-            adhoc_before,
-            "a plan cancel must leave the ad-hoc reminders byte-identical"
-        );
+    }
 
-        // (b) The one match is an AD-HOC row; the plan is not rewritten.
-        let (root, plan_path, store_path) = cross_surface_fixture(
-            Some(&w29_with_reminders()),
-            &[("Rotate the tyres", on(2026, 7, 16))],
-        );
-        let plan_before = std::fs::read(&plan_path).unwrap();
-        match run_fast_lane_with_calendar_owner(
-            root.path(),
-            "cancel the reminder about the tyres",
-            today(),
-            Some("harbor"),
-        ) {
-            FastLaneResult::Applied { .. } => {}
-            other => panic!("the single ad-hoc match must be removed, got {other:?}"),
-        }
-        assert!(
-            crate::notify::reminder::AdHocStore::load(&store_path)
-                .reminders
-                .is_empty(),
-            "the ad-hoc reminder the family named is still there"
-        );
+    #[test]
+    fn whoever_a_reminder_in_the_plan_was_for_is_told() {
+        let house = Reminders::with(&[]);
+        let said = "cancel the reminder about the trout on Friday";
         assert_eq!(
-            std::fs::read(&plan_path).unwrap(),
-            plan_before,
-            "an ad-hoc cancel must leave the plan byte-identical"
+            house.hears(said),
+            off("Theo takes the trout out", &["Theo"])
         );
+        assert!(!house.plan().contains("trout"));
+        let note = "Clara cancelled this reminder: Theo takes the trout out";
+        assert_eq!(house.asked_for(), [("Theo".into(), note.into())]);
+    }
+
+    #[test]
+    fn a_reminder_somebody_asked_for_comes_off_and_the_plan_stays() {
+        let house = Reminders::with(&["Rotate the tyres"]);
+        let said = "cancel the reminder about the tyres";
+        assert_eq!(house.hears(said), off("Rotate the tyres", &[]));
+        assert_eq!(house.asked_for(), []);
+        assert_eq!(house.plan(), PLAN_WITH_REMINDERS);
+        assert_eq!(house.hears(said), None, "it is gone already");
+        let over = house.hears("cancel the reminder about the deposit");
+        assert_eq!(over, None, "that was yesterday");
+    }
+
+    #[test]
+    fn when_it_can_mean_two_nothing_comes_off_and_they_are_asked() {
+        // One stands in the plan and the other does not; it is two all the same.
+        let house = Reminders::with(&["Call the dentist"]);
+        let before = std::fs::read(&house.store).unwrap();
+        let question = house.hears("cancel the reminder about the dentist");
+        let question = question.unwrap().unwrap_err();
+        assert!(question.contains("more than one reminder about dentist"));
+        assert_eq!(house.plan(), PLAN_WITH_REMINDERS);
+        assert_eq!(std::fs::read(&house.store).unwrap(), before);
     }
 
     #[test]
     #[serial_test::serial(project_lock)]
-    fn a_plan_leg_that_cannot_run_leaves_the_adhoc_reminder_in_place() {
-        // The plan leg FAILS — another writer holds the week — while the single
-        // matching reminder lives in the ad-hoc store. The old order cleared the
-        // ad-hoc row first and only then met the refusal, so the family was told
-        // nothing was saved while their reminder had in fact been deleted. Now the
-        // whole decision happens under the lock: a refusal removes nothing.
-        let (root, _plan_path, store_path) = cross_surface_fixture(
-            Some(&w29_with_reminders()),
-            &[("Book the dentist", on(2026, 7, 16))],
-        );
+    fn while_somebody_else_changes_the_week_nothing_comes_off() {
+        let house = Reminders::with(&["Rotate the tyres"]);
         // Held from ANOTHER thread: the lock is re-entrant per (thread, path), so a
         // same-stack holder would read as this very writer re-entering.
-        let held_root = root.path().to_path_buf();
+        let held_root = house.root.path().to_path_buf();
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let (holding, held) = std::sync::mpsc::channel::<()>();
         let other = std::thread::spawn(move || {
@@ -5403,63 +3759,11 @@ domains = ["meals"]
             lock.release()
         });
         held.recv().unwrap();
-
-        // "dentist" now matches the ad-hoc row AND the plan row, so this is also
-        // the ambiguous shape — but under a held lock the turn cannot even survey
-        // the plan, and the honest answer is the refusal. Either way: nothing goes.
-        let result = run_fast_lane_with_calendar_owner(
-            root.path(),
-            "cancel the reminder about the dentist",
-            today(),
-            Some("harbor"),
-        );
-        match &result {
-            FastLaneResult::Answered { reply, lane } => {
-                assert!(
-                    lane.starts_with("week-lock"),
-                    "expected the lock refusal, got lane {lane:?} / {reply:?}"
-                );
-                assert!(
-                    !reply.to_lowercase().starts_with("done"),
-                    "nothing was cancelled: {reply:?}"
-                );
-            }
-            other => panic!("expected a refusal while the week is held, got {other:?}"),
-        }
-        assert_eq!(
-            crate::notify::reminder::AdHocStore::load(&store_path)
-                .reminders
-                .len(),
-            1,
-            "the ad-hoc reminder must survive a cancel whose plan leg never ran"
-        );
-
+        let said = house.hears("cancel the reminder about the tyres");
+        assert!(said.unwrap().unwrap_err().contains("I didn't cancel that"));
+        assert_eq!(house.asked_for().len(), 1);
         let _ = go.send(());
         other.join().unwrap();
-    }
-    #[test]
-    fn e2e_remind_me_what_never_touches_the_plan() {
-        let root = tempfile::tempdir().unwrap();
-        let plans = root.path().join("plans");
-        std::fs::create_dir_all(&plans).unwrap();
-        let plan_path = plans.join("2026-W29-family-plan.md");
-        std::fs::write(&plan_path, W29).unwrap();
-
-        let result = run_fast_lane_with_calendar_owner(
-            root.path(),
-            "Remind me what was in Monday's risotto",
-            today(),
-            Some("harbor"),
-        );
-        assert!(
-            matches!(result, FastLaneResult::Fallback { .. }),
-            "a memory question belongs to the composer, got {result:?}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&plan_path).unwrap(),
-            W29,
-            "a read must never write a reminder row"
-        );
     }
 
     // ── the week-start lane (task `week-start-engine`) ──────────────────────

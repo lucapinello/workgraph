@@ -55,6 +55,7 @@ use regex::{Captures, Regex};
 
 use super::errand::{ShoppingGroup, ShoppingModel};
 use super::family_plan::{self, PlanDoc};
+use super::reminder::{AdHocStore, Reminder};
 use crate::agency::TelegramBindingMap;
 
 // ---------------------------------------------------------------------------
@@ -2162,7 +2163,7 @@ pub fn before_unsourced_claims<'a>(draft: &'a str, known: &ScheduleGrounding) ->
 /// What is still to come on one day.
 #[derive(Debug, Default)]
 struct DayEvents {
-    /// The plan's rows and those of the household's calendar, each once.
+    /// The plan's rows, what everybody is reminded of, and those of the household's calendar, each once.
     titles: Vec<String>,
     /// Whether that is all there is. Without it an empty list does not mean a free day.
     complete: bool,
@@ -2178,6 +2179,11 @@ fn events_on(root: &Path, plans: &[PlanDoc], now: NaiveDateTime, day: NaiveDate)
         .map(|e| e.event.trim().to_string())
         .filter(|t| !t.is_empty())
         .collect();
+    // What everybody is reminded of. The others are for whoever they are for.
+    let asked_for = AdHocStore::load(&AdHocStore::path(root)).reminders;
+    let of_all = |r: &&Reminder| r.recipient.is_empty() && r.due.date() == day && r.due > now;
+    let of_all = asked_for.iter().filter(of_all);
+    titles.extend(of_all.map(|r| format!("{} ({})", r.message(false), r.due.format("%-I:%M%P"))));
     let CalendarView::Visible {
         titles: linked,
         confirmed,
@@ -5486,6 +5492,40 @@ mod tests {
         // Whatever is on, inventing more of it is forbidden.
         let said = fetch_schedule_context_line(house.path(), at(2026, 7, 14, 15, 0), "hi!");
         assert!(said.contains("NOT invent any other meeting"), "{said}");
+    }
+
+    /// Those that somebody asked for are in no plan. What is for one person is not told to the others.
+    #[test]
+    fn what_everybody_is_reminded_of_is_on_that_day() {
+        use crate::notify::reminder::{AdHocIntent, intent_to_reminder};
+        let house = house_with_plans(&[("2026-W29", PLAN)]);
+        let mut asked_for = AdHocStore::default();
+        for (text, whom, due) in [
+            ("Call the vet", "", at(2026, 7, 16, 9, 30)),
+            ("Buy her a present", "Theo", at(2026, 7, 16, 10, 0)),
+            ("Take the bins out", "", at(2026, 7, 15, 7, 0)),
+        ] {
+            let (text, confirmation) = (text.to_string(), String::new());
+            let intent = AdHocIntent {
+                due,
+                text,
+                confirmation,
+            };
+            asked_for.add(intent_to_reminder(&intent, whom, "otto"));
+        }
+        let store = AdHocStore::path(house.path());
+        asked_for.save(&store).unwrap();
+        let now = at(2026, 7, 15, 15, 0);
+        let line = |day| calendar_line(house.path(), now, "what's on tomorrow?", day);
+        let tomorrow = line("tomorrow, Thursday Jul 16");
+        assert!(tomorrow.contains("Dentist"), "{tomorrow}");
+        assert!(
+            tomorrow.contains("; ⏰ Call the vet (9:30am)."),
+            "{tomorrow}"
+        );
+        assert!(!tomorrow.contains("present"), "{tomorrow}");
+        let today = line("today, Wednesday Jul 15");
+        assert!(!today.contains("bins"), "that was this morning: {today}");
     }
 
     /// On 2026-10-05 at 22:09 somebody asked "Plan for tomorrow." and heard "Calendar's clear
