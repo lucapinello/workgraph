@@ -193,13 +193,18 @@ pub(crate) struct WebFastLaneOutcome {
 /// byte, so ledger entries an older gateway already wrote keep replaying.
 ///
 /// One contract, three layers, all keyed the same way from `WG_ATTEMPT_ID`:
-/// this key (compose dedupe + the fast-lane/week-start mutation journal),
+/// this key (compose dedupe),
 /// [`crate::notify::relay_receipt::attempt_key`] (the delivery receipt
 /// ledger), and — deliberately turn-only — the final-answer reservation in
 /// [`crate::notify::telegram_conversation`], where a late original and a
 /// self-heal retry must still produce exactly ONE final message. Admitting the
 /// retry here and holding the line there is the point: the retry gets to answer,
 /// the family does not get answered twice.
+///
+/// Turn-only as well is the journal of what a line changes at once, which gets
+/// no attempt id here: an attempt whose answer never reached the family has put
+/// the milk on the list all the same. The journal knows how far it came, so the
+/// retry says what was done, and does not do it again.
 pub(crate) fn web_physical_turn_key(
     reply_chat: &str,
     body: &str,
@@ -232,10 +237,9 @@ pub(crate) fn web_physical_turn_key(
 /// re-read from disk before this command reports success — so a dead pipeline
 /// cannot claim a week it never wrote.
 ///
-/// The draft is journaled against `(turn, attempt)` exactly as the live web turn
-/// is, so a dispatcher refire carrying the SAME occurrence AND attempt replays
-/// the stored outcome instead of drafting twice, while a gateway self-heal retry
-/// — same occurrence, NEW attempt — is answered rather than suppressed.
+/// The draft is journaled against the turn alone, exactly as the live web turn
+/// is, so whatever carries the SAME occurrence replays the stored outcome
+/// instead of drafting twice: a dispatcher refire, and a NEW attempt as well.
 /// Credential-free throughout.
 pub fn run_week_start(
     workgraph_dir: &Path,
@@ -270,9 +274,9 @@ pub fn run_week_start(
     // WG_TURN_ID) is the gateway's opaque occurrence id; without one the words
     // are the key, the same legacy fallback `web-inbound` keeps for older
     // callers. `--attempt-id` (or WG_ATTEMPT_ID) is the canonical attempt id for
-    // this delivery of that occurrence: same (turn, attempt) is a refire and
-    // replays, a new attempt on the same turn is a self-heal and is answered.
-    let physical_turn_key = web_physical_turn_key("web", message, turn_id, attempt_id);
+    // this delivery of that occurrence. It does not count here: the same turn
+    // starts a week once.
+    let physical_turn_key = web_physical_turn_key("web", message, turn_id, None);
 
     let mut applied: Option<serde_json::Value> = None;
     if apply {
@@ -449,4 +453,35 @@ pub fn run_week_start(
         println!("apply:   {a}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_week_is_started_once_per_turn_in_whichever_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for attempt in ["attempt-1", "attempt-2"] {
+            run_week_start(
+                root,
+                "start the week",
+                Some(root),
+                Some("2026-07-27"),
+                true,
+                Some("turn-a"),
+                Some(attempt),
+                true,
+            )
+            .unwrap();
+        }
+        assert!(root.join("plans/2026-W31-family-plan.md").exists());
+        let remembered = std::fs::read_dir(root.join(".wg/telegram-occurrences")).unwrap();
+        let remembered = remembered.filter(|file| {
+            let file = file.as_ref().unwrap().path();
+            file.extension().is_some_and(|kind| kind == "json")
+        });
+        assert_eq!(remembered.count(), 1);
+    }
 }

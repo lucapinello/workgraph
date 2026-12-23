@@ -21,7 +21,8 @@ if [ -z "$WG_TASK_ID" ]; then
   files="$(sed -n 's/^Read the file \(.*\) and write the word in it to the new file \(.*\), .*/\1 \2/p' "$told")"
   [ -z "$files" ] || cp $files
   said="$(cat "$E2E/claude-says" 2>/dev/null || echo "\"$(cat ${files% *})\"")"
-  # Looking at a photo takes as long as the test wants it to.
+  # An answer, and looking at a photo, take as long as the test wants them to.
+  if [ -f "$E2E/answering-takes" ]; then sleep "$(cat "$E2E/answering-takes")"; fi
   if [ -f "$E2E/looking-takes" ] && grep -q "Attached photo: @" "$told"; then sleep "$(cat "$E2E/looking-takes")"; fi
   echo "{\"result\":$said,\"is_error\":$([ -f "$E2E/refuses" ] && echo true || echo false)}"
   exit

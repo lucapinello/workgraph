@@ -219,11 +219,13 @@ class HouseTest(unittest.TestCase):
     def casa(self, *args, **env):
         return run([CASA_WG, "--dir", self.root / ".wg", *args], {**self.env, **env}, self.root)
 
-    def asks_on_the_website(self, text, *how, who="Sam"):
-        """Sam writes into the family's chat there, and the gateway hands it over like this."""
-        turn = f"web-turn-{uuid.uuid4()}"
+    def asks_on_the_website(self, text, *how, who="Sam", turn=None):
+        """Sam writes into the family's chat there, and the gateway hands it over like this. With the
+        `turn` of an earlier line it tries that one again."""
+        turn = turn or f"web-turn-{uuid.uuid4()}"
         said = ("--sender", who, "--message", text, "--default-owner", "ada", *how)
-        done = self.casa("telegram", "web-inbound", *said, WG_TURN_ID=turn)
+        ids = {"WG_TURN_ID": turn, "WG_ATTEMPT_ID": f"attempt-{uuid.uuid4()}"}
+        done = self.casa("telegram", "web-inbound", *said, **ids)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 

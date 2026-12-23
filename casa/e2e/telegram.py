@@ -15,6 +15,7 @@ class Telegram:
         self.sent = []
         self.refuses = None  # (code, reason) while it refuses everything
         self.refused = 0
+        self.silent = False  # while it takes everything and never says a word
         self.strangers = set()  # the bots nobody has written to yet; those may only write to groups
         self._updates = defaultdict(list)
         self._files = {}
@@ -33,6 +34,8 @@ class Telegram:
                 asked = json.loads(self.rfile.read(size) or "{}")
                 _, bot, method = self.path.split("/")
                 bot = bot[len("bot"):].split(":")[0]
+                if telegram.silent:
+                    return telegram._says_nothing()
                 refuses = telegram.refuses
                 if bot in telegram.strangers and not str(asked.get("chat_id", "-")).startswith("-"):
                     refuses = 403, "Forbidden: bot can't initiate conversation with a user"
@@ -60,6 +63,7 @@ class Telegram:
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
 
     def close(self):
+        self.silent = False
         self._server.shutdown()
         self._server.server_close()
 
@@ -122,6 +126,10 @@ class Telegram:
         sender = {"id": int(person), "is_bot": False, "first_name": "Somebody"}
         chat = {"id": int(person), "type": "private"}
         return {"date": int(time.time()), "from": sender, "chat": chat}
+
+    def _says_nothing(self):
+        while self.silent:
+            time.sleep(0.1)
 
     def _next(self):
         with self._lock:
