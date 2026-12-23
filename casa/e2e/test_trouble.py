@@ -45,6 +45,19 @@ class Trouble(HouseTest):
         self.assertIn("Pasta", " ".join(m.text for m in self.telegram.to(SAM)[2:]))
         self.assertEqual(self.casa("keeper", "status").stdout, "All is well.\n")
 
+    def test_somebody_asks_and_the_claude_program_is_too_old(self):
+        (self.dir / "too-old").write_text("--tools\n")
+        self.start("telegram", "listen")
+        self.telegram.writes(SAM, BEN, "Any idea for a quick dinner?")
+        [answer] = self.until("Ben says why", lambda: self.telegram.to(SAM))
+        self.assertEqual(
+            answer.text,
+            "Sorry, I can't answer that. The Claude program on the house computer is too old for it."
+            " Whoever looks after the house can update it.",
+        )
+        self.assertEqual(len(self.told("chat")), 1, "it is not asked again with everything allowed")
+        self.assertIn("Error: The Claude program on this computer is too old.", self.casa("try-model").stderr)
+
     def test_the_connection_drops_for_a_moment(self):
         self.no_claude.write_text("API Error: Unable to connect to API (ENOTFOUND)")
         task = self.add("Book the ferry")

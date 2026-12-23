@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
 # Stands in for Claude. It keeps what it was told, runs every line of its task that begins with
 # "RUN:", and finishes the task the way the house asks its helpers to, after as many seconds as the
-# test wants it to take. In a chat it says what the test wrote down for it.
+# test wants it to take. In a chat it says what the test wrote down for it. How it was started is kept
+# next to what it was told, and house.py looks whether it was allowed more than an answer needs.
 case "$*" in *--version*) echo "0.0.0 (a stand-in)"; exit ;; esac
 told="$E2E/told/${WG_TASK_ID:-chat}.$$"
+{
+  echo "arguments: $(printf '%q ' "$@")"
+  echo "folder: $PWD"
+  echo "in it: $(echo *)"
+  env | grep -E '^((ANTHROPIC|CASA|CLAUDE|WG)_|TZ=)' | sort
+} > "$told.how"
 cat > "$told"
+# One that is too old stops at the first option that it doesn't know.
+for option in "$@"; do
+  if grep -qxF -e "$option" "$E2E/too-old" 2>/dev/null; then echo "error: unknown option '$option'" >&2; exit 1; fi
+done
 if [ -z "$WG_TASK_ID" ]; then
   # Asked to copy a word, it does: that is how the house finds out whether a model can use its tools.
   files="$(sed -n 's/^Read the file \(.*\) and write the word in it to the new file \(.*\), .*/\1 \2/p' "$told")"
@@ -15,7 +26,6 @@ if [ -z "$WG_TASK_ID" ]; then
   echo "{\"result\":$said,\"is_error\":$([ -f "$E2E/refuses" ] && echo true || echo false)}"
   exit
 fi
-{ echo "arguments: $*"; echo "folder: $PWD"; env | grep -E '^((ANTHROPIC|CASA|CLAUDE|WG)_|TZ=)' | sort; } > "$told.how"
 
 say() { echo "{\"type\":\"$1\",\"session_id\":\"made-up-$$\",$2}"; }
 say system '"subtype":"init","model":"made-up","tools":["Bash"]'

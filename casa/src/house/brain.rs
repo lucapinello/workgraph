@@ -22,7 +22,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use worksgood::config::{AuthConfig, Config, EndpointConfig};
 
-use super::claude::{self, Refused, Trouble};
+use super::claude::{self, May, Refused, TooOld, Trouble};
 
 /// Who else can answer: how the settings call it, how people do, and where it usually is.
 const SERVERS: [(&str, &str, Option<&str>); 3] = [
@@ -185,9 +185,10 @@ impl Brain {
             copy.display()
         );
         let model = self.for_wg();
+        let model = model.trim_start_matches("claude:");
         // A large model takes its time to wake up.
         let limit = Duration::from_secs(300);
-        let said = match claude::ask(model.trim_start_matches("claude:"), &prompt, limit) {
+        let said = match claude::ask(model, &prompt, May::DoEverything, limit) {
             Ok(said) => said,
             Err(error) => match error.downcast_ref() {
                 Some(Refused { trouble, said }) => match trouble {
@@ -196,6 +197,7 @@ impl Brain {
                     Some(trouble) => bail!("{}. It said: {said}", trouble.in_short(self)),
                     None => bail!("{} refuses. It said: {said}", self.name),
                 },
+                None if error.is::<TooOld>() => return Err(error),
                 None => return Err(error.context(format!("{} with {}", self.name, self.model))),
             },
         };

@@ -96,6 +96,16 @@ class Shopping(HouseTest):
         self.assertIn("What else?", told)
         self.assertEqual(told.count("Attached photo: @"), 2)
 
+    def test_a_photo_and_a_claude_program_that_is_too_old(self):
+        (self.dir / "too-old").write_text("--restricted\n")
+        self.the_photo_shows(have="lemons", need="eggs")
+        self.open_the_house("listen")
+        self.telegram.sends(SAM, BEN, photo=b"a picture of the fridge")
+        [answer] = self.until("Ben says why", lambda: self.telegram.to(SAM))
+        self.assertIn("The Claude program on the house computer is too old for it.", answer.text)
+        self.assertEqual(len(self.told("chat")), 1, "it is not asked again with everything allowed")
+        self.assertEqual(self.website.crossed_off, {"Lemons": False, "Milk": True})
+
     def test_a_voice_message(self):
         self.website.hears = "add oat milk to the shopping list"
         self.open_the_house("listen")

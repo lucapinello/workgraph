@@ -42,7 +42,8 @@
 //!   send channel.
 
 use crate::graph::HouseholdTask;
-use crate::house::{House, again, claude, questions, tasks, website};
+use crate::house::claude::{self, May};
+use crate::house::{House, again, questions, tasks, website};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -2340,7 +2341,7 @@ impl ReplyComposer for OneshotComposer {
         // well, for the shopping list.
         tokio::task::spawn_blocking(move || {
             let prompt = build_compose_prompt(&dir, &session, &agent, &writer, &message);
-            claude::answer(&dir, &prompt, &model, limit)
+            claude::answer(&dir, &prompt, May::OnlyAnswer, &model, limit)
         })
         .await
         .context("compose task panicked")?
@@ -2351,12 +2352,16 @@ impl ReplyComposer for OneshotComposer {
 /// [`super::telegram_photo::build_vision_prompt`].
 #[async_trait]
 impl super::telegram_photo::VisionComposer for OneshotComposer {
-    async fn compose_vision(&self, prompt: &str, _images: &[PathBuf]) -> Result<String> {
+    async fn compose_vision(&self, prompt: &str, images: &[PathBuf]) -> Result<String> {
+        let folder = images.first().and_then(|image| image.parent());
+        let folder = folder.context("no photo to look at")?.to_path_buf();
         let (dir, prompt) = (self.wg.clone(), prompt.to_string());
         let (model, limit) = (self.model.clone(), self.limit);
-        tokio::task::spawn_blocking(move || claude::answer(&dir, &prompt, &model, limit))
-            .await
-            .context("vision compose task panicked")?
+        tokio::task::spawn_blocking(move || {
+            claude::answer(&dir, &prompt, May::LookInto(&folder), &model, limit)
+        })
+        .await
+        .context("vision compose task panicked")?
     }
 }
 

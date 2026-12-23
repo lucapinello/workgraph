@@ -192,6 +192,22 @@ class HouseTest(unittest.TestCase):
         (self.root / "jobs.toml").write_text(f'on_answer = "Make it so."\n{jobs}\n')
         self.addCleanup(self.clear_away)
 
+    def tearDown(self):
+        """Words from outside can be in what an answer is made from, so Claude may do no more for it
+        than it needs to."""
+        for told in (self.dir / "told").glob("chat.*[0-9]"):
+            asked, how = told.read_text(), told.with_name(f"{told.name}.how").read_text()
+            if asked.startswith("Read the file "):
+                continue  # whether a model can do the work of a helper
+            allowed = ["--tools '' --strict-mcp-config ", "CLAUDE_CODE_DISABLE_ATTACHMENTS=1\n"]
+            if photos := re.findall("^Attached photo: @(.*)/(.*)$", asked, re.M):
+                [folder], names = {folder for folder, _ in photos}, [name for _, name in photos]
+                allowed = ["--tools Read --strict-mcp-config --restricted "]
+                allowed += [f"folder: {folder}\n", f"in it: {' '.join(names)}\n"]
+            for this in allowed:
+                self.assertIn(this, how, f"Claude was asked:\n{asked}")
+            self.assertNotIn("bypassPermissions", how, f"Claude was asked:\n{asked}")
+
     def clear_away(self):
         for _ in range(3):
             for pid, _ in self.programs():
