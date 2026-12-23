@@ -82,7 +82,8 @@ pub fn learn_number(wg: &Path, number: &str, name: &str) -> Result<()> {
     if is_numeric_id(&name) || people.find_by_user(number).is_some() {
         return Ok(());
     }
-    if let Some(person) = people.bindings.iter_mut().find(|p| p.telegram_user == name) {
+    let is_theirs = |p: &&mut TelegramBinding| normalize_identity(&p.telegram_user) == name;
+    if let Some(person) = people.bindings.iter_mut().find(is_theirs) {
         person.telegram_user = number.into();
         people.save(&agency)?;
     }
@@ -201,6 +202,25 @@ mod tests {
         assert!(owner(&h).is_err(), "not simply the next one");
         let (_d, h) = house(&[]);
         assert!(owner(&h).is_err());
+    }
+
+    /// In a list that was made by hand it may stand as Telegram shows it.
+    #[test]
+    fn a_name_is_the_same_name_however_it_was_written_down() {
+        let (_d, h) = house(&[]);
+        let agency = h.wg.join("agency");
+        let mut map = TelegramBindingMap::default();
+        for name in ["@Ada_L", "ben_l"] {
+            let mut one = TelegramBinding::new("1", name, name, None, chrono::Utc::now());
+            one.telegram_user = name.into();
+            map.bindings.push(one);
+        }
+        map.save(&agency).unwrap();
+        learn_number(&h.wg, "5550001", "ada_l").unwrap();
+        learn_number(&h.wg, "5550002", "Ben_L").unwrap();
+        let now = TelegramBindingMap::load(&agency).unwrap().bindings;
+        let now: Vec<_> = now.iter().map(|p| p.telegram_user.as_str()).collect();
+        assert_eq!(now, ["5550001", "5550002"]);
     }
 
     #[test]
