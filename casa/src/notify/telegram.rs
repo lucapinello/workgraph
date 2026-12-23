@@ -378,6 +378,15 @@ impl TelegramChannel {
         Ok(json)
     }
 
+    /// The number that this group has now, if Telegram gave it another one. It says so when somebody asks
+    /// how many are in the old one, which nobody in the group can see.
+    pub(crate) async fn new_number(&self, group: &str) -> Option<String> {
+        let group = serde_json::json!({ "chat_id": group });
+        let (_, said) = self.answer_to("getChatMemberCount", &group).await.ok()?;
+        let new = said["parameters"]["migrate_to_chat_id"].as_i64()?;
+        Some(new.to_string())
+    }
+
     /// What Telegram answers, also when it refuses. `Err`: nobody can tell whether it did it.
     async fn answer_to(
         &self,

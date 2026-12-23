@@ -694,6 +694,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
         let mut pending_founding: std::collections::HashMap<String, PendingFounding> =
             std::collections::HashMap::new();
         let mut door = Door::new(&workgraph_dir, &route_config, chat_id);
+        door.catches_up(&channel).await;
 
         // What came in while the photos of an album were being gathered.
         let mut later: VecDeque<crate::notify::IncomingMessage> = VecDeque::new();

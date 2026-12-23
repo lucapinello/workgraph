@@ -208,6 +208,18 @@ class NobodyWroteToThemYet(NoGroupYet):
         self.assertEqual(len(said()), 3)
 
 
+class ItMovedWhileTheHouseWasOff(AtTheDoor):
+    """For longer than a day. Telegram keeps no message for that long."""
+
+    def before(self):
+        self.telegram.moves(GROUP, "-1001009")
+
+    def test_nobody_has_to_say_whose_group_it_is(self):
+        self.in_the_group("-1001009", "Ada, what's for dinner?")
+        self.assertEqual(self.groups(), ["-1001009", "-1001009"])
+        self.assertEqual(self.telegram.to(SAM), [])
+
+
 class SettingsOfTheWholeComputer(AtTheDoor):
     """The house has none of its own."""
 

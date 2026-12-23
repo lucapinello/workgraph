@@ -4,7 +4,7 @@
 //! house listens to its people, and in the family's own group to everybody. A stranger reads one
 //! friendly line, and a group that the house doesn't know never hears from it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -28,6 +28,8 @@ const AGAIN: Duration = Duration::minutes(10);
 /// How many links of the website somebody may try in that time whom the house doesn't know. The
 /// family waits while the website is asked about one.
 const LINKS: usize = 5;
+/// How long the first message may wait for what Telegram says about the family's group.
+const LOOKS_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The groups that whoever looks after the house was asked about, each with the number it has now
 /// (see [`Door::follows`]).
@@ -118,6 +120,20 @@ impl Door {
                 asked.insert(to.into(), to.into());
             })
         })
+    }
+
+    /// The family's group may have got a new number while nobody was listening, or an older version
+    /// was that didn't mind. Telegram keeps such a message for a day, and the number for good.
+    pub(crate) async fn catches_up(&mut self, bot: &TelegramChannel) {
+        let groups: BTreeSet<_> = self.groups().map(String::from).collect();
+        for group in groups.iter().filter(|chat| chat.starts_with('-')) {
+            let now = tokio::time::timeout(LOOKS_FOR, bot.new_number(group)).await;
+            if let Ok(Some(now)) = now
+                && let Some(Err(e)) = self.follows(group, &now)
+            {
+                eprintln!("[casa] could not keep the group's new number: {e:#}");
+            }
+        }
     }
 
     /// Somebody of the family writes in a group that isn't the family's. It may be their new one,

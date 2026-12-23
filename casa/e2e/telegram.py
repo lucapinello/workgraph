@@ -44,7 +44,7 @@ class Telegram:
                 refuses = telegram.refuses
                 if bot in telegram.strangers and not chat.startswith("-"):
                     refuses = 403, "Forbidden: bot can't initiate conversation with a user"
-                if chat in telegram._moved:
+                if chat in telegram._moved and method != "getChat":  # it still tells about the old one
                     refuses = 400, "Bad Request: group chat was upgraded to a supergroup chat"
                     more = {"parameters": {"migrate_to_chat_id": int(telegram._moved[chat])}}
                 if refuses:
@@ -90,9 +90,13 @@ class Telegram:
             said["entities"] = [{"type": "bot_command", "offset": 0, "length": length}]
         self._deliver(bot, message=said)
 
-    def moves(self, group, to, bot, whom, told_in_the_new=False):
+    def moves(self, group, to, bot=None, whom=None, told_in_the_new=False):
         """Telegram turns this group into a supergroup, which has a number of its own. That is told in
-        both of them, but a bot may miss one. From then on nothing arrives at the old number."""
+        both of them, but a bot may miss one, and without a bot nobody hears of it. From then on
+        nothing arrives at the old number."""
+        self._moved[group] = to
+        if not bot:
+            return
         said = {"message_id": self._next(), **self._from(whom)}
         if told_in_the_new:
             said["chat"] = {"id": int(to), "type": "supergroup"}
@@ -100,7 +104,6 @@ class Telegram:
         else:
             said["chat"] = {"id": int(group), "type": "group"}
             said["migrate_to_chat_id"] = int(to)
-        self._moved[group] = to
         self._deliver(bot, message=said)
 
     def sends(self, person, bot, **what):
