@@ -15,11 +15,16 @@ use crate::notify::casa_audience;
 use crate::notify::casa_feed;
 use crate::notify::relay_receipt;
 use crate::notify::telegram::TelegramConfig;
+use crate::notify::telegram_conversation::{ON_THE_WEBSITE, unproven_delivery};
 use anyhow::Result;
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::commands::telegram::{load_feed_persona_catalog, project_root, surface_mirror_failure};
+
+/// How long a reply on the website waits for Telegram, which has it only for the phones.
+const PATIENCE_WITH_TELEGRAM: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplyScope {
@@ -41,8 +46,10 @@ impl ReplyScope {
 ///
 /// Every family-visible reply produced by this command module is sent through
 /// this context. It resolves the configured presentation, applies the
-/// engine-side family-voice guard to direct replies, and mirrors only confirmed
-/// GROUP deliveries to the casa feed. Private replies never touch that file.
+/// engine-side family-voice guard to direct replies, and mirrors only GROUP
+/// deliveries to the casa feed: the confirmed ones, and whatever answers a line
+/// from the website, which is read there also when Telegram cannot be reached.
+/// Private replies never touch that file.
 #[derive(Clone)]
 pub(crate) struct FamilyReplyDelivery {
     feed_path: PathBuf,
@@ -163,7 +170,8 @@ impl FamilyReplyDelivery {
 
     /// Mirror the exact guarded bytes that Telegram accepted, excluding the
     /// transient latency acknowledgement that a later edit replaces — and write
-    /// the ENGINE's OWN RECEIPT for the delivery that produced them.
+    /// the ENGINE's OWN RECEIPT for the delivery that produced them. Without a
+    /// `message_id` that receipt says that the phones are not proven to have them.
     ///
     /// The receipt is written HERE, at the one point where all four facts are in
     /// hand at once: the accepted turn, the row's global feed id, the bot that
@@ -303,7 +311,7 @@ impl FamilyReplyDelivery {
             Err(failure) => {
                 let detail = failure.to_string();
                 eprintln!(
-                    "[{}] casa feed: the reply was sent but NOT recorded: {detail}",
+                    "[{}] casa feed: the reply was NOT recorded: {detail}",
                     chrono::Utc::now().format("%H:%M:%S"),
                 );
                 MirrorOutcome::Failed(detail)
@@ -343,7 +351,7 @@ impl FamilyReplyDelivery {
     ) {
         if let Err(e) = outcome {
             eprintln!(
-                "[{}] casa audience: the reply was sent but its audience was NOT recorded: {e}",
+                "[{}] casa audience: the audience of the reply was NOT recorded: {e}",
                 chrono::Utc::now().format("%H:%M:%S"),
             );
         }
@@ -513,6 +521,52 @@ impl<S> ScopedFamilyReplySink<S> {
             GuardPolicy::AlreadyGuarded => text.to_string(),
         }
     }
+
+    /// Whether this answers a line that was written on the website.
+    fn answers_the_website(&self) -> bool {
+        self.delivery.canonical_turn().is_some()
+    }
+
+    /// What Telegram says to a reply. One on the website does not wait long for it.
+    async fn wait_for_telegram<T>(
+        &self,
+        says: impl Future<Output = Result<T>> + Send,
+    ) -> Result<T> {
+        if !self.answers_the_website() {
+            return says.await;
+        }
+        match tokio::time::timeout(PATIENCE_WITH_TELEGRAM, says).await {
+            Ok(said) => said,
+            Err(_) => Err(unproven_delivery("Telegram did not answer in time")),
+        }
+    }
+
+    /// Telegram did not take this reply, or did not say so. Whoever wrote on the
+    /// website reads it there all the same, and that is where it is delivered.
+    fn without_telegram(
+        &self,
+        bot_id: &str,
+        guarded: &str,
+        outcome: relay_receipt::RelayOutcome,
+        phase: relay_receipt::ReplyPhase,
+        error: anyhow::Error,
+    ) -> Result<()> {
+        if !self.answers_the_website() {
+            return Err(error);
+        }
+        let mirrored = self
+            .delivery
+            .mirror(self.scope, bot_id, guarded, None, outcome, phase);
+        if !matches!(mirrored, MirrorOutcome::Recorded { .. }) {
+            return Err(error);
+        }
+        eprintln!(
+            "[{}] the reply is on the website, but not proven to be on the phones: {}",
+            chrono::Utc::now().format("%H:%M:%S"),
+            crate::notify::telegram::redact_bot_token(&format!("{error:#}")),
+        );
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -533,10 +587,20 @@ where
         phase: relay_receipt::ReplyPhase,
     ) -> Result<Option<String>> {
         let guarded = self.guarded(text);
-        let mid = self
-            .inner
-            .send_phase(bot_id, chat_id, &guarded, phase)
-            .await?;
+        let sent = self
+            .wait_for_telegram(self.inner.send_phase(bot_id, chat_id, &guarded, phase))
+            .await;
+        let mid = match sent {
+            Ok(mid) => mid,
+            Err(error) => {
+                let send = relay_receipt::RelayOutcome::Send;
+                self.without_telegram(bot_id, &guarded, send, phase, error)?;
+                // Only the answer settles the turn. After an ack that is not on
+                // Telegram there is nothing to edit: the answer is sent afresh.
+                let answered = phase == relay_receipt::ReplyPhase::Final;
+                return Ok(answered.then(|| ON_THE_WEBSITE.to_string()));
+            }
+        };
         // The transport's own answer travels with the row it proves: the receipt
         // is written from `mid`, never inferred from the row afterwards.
         let mirrored = self.delivery.mirror(
@@ -571,9 +635,16 @@ where
         phase: relay_receipt::ReplyPhase,
     ) -> Result<()> {
         let guarded = self.guarded(text);
-        self.inner
-            .edit_phase(bot_id, chat_id, message_id, &guarded, phase)
-            .await?;
+        let edited = self
+            .wait_for_telegram(
+                self.inner
+                    .edit_phase(bot_id, chat_id, message_id, &guarded, phase),
+            )
+            .await;
+        if let Err(error) = edited {
+            let edit = relay_receipt::RelayOutcome::Edit;
+            return self.without_telegram(bot_id, &guarded, edit, phase, error);
+        }
         // An EDIT of the ack into the final answer is a different delivery from a
         // fresh SEND, with a different message id story — typed so a fallback
         // send after a refused edit cannot be read as the edit that never

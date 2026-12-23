@@ -1,6 +1,8 @@
 """What somebody hears who writes to a helper."""
 import datetime
+import json
 import time
+import uuid
 
 from house import ADA, BEN, BOT, GROUP, SAM, HouseTest, a_helper, named
 from model import ChatModel
@@ -298,3 +300,64 @@ class ChatOnTheWebsite(HouseTest):
         self.until("it is done", lambda: ("sam__ada", done) in said())
         self.assertEqual(said(), [("sam__ada", started), ("sam__ada", done)])
         self.assertEqual(self.telegram.to(SAM) + self.telegram.to(GROUP), [])
+
+
+class TheScreenWhileTelegramIsAway(HouseTest):
+    """Who writes on the website reads the answer there. Telegram has it only for the phones."""
+
+    def rows(self, name):
+        file = self.root / f".casa/{name}.jsonl"
+        return [json.loads(row) for row in file.read_text().splitlines()] if file.exists() else []
+
+    def reads(self, text, takes=0, again=False):
+        """What Sam reads there when he writes this, and whether it is proven to be on the phones.
+        Claude needs `takes` seconds for the answer, and nobody waits much longer than that."""
+        turn = f"web-turn-{uuid.uuid4()}"
+        (self.dir / "answering-takes").write_text(str(takes))
+        start = time.monotonic()
+        said = self.asks_on_the_website(text, turn=turn)
+        self.assertLess(time.monotonic() - start, takes + 20, text)
+        # The website takes these words for a line that nobody answered.
+        self.assertNotRegex(said, "glitched|timed-out|sessionless")
+        if again:
+            self.asks_on_the_website(text, turn=turn)
+        on_the_phones = {receipt["feedId"]: receipt["status"] for receipt in self.rows("relay-receipts")}
+        rows = enumerate(self.rows("group-feed"), 1)
+        return [(row["text"], on_the_phones.get(id)) for id, row in rows if row["turnId"] == turn]
+
+    def on_the_list(self):
+        week = f"{datetime.date.today():%G-W%V}"
+        return [row["text"] for row in json.loads((self.root / f".casa/shopping/{week}.json").read_text())["added"]]
+
+    def is_answered_there(self):
+        self.claude_will_say("Pasta tonight.")
+        pasta = ("Pasta tonight.", "unproven")
+        with self.subTest("an answer"):
+            self.assertEqual(self.reads("what's for dinner tonight?"), [pasta])
+        with self.subTest("an answer that takes a while"):
+            self.assertEqual(self.reads("any idea for dinner on Friday?", takes=6).count(pasta), 1)
+        with self.subTest("a change that is made at once"):
+            done = ("Done \u2014 oat milk on the shopping list \U0001f6d2", "unproven")
+            self.assertEqual(self.reads("add oat milk to the shopping list", again=True), [done])
+            self.assertEqual(self.on_the_list(), ["oat milk"])
+        with self.subTest("a round of everybody"):
+            self.assertIn(pasta, self.reads("what do you all think about pizza?"))
+        self.assertEqual(self.telegram.sent, [])
+
+    def is_on_both_again(self):
+        answer = "Fish on Monday."
+        self.claude_will_say(answer)
+        self.assertEqual(self.reads("any idea for dinner on Monday?"), [(answer, "delivered")])
+        self.assertEqual([m.text for m in self.telegram.to(GROUP)], [answer])
+
+    def test_it_refuses_everything(self):
+        self.telegram.refuses = (400, "Bad Request: chat not found")
+        self.is_answered_there()
+        self.telegram.refuses = None
+        self.is_on_both_again()
+
+    def test_it_never_says_a_word(self):
+        self.telegram.silent = True
+        self.is_answered_there()
+        self.telegram.silent = False
+        self.is_on_both_again()

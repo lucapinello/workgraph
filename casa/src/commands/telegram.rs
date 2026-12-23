@@ -4778,7 +4778,9 @@ mod tests {
         );
     }
     use crate::casa::remind::parse_naive_now;
-    use crate::casa::reply_delivery::{RecordingSink, write_engine_receipt_at};
+    use crate::casa::reply_delivery::{
+        RecordingSink, ScopedFamilyReplySink, write_engine_receipt_at,
+    };
     use crate::notify::telegram::TelegramBotConfig;
     use crate::notify::{casa_audience, relay_receipt};
     use async_trait::async_trait;
@@ -9183,6 +9185,174 @@ domains = ["coordination"]
             "the retry's receipt records WHICH attempt reached the family"
         );
         assert_eq!(receipts[1].message_id, Some(503));
+    }
+
+    // --- a line from the website while Telegram is away ----------------------
+
+    /// Telegram for a house that cannot reach it: it refuses everything, or it never answers.
+    struct NoTelegram {
+        never_answers: bool,
+    }
+    impl NoTelegram {
+        async fn says<T>(&self) -> Result<T> {
+            if self.never_answers {
+                std::future::pending::<()>().await;
+            }
+            anyhow::bail!("Telegram API error (400 Bad Request): Bad Request: chat not found")
+        }
+    }
+    #[async_trait]
+    impl ReplySink for NoTelegram {
+        async fn send(&self, _b: &str, _c: &str, _t: &str) -> Result<Option<String>> {
+            self.says().await
+        }
+        async fn edit(&self, _b: &str, _c: &str, _m: &str, _t: &str) -> Result<()> {
+            self.says().await
+        }
+    }
+
+    /// The delivery of what is said to this line from the website.
+    fn delivery_through<S>(telegram: S, feed: &Path) -> ScopedFamilyReplySink<S> {
+        opaque_delivery(feed).with_turn_override(ENGINE_TURN).wrap(
+            telegram,
+            ReplyScope::Group,
+            GuardPolicy::AlreadyGuarded,
+        )
+    }
+
+    async fn soon<T>(work: impl Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), work)
+            .await
+            .expect("it waited for Telegram")
+    }
+
+    /// What stands on the website, row by row: which part of the turn it is, the words, and what the
+    /// receipt says about the phones.
+    fn on_the_website(feed: &Path, root: &Path) -> Vec<[String; 3]> {
+        let receipts = relay_receipt::read_all(root);
+        let read = |(i, line): (usize, &String)| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let of_this_row = |r: &&relay_receipt::Receipt| r.feed_id == i as i64 + 1;
+            let receipt = receipts.iter().find(of_this_row).expect("a receipt");
+            let word = |key: &str| row[key].as_str().unwrap().to_string();
+            let phones = format!("{:?} {:?}", receipt.outcome, receipt.status);
+            [word("replyPhase"), word("text"), phones]
+        };
+        feed_lines(feed).iter().enumerate().map(read).collect()
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_line_from_the_website_stands_there_once_without_telegram() {
+        use crate::notify::telegram_conversation::send_reply_once;
+        for never_answers in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, text) = (dir.path(), "Dinner is pasta.");
+            let feed = casa_feed::feed_path_for(root);
+            let away = delivery_through(NoTelegram { never_answers }, &feed);
+            let sent = send_reply_once(root, ENGINE_TURN, "harbor", "group-chat", text, &away);
+            soon(sent).await.expect("the answer is on the website");
+            let answer = [["final", text, "Send Unproven"]];
+            assert_eq!(on_the_website(&feed, root), answer);
+            assert_eq!(relay_receipt::read_all(root)[0].message_id, None);
+
+            // Telegram is back, and the gateway hands over the same turn again.
+            let back = delivery_through(NumberedReplySink::default(), &feed);
+            send_reply_once(root, ENGINE_TURN, "harbor", "group-chat", text, &back)
+                .await
+                .unwrap();
+            assert_eq!(on_the_website(&feed, root), answer);
+            assert!(back.inner.sends.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_should_replace_its_ack_stands_on_the_website_without_telegram() {
+        use relay_receipt::ReplyPhase::Ack;
+        for never_answers in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let feed = casa_feed::feed_path_for(dir.path());
+            // Telegram takes the ack, and is gone when the answer is there.
+            let ack = delivery_through(NumberedReplySink::default(), &feed)
+                .send_phase("harbor", "group-chat", "One moment.", Ack)
+                .await
+                .unwrap()
+                .unwrap();
+            let away = delivery_through(NoTelegram { never_answers }, &feed);
+            soon(away.edit("harbor", "group-chat", &ack, "Dinner is pasta."))
+                .await
+                .expect("the answer is on the website");
+            assert_eq!(
+                on_the_website(&feed, dir.path()),
+                [
+                    ["ack", "One moment.", "Send Delivered"],
+                    ["final", "Dinner is pasta.", "Edit Unproven"],
+                ],
+            );
+        }
+    }
+
+    /// Otherwise the answer would be sent as a change to a message that is not there.
+    #[tokio::test]
+    async fn an_ack_that_is_only_on_the_website_is_no_message_to_replace() {
+        use relay_receipt::ReplyPhase::Ack;
+        let dir = tempfile::tempdir().unwrap();
+        let feed = casa_feed::feed_path_for(dir.path());
+        let refuses = NoTelegram {
+            never_answers: false,
+        };
+        let ack = delivery_through(refuses, &feed)
+            .send_phase("harbor", "group-chat", "One moment.", Ack)
+            .await
+            .expect("the ack is on the website");
+        assert_eq!(ack, None);
+        let stands_there = on_the_website(&feed, dir.path());
+        assert_eq!(stands_there, [["ack", "One moment.", "Send Unproven"]]);
+    }
+
+    /// Whoever wrote in Telegram looks there for the answer, and what is private stays off the website.
+    #[tokio::test]
+    async fn only_a_line_from_the_website_is_answered_there_without_telegram() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = casa_feed::feed_path_for(dir.path());
+        for (turn, scope) in [("", ReplyScope::Group), (ENGINE_TURN, ReplyScope::Private)] {
+            let refuses = NoTelegram {
+                never_answers: false,
+            };
+            let sink = opaque_delivery(&feed).with_turn_override(turn).wrap(
+                refuses,
+                scope,
+                GuardPolicy::AlreadyGuarded,
+            );
+            let sent = sink.send("harbor", "a-chat", "Dinner is pasta.").await;
+            assert!(format!("{:#}", sent.unwrap_err()).starts_with("Telegram API error (400"));
+            let edited = sink.edit("harbor", "a-chat", "501", "It is pasta.").await;
+            assert!(edited.is_err());
+        }
+        assert!(feed_lines(&feed).is_empty());
+    }
+
+    /// An answer that stands on neither side has not been given: the same turn is answered later.
+    #[tokio::test]
+    async fn an_answer_that_is_on_neither_side_is_still_to_be_given() {
+        use crate::notify::telegram_conversation::send_reply_once;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, text) = (dir.path(), "Dinner is pasta.");
+        let feed = casa_feed::feed_path_for(root);
+        std::fs::create_dir_all(&feed).unwrap(); // a folder: no row can be written there
+        let refuses = NoTelegram {
+            never_answers: false,
+        };
+        let away = delivery_through(refuses, &feed);
+        let sent = send_reply_once(root, ENGINE_TURN, "harbor", "group-chat", text, &away).await;
+        assert!(format!("{:#}", sent.unwrap_err()).starts_with("Telegram API error (400"));
+
+        std::fs::remove_dir(&feed).unwrap();
+        let back = delivery_through(NumberedReplySink::default(), &feed);
+        send_reply_once(root, ENGINE_TURN, "harbor", "group-chat", text, &back)
+            .await
+            .unwrap();
+        let answer = [["final", text, "Send Delivered"]];
+        assert_eq!(on_the_website(&feed, root), answer);
     }
 
     /// ITEM 7 — during a SEALED run an engine reply that carries no canonical

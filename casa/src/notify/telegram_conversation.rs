@@ -1693,9 +1693,9 @@ pub async fn send_canonical_reply_once(
     )
 }
 
-/// The "message" of an answer that is on the website: the family has no group on Telegram, or it belongs
-/// into a chat there.
-const ON_THE_WEBSITE: &str = "website";
+/// The "message" of an answer that is on the website: the family has no group on Telegram, it belongs
+/// into a chat there, or Telegram did not take it.
+pub(crate) const ON_THE_WEBSITE: &str = "website";
 
 /// Production sink: resolves `bot_id` against the config and sends via that
 /// bot's [`TelegramChannel`], falling back to the first configured bot so a
