@@ -1280,7 +1280,11 @@ impl ReplySink for TurnDeliverySink<'_> {
                             // taken above must not silence the retry.
                             self.release_non_answer();
                         }
-                        self.mark_retryable("send");
+                        // Without its ack a turn goes on. Should it fail
+                        // after all, it says so itself.
+                        if phase != ReplyPhase::Ack {
+                            self.mark_retryable("send");
+                        }
                         Err(error)
                     }
                 }
@@ -2646,9 +2650,9 @@ async fn run_conversation_turn_with_week_context(
                     retry_ack_message_id.as_deref(),
                 )
                 .await?;
-                if matches!(outcome, TurnOutcome::TimedOut { acked: true }) {
-                    // The ack landed, but the logical reply did not. Preserve
-                    // its message id as retry state so a same-key attempt edits
+                if matches!(outcome, TurnOutcome::TimedOut { .. }) {
+                    // The logical reply did not land. Preserve the message id of
+                    // an ack that did as retry state, so a same-key attempt edits
                     // that ack when the session eventually answers.
                     durable_sink.rearm_incomplete_ack();
                 }
@@ -2941,6 +2945,27 @@ async fn persist_and_deliver_historical_workout(
     Ok(TurnOutcome::Replied { acked })
 }
 
+/// How long a turn waits for Telegram to take its latency ack: the answer may be there already.
+const PATIENCE_WITH_THE_ACK: Duration = Duration::from_secs(3);
+
+/// Send the latency ack. The turn goes on without one that cannot be sent. Returns whether it is there,
+/// and the message that the answer can replace.
+async fn send_ack(sink: &dyn ReplySink, route: &ReplyRoute) -> (bool, Option<String>) {
+    let line = ack_line();
+    let phase = crate::notify::relay_receipt::ReplyPhase::Ack;
+    let sent = sink.send_phase(&route.bot_id, &route.chat_id, &line, phase);
+    let error = match tokio::time::timeout(PATIENCE_WITH_THE_ACK, sent).await {
+        Ok(Ok(message_id)) => return (true, message_id),
+        Ok(Err(e)) => super::telegram::redact_bot_token(&format!("{e:#}")),
+        Err(_) => "Telegram did not answer in time".to_string(),
+    };
+    eprintln!(
+        "[{}] the waiting message was not delivered, the turn goes on without it: {error}",
+        chrono::Utc::now().format("%H:%M:%S"),
+    );
+    (false, None)
+}
+
 /// Drive a bounded compose turn: race the composer against the ack/timeout
 /// clock. Emits the latency ack once past `ack_after`; on success relays the
 /// answer (editing the ack in place); on failure OR at `reply_timeout` sends the
@@ -3151,15 +3176,7 @@ async fn run_composed_turn(
                     // reservation: a crash between this line and the final used
                     // to leave the family with an hourglass and the turn marked
                     // delivered, which suppressed the real answer forever.
-                    ack_mid = sink
-                        .send_phase(
-                            &route.bot_id,
-                            &route.chat_id,
-                            &ack_line(),
-                            crate::notify::relay_receipt::ReplyPhase::Ack,
-                        )
-                        .await?;
-                    acked = true;
+                    (acked, ack_mid) = send_ack(sink, route).await;
                 }
                 if start.elapsed() >= timing.reply_timeout {
                     eprintln!(
@@ -3893,6 +3910,7 @@ async fn await_session_reply(
     let start = Instant::now();
     let mut acked = initial_ack_message_id.is_some();
     let mut ack_mid = initial_ack_message_id.map(str::to_string);
+    let mut ack_due = !acked;
     loop {
         if let Some(reply) = read_new_reply(workgraph_dir, session_ref, baseline, request_id)? {
             let guarded = guard_legacy_reply_and_sync_outbox(
@@ -3914,17 +3932,10 @@ async fn await_session_reply(
             return Ok(TurnOutcome::Replied { acked });
         }
         let elapsed = start.elapsed();
-        if !acked && elapsed >= timing.ack_after {
+        if ack_due && elapsed >= timing.ack_after {
             // The turn is running long — break the silence immediately.
-            ack_mid = sink
-                .send_phase(
-                    &route.bot_id,
-                    &route.chat_id,
-                    &ack_line(),
-                    crate::notify::relay_receipt::ReplyPhase::Ack,
-                )
-                .await?;
-            acked = true;
+            ack_due = false;
+            (acked, ack_mid) = send_ack(sink, route).await;
         }
         if elapsed >= timing.reply_timeout {
             return Ok(TurnOutcome::TimedOut { acked });
@@ -5490,10 +5501,127 @@ domains = ["calendar", "coordination"]
         assert_eq!(persisted[0].content, "I heard you.");
     }
 
-    /// If the latency acknowledgement itself fails, the composer future is
-    /// dropped before it can persist a final reply. A same-key retry may
-    /// recompose, but must not repeat the already-recorded human turn or
-    /// correction side effects.
+    /// Telegram as a house finds it that cannot reach it for a moment: the waiting message is refused or
+    /// never answered, and what is sent after it gets through.
+    #[derive(Default)]
+    struct NoAckSink {
+        never_answers: bool,
+        after_it: RecSink,
+    }
+    #[async_trait]
+    impl ReplySink for NoAckSink {
+        async fn send(&self, bot_id: &str, chat_id: &str, text: &str) -> Result<Option<String>> {
+            if text != ack_line() {
+                return self.after_it.send(bot_id, chat_id, text).await;
+            }
+            if self.never_answers {
+                std::future::pending::<()>().await;
+            }
+            anyhow::bail!("Telegram API error (502): Bad Gateway")
+        }
+    }
+    impl NoAckSink {
+        fn texts(&self) -> Vec<String> {
+            self.after_it
+                .calls()
+                .into_iter()
+                .map(|call| call.2)
+                .collect()
+        }
+    }
+
+    fn a_turn(session_ref: &str) -> ConversationPlan {
+        ConversationPlan::Converse {
+            session_ref: session_ref.to_string(),
+            agent_id: "persona-14".to_string(),
+            route: ReplyRoute {
+                bot_id: "voice-14".to_string(),
+                chat_id: "-1001400".to_string(),
+            },
+            entry: Entry::GroupElected,
+            requester: "member-14".to_string(),
+            channel: crate::graph::OriginChannel::TelegramGroup,
+        }
+    }
+
+    /// It comes without its waiting message, once and soon: the answer that is composed here, and the one
+    /// of a helper whose session is running.
+    #[tokio::test]
+    async fn an_answer_does_not_depend_on_its_waiting_message() {
+        let composer = FakeComposer::ok_after("Dinner is pasta.", Duration::from_millis(200));
+        let composed: Option<&dyn ReplyComposer> = Some(&composer);
+        for (composer, never_answers) in [
+            (composed, false),
+            (composed, true),
+            (None, false),
+            (None, true),
+        ] {
+            let dir = tempdir().unwrap();
+            let session = create_session(dir.path(), SessionKind::Interactive, &[], None).unwrap();
+            let sink = NoAckSink {
+                never_answers,
+                ..Default::default()
+            };
+            let running_session = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if composer.is_none() {
+                    chat::append_outbox_ref(dir.path(), &session, "Dinner is pasta.", "a-turn")
+                        .unwrap();
+                }
+            };
+            let plan = a_turn(&session);
+            let timing = AckTiming {
+                reply_timeout: Duration::from_secs(30),
+                ..fast_timing()
+            };
+            let turn = run_conversation_turn(
+                dir.path(),
+                &plan,
+                "what's for dinner?",
+                "a-turn",
+                timing,
+                composer,
+                &sink,
+            );
+            let both = async { tokio::join!(turn, running_session).0 };
+            let outcome = tokio::time::timeout(Duration::from_secs(10), both)
+                .await
+                .expect("the answer waited for the waiting message")
+                .expect("the turn ended with its waiting message");
+            assert_eq!(outcome, TurnOutcome::Replied { acked: false });
+            assert_eq!(sink.texts(), ["Dinner is pasta."]);
+        }
+    }
+
+    /// A turn that went on without its waiting message has not failed: what it said is not sent again.
+    #[tokio::test]
+    async fn an_apology_after_a_refused_waiting_message_is_not_sent_again_as_the_answer() {
+        let dir = tempdir().unwrap();
+        let session = create_session(dir.path(), SessionKind::Interactive, &[], None).unwrap();
+        let sink = NoAckSink::default();
+        let composer = FakeComposer {
+            reply: Err("Claude is away".to_string()),
+            delay: Duration::from_millis(200),
+        };
+        for _ in 0..2 {
+            run_conversation_turn(
+                dir.path(),
+                &a_turn(&session),
+                "what's for dinner?",
+                "turn-with-an-apology",
+                fast_timing(),
+                Some(&composer),
+                &sink,
+            )
+            .await
+            .expect("the turn ended with its waiting message");
+            assert_eq!(sink.texts(), [glitch_line()]);
+        }
+    }
+
+    /// If the latency acknowledgement itself fails, the answer is sent as a
+    /// message of its own. A same-key replay must not repeat it, nor the
+    /// already-recorded human turn or correction side effects.
     #[tokio::test]
     async fn failed_composed_ack_retry_keeps_one_inbox_turn_and_correction() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5558,8 +5686,9 @@ domains = ["calendar", "coordination"]
             Some(&composer),
             &sink,
         )
-        .await;
-        assert!(first.is_err(), "the first acknowledgement must fail");
+        .await
+        .unwrap();
+        assert_eq!(first, TurnOutcome::Replied { acked: false });
 
         run_conversation_turn(
             dir.path(),
@@ -5584,8 +5713,12 @@ domains = ["calendar", "coordination"]
         .await
         .unwrap();
 
-        assert_eq!(sink.sends.load(Ordering::SeqCst), 2);
-        assert_eq!(sink.edits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sink.sends.load(Ordering::SeqCst),
+            2,
+            "the failed ack and one answer"
+        );
+        assert_eq!(sink.edits.load(Ordering::SeqCst), 0, "no ack to replace");
         let inbox = chat::read_inbox_ref(dir.path(), &session_ref).unwrap();
         assert_eq!(
             inbox
@@ -5924,11 +6057,9 @@ domains = ["calendar", "coordination"]
             None,
             &sink,
         )
-        .await;
-        assert!(
-            first.is_err(),
-            "the first latency acknowledgement must fail"
-        );
+        .await
+        .unwrap();
+        assert_eq!(first, TurnOutcome::TimedOut { acked: false });
 
         let responder_dir = workgraph_dir.clone();
         let responder_session = session_ref.clone();

@@ -100,6 +100,17 @@ class Chat(HouseTest):
         self.assertNotEqual(gone.returncode, 0)
         self.assertIn("doesn't answer: it could not be reached.", gone.stderr)
 
+    def test_an_answer_comes_although_the_word_to_wait_for_it_could_not_be_sent(self):
+        self.claude_will_say("Pasta tonight.")
+        (self.dir / "answering-takes").write_text("9")
+        self.telegram.writes(SAM, ADA, "what's for dinner?")
+        self.until("Ada thinks about it", lambda: self.told("chat"))
+        self.telegram.refuses = (502, "Bad Gateway")
+        time.sleep(6)
+        self.telegram.refuses = None
+        self.until("Ada answers", lambda: self.telegram.to(SAM), 30)
+        self.assertEqual([m.text for m in self.telegram.to(SAM)], ["Pasta tonight."])
+
     def test_a_piece_of_work(self):
         self.claude_will_say("Let me see.\nTASK_CREATE: find a cake for Saturday")
         (self.dir / "takes").write_text("25")
