@@ -14,6 +14,8 @@ class Website:
         self.notes = []  # what the helpers said in somebody's chat with one of them
         self.invites = {}  # whom it gave a link to join by
         self.came_by_a_link = []  # with which one, and the number Telegram has for them
+        self.is_new = False  # nobody lives here yet, so whoever signs in may make it theirs
+        self.founded_by = []
         self._changes = 0
         (root / ".casa").mkdir(exist_ok=True)
         (root / ".casa/auth-confirm.secret").write_text("only this house knows")
@@ -52,8 +54,13 @@ class Website:
                 return 503, {"ok": False}
             self.notes.append(json.loads(body))
             return 200, {"ok": True}
+        if path == "/auth/found":
+            self.founded_by.append(json.loads(body))
+            return 200, {"ok": True, "name": self.founded_by[-1]["name"]}
         if path in ("/auth/confirm", "/invite/redeem"):
             link = json.loads(body)
+            if self.is_new:
+                return 200, {"ok": False, "reason": "empty-roster"}
             self.came_by_a_link.append((link["nonce"], link["telegram_id"]))
             name = path == "/invite/redeem" and self.invites.pop(link["nonce"], None)
             return 200, {"ok": bool(name), "name": name or "", "reason": "expired"}

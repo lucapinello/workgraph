@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use crate::casa::door::Door;
+use crate::casa::door::{Door, says_yes};
 use crate::casa::reply_delivery::{FamilyReplyDelivery, GuardPolicy, MirrorOutcome, ReplyScope};
 use crate::casa::telegram_photo::handle_photo_shopping_turn;
 use crate::house::{again, people, website};
@@ -181,8 +181,8 @@ const FOUNDING_TTL_SECS: i64 = 15 * 60;
 /// [`worksgood::agency::human_binding::is_affirmative`] for the founding
 /// handshake's NO path. Anything that is neither yes nor no re-prompts.
 fn is_negative(body: &str) -> bool {
-    let n = body.trim().to_ascii_lowercase();
-    n == "no" || n == "n"
+    let n = body.trim_matches(|c: char| !c.is_alphabetic());
+    n.eq_ignore_ascii_case("no") || n.eq_ignore_ascii_case("n")
 }
 
 /// Derive an editable display name for a founding member from their Telegram
@@ -387,6 +387,7 @@ async fn found_household(
 async fn came_by_a_link(
     client: &reqwest::Client,
     founding: &mut std::collections::HashMap<String, PendingFounding>,
+    door: &mut Door,
     msg: &crate::notify::IncomingMessage,
 ) -> Option<String> {
     let in_private = matches!(msg.chat_type.as_deref(), Some("private") | None);
@@ -395,8 +396,13 @@ async fn came_by_a_link(
     }
     let at = chrono::Utc::now().format("%H:%M:%S");
     let number = msg.sender_id.as_deref();
+    let sign_in = parse_login_nonce(&msg.body).filter(|_| msg.has_bot_command);
+    let invite = parse_join_nonce(&msg.body).filter(|_| msg.has_bot_command);
+    if (sign_in.is_some() || invite.is_some()) && !door.may_try_a_link(msg) {
+        return None;
+    }
 
-    if let Some(nonce) = parse_login_nonce(&msg.body).filter(|_| msg.has_bot_command) {
+    if let Some(nonce) = sign_in {
         let Some(number) = number else {
             return Some(WebLoginOutcome::LinkExpired.reply());
         };
@@ -432,7 +438,7 @@ async fn came_by_a_link(
         return Some(question);
     }
 
-    if let Some(nonce) = parse_join_nonce(&msg.body).filter(|_| msg.has_bot_command) {
+    if let Some(nonce) = invite {
         let reply = match number {
             Some(number) => redeem_invite(client, nonce, number).await,
             None => "That invite link needs your Telegram profile — open it from your own chat with the bot.".into(),
@@ -448,7 +454,7 @@ async fn came_by_a_link(
 
     let pending = founding.get(number?).cloned()?;
     let is_late = chrono::Utc::now().timestamp() - pending.created > FOUNDING_TTL_SECS;
-    let says_yes = worksgood::agency::human_binding::is_affirmative(&msg.body);
+    let says_yes = says_yes(&msg.body);
     if !is_late && !says_yes && !is_negative(&msg.body) {
         return Some("Just reply YES to set up this home as yours, or NO to cancel.".into());
     }
@@ -705,7 +711,9 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
             if let (Some(from), Some(to)) = (&msg.chat_id, &msg.moved_to) {
                 let at = chrono::Utc::now().format("%H:%M:%S");
                 match door.follows(from, to) {
-                    Some(Ok(())) => println!("[{at}] the family's group has a new number"),
+                    Some(Ok(())) => {
+                        println!("[{at}] a group that the house knows has a new number")
+                    }
                     Some(Err(e)) => {
                         eprintln!("[{at}] could not keep the group's new number: {e:#}")
                     }
@@ -747,11 +755,6 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 continue;
             }
 
-            if door.leads_elsewhere(&msg) {
-                door.asks_about(&msg);
-                continue;
-            }
-
             if let Some(number) = &msg.sender_id {
                 if let Err(e) = people::learn_number(&workgraph_dir, number, &msg.sender) {
                     let at = chrono::Utc::now().format("%H:%M:%S");
@@ -769,27 +772,43 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 .unwrap_or_else(|| effective_chat_id.clone());
             let reply_scope = ReplyScope::from_chat_type(msg.chat_type.as_deref());
             // In the group the coordinator speaks for the house. In a private chat only the bot
-            // that person wrote to can answer them.
+            // that person wrote to can answer them, and in a new group the others may be missing.
+            let was_asked = Door::was_asked(&msg);
+            let by_the_same = was_asked || msg.chat_type.as_deref() == Some("private");
             let channel = channels
                 .iter()
-                .find(|c| {
-                    msg.chat_type.as_deref() == Some("private") && c.channel_type() == msg.channel
-                })
+                .find(|c| by_the_same && c.channel_type() == msg.channel)
                 .unwrap_or(channel);
-
-            // Nobody gets past this whom the house doesn't know. They sign in, join or set the house
-            // up; with anything else they read one line.
-            let from_a_link = came_by_a_link(&auth_client, &mut pending_founding, &msg).await;
-            if from_a_link.is_some() || !door.lets_in(&msg) {
-                if let Some(answer) = from_a_link.or_else(|| door.turns_away(&msg)) {
-                    let said = family_delivery
-                        .send(reply_scope, channel.bot_id(), &reply_target, &answer)
-                        .await;
+            // What is said at the door is for nobody else: they don't wait for it, and the kitchen
+            // screen doesn't show it.
+            let answer = |text: Option<String>| {
+                let Some(text) = text else { return };
+                let (delivery, to) = (family_delivery.clone(), reply_target.clone());
+                let bot = channel.bot_id().to_string();
+                tokio::spawn(async move {
+                    let said = delivery.send(ReplyScope::Private, &bot, &to, &text).await;
                     if let Err(e) = said {
                         let at = chrono::Utc::now().format("%H:%M:%S");
                         eprintln!("[{at}] could not answer at the door: {e}");
                     }
-                }
+                });
+            };
+
+            if was_asked {
+                answer(door.decides(&msg));
+                continue;
+            }
+            if door.leads_elsewhere(&msg) {
+                door.asks_about(&msg);
+                continue;
+            }
+
+            // Nobody gets past this whom the house doesn't know. They sign in, join or set the house
+            // up; with anything else they read one line.
+            let from_a_link =
+                came_by_a_link(&auth_client, &mut pending_founding, &mut door, &msg).await;
+            if from_a_link.is_some() || !door.lets_in(&msg) {
+                answer(from_a_link.or_else(|| door.turns_away(&msg)));
                 continue;
             }
 
@@ -959,9 +978,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 );
 
                 // Action IDs follow the pattern "action:task_id" (e.g. "approve:my-task")
-                let response = door
-                    .decides(&msg)
-                    .unwrap_or_else(|| handle_action(&workgraph_dir, action_id, &msg.sender));
+                let response = handle_action(&workgraph_dir, action_id, &msg.sender);
 
                 if let Err(e) = family_delivery
                     .send(
@@ -1855,7 +1872,7 @@ fn try_confirm_binding(workgraph_dir: &Path, sender: &str, body: &str) -> Option
         &mut bindings,
         sender,
         Some(sender),
-        body,
+        if says_yes(body) { "yes" } else { body },
         chrono::Utc::now(),
     )?;
     if let Err(e) = bindings.save(&agency_dir) {
@@ -3139,7 +3156,6 @@ async fn run_web_fast_lane_occurrence(
     root: &Path,
     message: &str,
     today: chrono::NaiveDate,
-    _calendar_owner: Option<&str>, // nothing here is written into the calendar
     physical_turn_key: &str,
     bot_id: &str,
     chat_id: &str,
@@ -3922,7 +3938,6 @@ pub fn run_web_inbound(
         &project_root(workgraph_dir),
         message,
         today,
-        owner_map.owner_for_domain(ownership::Domain::Calendar),
         &turn_alone,
         &bot_id,
         &chat,
@@ -6908,7 +6923,6 @@ domains = ["coordination"]
             root,
             words,
             today,
-            None,
             &first_key,
             "helper-9",
             "-100700",
@@ -6933,7 +6947,6 @@ domains = ["coordination"]
             root,
             "please help me with this",
             today,
-            None,
             &first_key,
             "decoy-bot",
             "-100999",
@@ -6969,7 +6982,6 @@ domains = ["coordination"]
             root,
             words,
             today,
-            None,
             &first_key,
             "helper-9",
             "-100700",
@@ -6999,7 +7011,6 @@ domains = ["coordination"]
             root,
             words,
             today,
-            None,
             &later_key,
             "helper-9",
             "-100700",

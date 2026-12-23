@@ -96,36 +96,37 @@ impl NotifyConfig {
         Ok(config)
     }
 
+    /// The file that [`load`](Self::load) reads: the project's own `.wg/notify.toml`, or else the
+    /// global one. `None` if there is neither.
+    pub fn file(project_root: Option<&Path>) -> Option<PathBuf> {
+        let own = project_root.map(|root| root.join(".wg").join("notify.toml"));
+        let global = [default_config_path(), legacy_config_path()];
+        let mut all = [own].into_iter().chain(global).flatten();
+        all.find(|file| file.exists())
+    }
+
     /// Load from the default location (`~/.config/worksgood/notify.toml`).
     /// Returns `Ok(None)` if the file does not exist.
     pub fn load_default() -> Result<Option<Self>> {
-        if let Some(canonical) = default_config_path() {
-            if canonical.exists() {
-                return Ok(Some(Self::load_from(&canonical)?));
-            }
-            if let Some(legacy) = legacy_config_path()
-                && legacy.exists()
-            {
-                eprintln!(
-                    "warning: using legacy notification config at {}; move it to {} (create the parent directory first)",
-                    legacy.display(),
-                    canonical.display()
-                );
-                return Ok(Some(Self::load_from(&legacy)?));
-            }
-        }
-        Ok(None)
+        Self::load(None)
     }
 
     /// Load from project-local `.wg/notify.toml`, falling back to global.
     pub fn load(project_root: Option<&Path>) -> Result<Option<Self>> {
-        if let Some(root) = project_root {
-            let local = root.join(".wg").join("notify.toml");
-            if local.exists() {
-                return Ok(Some(Self::load_from(&local)?));
-            }
+        let Some(file) = Self::file(project_root) else {
+            return Ok(None);
+        };
+        if let (true, Some(canonical)) = (
+            Some(&file) == legacy_config_path().as_ref(),
+            default_config_path(),
+        ) {
+            eprintln!(
+                "warning: using legacy notification config at {}; move it to {} (create the parent directory first)",
+                file.display(),
+                canonical.display()
+            );
         }
-        Self::load_default()
+        Self::load_from(&file).map(Some)
     }
 
     /// Convert routing config into a list of [`RoutingRule`]s.

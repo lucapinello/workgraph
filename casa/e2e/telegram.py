@@ -6,6 +6,7 @@ from collections import defaultdict, namedtuple
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 Message = namedtuple("Message", "bot chat text markup id")
+NOBODY = "1087968824"  # how Telegram shows administrators who don't say who they are: as a bot
 
 
 class Telegram:
@@ -17,6 +18,8 @@ class Telegram:
         self.refused = 0
         self.silent = False  # while it takes everything and never says a word
         self.strangers = set()  # the bots nobody has written to yet; those may only write to groups
+        self.slow_for = {}  # the seconds that a message to these chats takes
+        self._moved = {}  # the groups that have a new number, and which
         self._updates = defaultdict(list)
         self._files = {}
         self._number = 0
@@ -36,13 +39,18 @@ class Telegram:
                 bot = bot[len("bot"):].split(":")[0]
                 if telegram.silent:
                     return telegram._says_nothing()
+                chat, more = str(asked.get("chat_id", "-")), {}
+                time.sleep(telegram.slow_for.get(chat, 0))
                 refuses = telegram.refuses
-                if bot in telegram.strangers and not str(asked.get("chat_id", "-")).startswith("-"):
+                if bot in telegram.strangers and not chat.startswith("-"):
                     refuses = 403, "Forbidden: bot can't initiate conversation with a user"
+                if chat in telegram._moved:
+                    refuses = 400, "Bad Request: group chat was upgraded to a supergroup chat"
+                    more = {"parameters": {"migrate_to_chat_id": int(telegram._moved[chat])}}
                 if refuses:
                     telegram.refused += 1
                     code, reason = refuses
-                    answer = {"ok": False, "error_code": code, "description": reason}
+                    answer = {"ok": False, "error_code": code, "description": reason, **more}
                 else:
                     answer = {"ok": True, "result": telegram._answer(bot, method, asked)}
                 self.answer(json.dumps(answer).encode())
@@ -82,10 +90,18 @@ class Telegram:
             said["entities"] = [{"type": "bot_command", "offset": 0, "length": length}]
         self._deliver(bot, message=said)
 
-    def moves(self, group, to, bot, whom):
-        """Telegram turns this group into a supergroup, which has a number of its own."""
-        said = {"message_id": self._next(), "migrate_to_chat_id": int(to), **self._from(whom)}
-        self._deliver(bot, message={**said, "chat": {"id": int(group), "type": "group"}})
+    def moves(self, group, to, bot, whom, told_in_the_new=False):
+        """Telegram turns this group into a supergroup, which has a number of its own. That is told in
+        both of them, but a bot may miss one. From then on nothing arrives at the old number."""
+        said = {"message_id": self._next(), **self._from(whom)}
+        if told_in_the_new:
+            said["chat"] = {"id": int(to), "type": "supergroup"}
+            said["migrate_from_chat_id"] = int(group)
+        else:
+            said["chat"] = {"id": int(group), "type": "group"}
+            said["migrate_to_chat_id"] = int(to)
+        self._moved[group] = to
+        self._deliver(bot, message=said)
 
     def sends(self, person, bot, **what):
         """Somebody sends a picture (photo=b"...") or a voice message (voice=b"...")."""
@@ -113,17 +129,20 @@ class Telegram:
         said["reply_to_message"] = {"message_id": message.id, "chat": said["chat"]}
         self._deliver(message.bot, message=said)
 
-    def taps(self, message, label):
-        """The person who got `message` taps the button with this label."""
+    def taps(self, message, label, who=None):
+        """The person who got `message` taps the button with this label, or in a group this one."""
         buttons = [b for row in message.markup["inline_keyboard"] for b in row]
         [choice] = [b["callback_data"] for b in buttons if b["text"] == label]
-        tapped = {"id": str(self._next()), "data": choice, **self._from(message.chat)}
-        tapped["message"] = {"message_id": message.id, "date": 0, "chat": tapped.pop("chat")}
+        tapped = {"id": str(self._next()), "data": choice, **self._from(who or message.chat)}
+        chat = tapped.pop("chat")
+        if who:
+            chat = {"id": int(message.chat), "type": "group"}
+        tapped["message"] = {"message_id": message.id, "date": 0, "chat": chat}
         self._deliver(message.bot, callback_query=tapped)
 
     @staticmethod
     def _from(person):
-        sender = {"id": int(person), "is_bot": False, "first_name": "Somebody"}
+        sender = {"id": int(person), "is_bot": person == NOBODY, "first_name": "Somebody"}
         chat = {"id": int(person), "type": "private"}
         return {"date": int(time.time()), "from": sender, "chat": chat}
 

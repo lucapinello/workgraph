@@ -99,6 +99,22 @@ pub enum Answer {
     Buttons(Vec<(String, String)>),
 }
 
+/// A message as Telegram wants it.
+pub fn message(chat: &str, text: &str, answer: &Answer) -> serde_json::Value {
+    let mut body = json!({ "chat_id": chat, "text": text });
+    match answer {
+        Answer::None => {}
+        Answer::Words => body["reply_markup"] = json!({ "force_reply": true }),
+        Answer::Buttons(buttons) => {
+            let rows = buttons
+                .iter()
+                .map(|(reports, says)| json!([{ "text": says, "callback_data": reports }]));
+            body["reply_markup"] = json!({ "inline_keyboard": rows.collect::<Vec<_>>() });
+        }
+    }
+    body
+}
+
 /// Which message went out, so that a reply to it can be recognised.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sent {
@@ -127,17 +143,7 @@ pub fn write_to(
         (!theirs, !known, b.agent_id() != first.as_deref())
     });
 
-    let mut body = json!({ "chat_id": chat, "text": text });
-    match answer {
-        Answer::None => {}
-        Answer::Words => body["reply_markup"] = json!({ "force_reply": true }),
-        Answer::Buttons(buttons) => {
-            let rows = buttons
-                .iter()
-                .map(|(reports, says)| json!([{ "text": says, "callback_data": reports }]));
-            body["reply_markup"] = json!({ "inline_keyboard": rows.collect::<Vec<_>>() });
-        }
-    }
+    let body = message(&chat, text, answer);
     let runtime = tokio::runtime::Runtime::new()?;
     let mut last = anyhow::anyhow!("no bot is configured");
     for bot in bots {

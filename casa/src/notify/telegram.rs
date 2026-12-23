@@ -353,11 +353,37 @@ impl TelegramChannel {
     }
 
     /// Send a request to the Telegram Bot API and return the result.
+    ///
+    /// A group can get a new number, and what was asked for before that still has the old one. Then
+    /// Telegram refuses and says the new number, and the request goes there.
     pub async fn api_call(
         &self,
         method: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value> {
+        let (mut status, mut json) = self.answer_to(method, body).await?;
+        if let Some(new) = json["parameters"]["migrate_to_chat_id"].as_i64() {
+            let mut body = body.clone();
+            body["chat_id"] = new.to_string().into();
+            (status, json) = self.answer_to(method, &body).await?;
+        }
+        if !status.is_success() || json.get("ok") != Some(&serde_json::Value::Bool(true)) {
+            let desc = json
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("unknown error");
+            anyhow::bail!("Telegram API error ({}): {}", status, desc);
+        }
+
+        Ok(json)
+    }
+
+    /// What Telegram answers, also when it refuses. `Err`: nobody can tell whether it did it.
+    async fn answer_to(
+        &self,
+        method: &str,
+        body: &serde_json::Value,
+    ) -> Result<(reqwest::StatusCode, serde_json::Value)> {
         // NOT `.context(...)`: the request URL embeds the bot token, and a
         // `.context()`-wrapped reqwest error keeps that URL printable through
         // the anyhow source chain. See [`redacted_api_error`].
@@ -391,15 +417,7 @@ impl TelegramChannel {
             ))
         })?;
 
-        if !status.is_success() || json.get("ok") != Some(&serde_json::Value::Bool(true)) {
-            let desc = json
-                .get("description")
-                .and_then(|d| d.as_str())
-                .unwrap_or("unknown error");
-            anyhow::bail!("Telegram API error ({}): {}", status, desc);
-        }
-
-        Ok(json)
+        Ok((status, json))
     }
 
     /// Register this bot's slash-command menu via the Telegram `setMyCommands`

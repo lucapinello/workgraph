@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use worksgood::agency::human_binding::{TelegramBinding, TelegramBindingMap};
+use worksgood::agency::human_binding::{TelegramBinding, TelegramBindingMap, is_numeric_id};
 use worksgood::chat::{ChatMessage, outbox_path_ref};
 
 /// The lookups the family listener needs beyond WG's own.
@@ -44,7 +44,12 @@ impl BindingLookup for TelegramBindingMap {
             return Some(b);
         }
         let bare = username.filter(|s| !s.is_empty())?.trim_start_matches('@');
-        self.bindings.iter().find(|b| {
+        // Whom the house knows by number has no name in there, so nobody is them by name.
+        let mut by_name = self
+            .bindings
+            .iter()
+            .filter(|b| !is_numeric_id(&b.telegram_user));
+        by_name.find(|b| {
             b.telegram_user
                 .trim_start_matches('@')
                 .eq_ignore_ascii_case(bare)
@@ -165,6 +170,8 @@ mod tests {
         assert_eq!(agent(None, None), None);
         assert_eq!(agent(Some(""), Some("")), None);
         assert_eq!(agent(Some("1"), Some("stranger")), None);
+        let number = Some("8905550001");
+        assert_eq!(agent(Some("1"), number), None, "a name that looks like it");
     }
 
     #[test]

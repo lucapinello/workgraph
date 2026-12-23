@@ -25,9 +25,13 @@ use crate::notify::{IncomingMessage, NotificationChannel};
 /// How long the same chat waits before it is told the same thing again. A bot may only send so many
 /// messages a minute, and those are for the family.
 const AGAIN: Duration = Duration::minutes(10);
+/// How many links of the website somebody may try in that time whom the house doesn't know. The
+/// family waits while the website is asked about one.
+const LINKS: usize = 5;
 
-/// The groups that whoever looks after the house was asked about, and when.
-type Asked = BTreeMap<String, DateTime<Utc>>;
+/// The groups that whoever looks after the house was asked about, each with the number it has now
+/// (see [`Door::follows`]).
+type Asked = BTreeMap<String, String>;
 const ASKED: &str = "groups.json";
 
 /// What the buttons under such a question report.
@@ -36,11 +40,13 @@ const NOT_OURS: &str = "other-group";
 
 pub(crate) struct Door {
     wg: PathBuf,
-    /// The settings of the bots, as they could last be read.
+    /// The settings of the bots and who lives here, as they could last be read.
     bots: TelegramConfig,
+    people: TelegramBindingMap,
     /// The group that was named when this was started, if one was.
     named: Option<String>,
-    told: HashMap<String, DateTime<Utc>>,
+    told: Lately,
+    links: Lately,
 }
 
 impl Door {
@@ -48,8 +54,10 @@ impl Door {
         Self {
             wg: wg.into(),
             bots: bots.clone(),
+            people: TelegramBindingMap::default(),
             named: named.map(Into::into),
-            told: HashMap::new(),
+            told: Lately::default(),
+            links: Lately::default(),
         }
     }
 
@@ -58,44 +66,67 @@ impl Door {
         in_a_group(msg) && !self.is_ours(msg.chat_id.as_deref().unwrap_or_default())
     }
 
+    /// Whether the website is asked about the link they came with.
+    pub(crate) fn may_try_a_link(&mut self, msg: &IncomingMessage) -> bool {
+        let chat = msg.chat_id.as_deref().unwrap_or_default();
+        self.person(msg).is_some() || self.links.has_room(chat, LINKS)
+    }
+
     /// Whether what they wrote may go on. In the family's group everybody may write, in private only
     /// the family, and only the family presses buttons. Who was invited says yes first.
-    pub(crate) fn lets_in(&self, msg: &IncomingMessage) -> bool {
+    pub(crate) fn lets_in(&mut self, msg: &IncomingMessage) -> bool {
         let presses = msg.action_id.is_some();
         if in_a_group(msg) && !presses {
             return true;
         }
-        person(&self.wg, msg)
-            .is_some_and(|who| who.confirmed || (!presses && is_affirmative(&msg.body)))
+        let joins = !presses && !has_a_recording(msg) && says_yes(&msg.body);
+        self.person(msg).is_some_and(|who| who.confirmed || joins)
     }
 
-    /// What somebody reads who isn't let in. `None` if they read it only a moment ago.
+    /// What somebody reads who isn't let in. `None`: nothing. In the family's group it would be for
+    /// everybody, and a stranger has read it a moment ago.
     pub(crate) fn turns_away(&mut self, msg: &IncomingMessage) -> Option<String> {
-        let chat = msg.chat_id.as_ref()?;
-        self.is_time_for(chat).then(|| match person(&self.wg, msg) {
-            Some(invited) => format!(
+        let chat = msg.chat_id.as_deref().filter(|_| !in_a_group(msg))?;
+        match self.person(msg) {
+            // Every time, until they are in.
+            Some(invited) => Some(format!(
                 "Hi {}! \u{1f44b} You've been invited to this family. Reply YES and you're in.",
                 invited.name
-            ),
+            )),
             // Not even who lives here.
-            None => onboarding_line(None),
-        })
+            None => {
+                let is_time = self.told.has_room(chat, 1);
+                is_time.then(|| onboarding_line(None))
+            }
+        }
     }
 
     /// The group has a new number (see [`IncomingMessage::moved_to`]). If it is the family's, the
     /// settings get it too. `None`: it is not.
     pub(crate) fn follows(&mut self, from: &str, to: &str) -> Option<Result<()>> {
-        self.is_ours(from)
-            .then(|| set_group(&self.wg, to, Some(from)))
+        if self.is_ours(from) {
+            return Some(set_group(&self.wg, to, Some(from)));
+        }
+        // It may become the family's with the question that is out, and that has the old number.
+        let asked = House::new(&self.wg).ok()?.state(ASKED);
+        let is_asked = read_state::<Asked>(&asked).is_ok_and(|asked| asked.contains_key(from));
+        is_asked.then(|| {
+            update_state(&asked, |asked: &mut Asked| {
+                for now in asked.values_mut().filter(|now| *now == from) {
+                    *now = to.into();
+                }
+                asked.insert(to.into(), to.into());
+            })
+        })
     }
 
     /// Somebody of the family writes in a group that isn't the family's. It may be their new one,
     /// and whoever looks after the house is asked that once.
     pub(crate) fn asks_about(&mut self, msg: &IncomingMessage) {
-        let (Some(group), Some(writer)) = (msg.chat_id.clone(), person(&self.wg, msg)) else {
+        let (Some(group), Some(writer)) = (msg.chat_id.clone(), self.person(msg).cloned()) else {
             return;
         };
-        if !writer.confirmed || !self.is_time_for(&group) {
+        if !writer.confirmed || !self.told.has_room(&group, 1) {
             return;
         }
         let (wg, bot, has_one) = (self.wg.clone(), msg.channel.clone(), self.has_a_group());
@@ -107,39 +138,45 @@ impl Door {
         });
     }
 
-    /// The answer to a button of [`ask`]. `None`: this button belongs to something else.
-    pub(crate) fn decides(&mut self, msg: &IncomingMessage) -> Option<String> {
-        let (says, group) = msg.action_id.as_deref()?.split_once(':')?;
-        let ours = match says {
-            OURS => true,
-            NOT_OURS => false,
-            _ => return None,
-        };
-        let done = self.decide(group, ours, msg.sender_id.as_deref());
-        Some(done.unwrap_or_else(|e| {
-            eprintln!("[casa] could not change the family's group: {e:#}");
-            "I couldn't change that. You can choose the group on the settings page.".into()
-        }))
+    /// Whether this is the answer to [`ask`].
+    pub(crate) fn was_asked(msg: &IncomingMessage) -> bool {
+        chosen(msg).is_some()
     }
 
-    fn decide(&mut self, group: &str, ours: bool, by: Option<&str>) -> Result<String> {
+    /// What is said to that. `None`: nothing, because it wasn't their question.
+    pub(crate) fn decides(&mut self, msg: &IncomingMessage) -> Option<String> {
+        let (group, ours) = chosen(msg)?;
+        self.decide(group, ours, msg).unwrap_or_else(|e| {
+            eprintln!("[casa] could not change the family's group: {e:#}");
+            Some("I couldn't change that. You can choose the group on the settings page.".into())
+        })
+    }
+
+    fn decide(&mut self, group: &str, ours: bool, by: &IncomingMessage) -> Result<Option<String>> {
         let house = House::new(&self.wg)?;
-        let asked: Asked = read_state(&house.state(ASKED))?;
-        if by != Some(&people::owner(&house)?.telegram_user) || !asked.contains_key(group) {
-            return Ok("That one is already settled, thank you.".into());
+        let is_owner = |owner: TelegramBinding| by.sender_id == Some(owner.telegram_user);
+        if !people::owner(&house).is_ok_and(is_owner) {
+            return Ok(None);
         }
+        let asked: Asked = read_state(&house.state(ASKED))?;
+        let Some(now) = asked.get(group).cloned() else {
+            return Ok(Some("That one is already settled, thank you.".into()));
+        };
+        let there = if in_a_group(by) { "here" } else { "there" };
         if !ours {
-            return Ok("All right, I'll stay quiet there.".into());
+            return Ok(Some(format!("All right, I'll stay quiet {there}.")));
         }
         self.look_again();
         let before: Vec<_> = self.groups().map(Into::into).collect();
-        set_group(&self.wg, group, None)?;
+        set_group(&self.wg, &now, None)?;
+        self.named = None;
         // Nobody has to be asked about the group they have just left.
         update_state(&house.state(ASKED), |asked: &mut Asked| {
-            asked.remove(group);
-            asked.extend(before.into_iter().map(|old| (old, Utc::now())));
+            asked.retain(|_, number| *number != now);
+            asked.extend(before.into_iter().map(|old: String| (old.clone(), old)));
         })?;
-        Ok("Good, that's our group from now on. I'm listening there.".into())
+        let said = format!("Good, that's our group from now on. I'm listening {there}.");
+        Ok(Some(said))
     }
 
     fn is_ours(&mut self, group: &str) -> bool {
@@ -155,6 +192,15 @@ impl Door {
         }
     }
 
+    /// Who wrote this, if the house knows them. They may not have joined yet.
+    fn person(&mut self, msg: &IncomingMessage) -> Option<&TelegramBinding> {
+        if let Ok(people) = TelegramBindingMap::load(&self.wg.join("agency")) {
+            self.people = people;
+        }
+        self.people
+            .find_by_identity(msg.sender_id.as_deref(), Some(&msg.sender))
+    }
+
     fn has_a_group(&self) -> bool {
         self.groups().next().is_some()
     }
@@ -166,30 +212,55 @@ impl Door {
             .map(|id| id.trim())
             .filter(|id| !id.is_empty())
     }
+}
 
-    fn is_time_for(&mut self, chat: &str) -> bool {
+/// When something was last done for each chat, for as long as it counts.
+#[derive(Default)]
+struct Lately(HashMap<String, Vec<DateTime<Utc>>>);
+
+impl Lately {
+    /// Whether this chat gets it once more, with so many in ten minutes. If so, that is counted.
+    fn has_room(&mut self, chat: &str, times: usize) -> bool {
         let now = Utc::now();
-        self.told.retain(|_, at| now - *at < AGAIN);
-        let is_time = !self.told.contains_key(chat);
-        if is_time {
-            self.told.insert(chat.into(), now);
+        self.0.retain(|_, at| {
+            at.retain(|at| now - *at < AGAIN);
+            !at.is_empty()
+        });
+        let at = self.0.entry(chat.into()).or_default();
+        let has_room = at.len() < times;
+        if has_room {
+            at.push(now);
         }
-        is_time
+        has_room
     }
+}
+
+/// A yes to an invitation or to a new home: that word, with whatever stands around it. WG takes
+/// nothing else for one, so that nobody joins by mistake.
+pub(crate) fn says_yes(text: &str) -> bool {
+    is_affirmative(text.trim_matches(|c: char| !c.is_alphabetic()))
 }
 
 fn in_a_group(msg: &IncomingMessage) -> bool {
     !matches!(msg.chat_type.as_deref(), Some("private") | None)
 }
 
-/// Who wrote this, if the house knows them. They may not have joined yet.
-fn person(wg: &Path, msg: &IncomingMessage) -> Option<TelegramBinding> {
-    let people = TelegramBindingMap::load(&wg.join("agency")).ok()?;
-    people
-        .find_by_identity(msg.sender_id.as_deref(), Some(&msg.sender))
-        .cloned()
+/// A voice message or a photo is about something, also with a "yes" written under it.
+fn has_a_recording(msg: &IncomingMessage) -> bool {
+    msg.voice_file_id.is_some() || msg.photo_file_id.is_some()
 }
 
+/// The group that somebody was asked about with this button, and whether it says yes.
+fn chosen(msg: &IncomingMessage) -> Option<(&str, bool)> {
+    match msg.action_id.as_deref()?.split_once(':')? {
+        (OURS, group) => Some((group, true)),
+        (NOT_OURS, group) => Some((group, false)),
+        _ => None,
+    }
+}
+
+/// Ask whoever looks after the house, in private or, where no bot can write to them, in the group
+/// itself. Only their answer counts there too.
 fn ask(
     wg: &Path,
     group: &str,
@@ -199,18 +270,19 @@ fn ask(
 ) -> Result<()> {
     let house = House::new(wg)?;
     let asked = house.state(ASKED);
-    let is_new = |asked: &mut Asked| asked.insert(group.into(), Utc::now()).is_none();
+    let is_new = |asked: &mut Asked| asked.insert(group.into(), group.into()).is_none();
     if !update_state(&asked, is_new)? {
         return Ok(());
     }
     let sent = (|| {
         let owner = people::owner(&house)?;
-        let bots = NotifyConfig::load_from(&wg.join("notify.toml"))?;
+        let bots = NotifyConfig::load(wg.parent())?.context("there are no settings")?;
         let bots = TelegramChannel::all_from_notify_config(&bots)?;
         let bot = bots.iter().find(|bot| bot.channel_type() == heard_by);
         let bot = bot.context("the bot that heard it is gone")?;
-        let this = json!({ "chat_id": group });
-        let about = tokio::runtime::Runtime::new()?.block_on(bot.api_call("getChat", &this))?;
+        let runtime = tokio::runtime::Runtime::new()?;
+        let call = |method: &str, body| runtime.block_on(bot.api_call(method, &body));
+        let about = call("getChat", json!({ "chat_id": group }))?;
         let title = about["result"]["title"]
             .as_str()
             .unwrap_or("without a name");
@@ -228,29 +300,42 @@ fn ask(
                 "Is it your family's group? If you say yes, we answer there."
             }
         );
-        let buttons = [
-            (OURS, "Yes, that's our group"),
-            (NOT_OURS, "No, stay quiet there"),
-        ];
-        let buttons = buttons.map(|(says, label)| (format!("{says}:{group}"), label.into()));
-        people::write_to(
-            &house,
-            &owner,
-            None,
-            &text,
-            &Answer::Buttons(buttons.into()),
-        )
+        let buttons = |no: &str| {
+            let yes = (format!("{OURS}:{group}"), "Yes, that's our group".into());
+            Answer::Buttons(vec![yes, (format!("{NOT_OURS}:{group}"), no.into())])
+        };
+        let no = "No, stay quiet there";
+        let Err(e) = people::write_to(&house, &owner, None, &text, &buttons(no)) else {
+            return Ok(());
+        };
+        eprintln!("[casa] asking in the group itself whose it is: {e:#}");
+        let text = format!(
+            "{}, is this {} If you say yes, {}",
+            owner.name,
+            if has_one {
+                "the family's new group?"
+            } else {
+                "our family's group?"
+            },
+            if has_one {
+                "I leave the old one and listen here."
+            } else {
+                "we answer here."
+            },
+        );
+        let body = people::message(group, &text, &buttons("No, stay quiet here"));
+        call("sendMessage", body).map(drop)
     })();
     if sent.is_err() {
         update_state(&asked, |asked: &mut Asked| asked.remove(group))?;
     }
-    sent.map(drop)
+    sent
 }
 
 /// Give the bots this group, all of them or those that had the one `instead_of` it. Everything else
 /// in their settings stays as it is.
 fn set_group(wg: &Path, group: &str, instead_of: Option<&str>) -> Result<()> {
-    let file = wg.join("notify.toml");
+    let file = NotifyConfig::file(wg.parent()).context("there are no settings of the bots")?;
     let text = std::fs::read_to_string(&file).context("the settings of the bots")?;
     let mut settings: DocumentMut = text.parse()?;
     let set = |of: &mut dyn TableLike| match of.get_mut("chat_id").and_then(Item::as_value_mut) {
@@ -304,6 +389,12 @@ agent_id  = "ben"
         let wg = dir.path().join(".wg");
         std::fs::create_dir(&wg).unwrap();
         std::fs::write(wg.join("notify.toml"), settings).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let only_ours = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(wg.join("notify.toml"), only_ours).unwrap();
+        }
         let mut people = TelegramBindingMap::default();
         for (number, name, joined) in [("5550001", "Sam", true), ("5550009", "Kim", false)] {
             let mut person = TelegramBinding::new(number, name, name, None, Utc::now());
@@ -329,9 +420,14 @@ agent_id  = "ben"
     }
 
     fn presses(who: i64, button: &str) -> IncomingMessage {
+        presses_in(who, who, button)
+    }
+
+    fn presses_in(chat: i64, who: i64, button: &str) -> IncomingMessage {
+        let kind = if chat < 0 { "group" } else { "private" };
         let tap = json!({
             "id": "1", "data": button, "from": { "id": who, "is_bot": false },
-            "message": { "message_id": 2, "date": 1, "chat": { "id": who, "type": "private" } },
+            "message": { "message_id": 2, "date": 1, "chat": { "id": chat, "type": kind } },
         });
         decode_update(
             &json!({ "update_id": 1, "callback_query": tap }),
@@ -351,6 +447,11 @@ agent_id  = "ben"
             );
         }
         assert!(!door.lets_in(&presses(666, "done:some-task")));
+        let mut other = [(); 3].map(|()| writes(666, 666, "yes"));
+        other[0].reply_to = Some(crate::notify::MessageId("1".into()));
+        other[1].voice_file_id = Some("1".into());
+        other[2].photo_file_id = Some("1".into());
+        assert_eq!(other.map(|msg| door.lets_in(&msg)), [false; 3]);
 
         let line = door.turns_away(&writes(666, 666, "/week")).unwrap();
         assert!(line.contains("I don't recognise you yet") && !line.contains("Sam"));
@@ -363,6 +464,9 @@ agent_id  = "ben"
             door.turns_away(&writes(667, 667, "hi")).is_some(),
             "that is somebody else"
         );
+        door.told.0.get_mut("666").unwrap()[0] -= AGAIN;
+        let mut later = || door.turns_away(&writes(666, 666, "hello?")).is_some();
+        assert_eq!([later(), later()], [true, false], "ten minutes later");
     }
 
     #[test]
@@ -370,12 +474,55 @@ agent_id  = "ben"
         let (_dir, mut door) = house(SETTINGS);
         assert!(!door.lets_in(&writes(5550009, 5550009, "/week")));
         assert!(!door.lets_in(&presses(5550009, "yes")));
-        let line = door.turns_away(&writes(5550009, 5550009, "/start"));
-        assert!(
-            line.unwrap()
-                .contains("Hi Kim! \u{1f44b} You've been invited")
-        );
-        assert!(door.lets_in(&writes(5550009, 5550009, "yes")));
+        for words in ["/start", "yes please, who are you?", "what?"] {
+            let msg = writes(5550009, 5550009, words);
+            assert!(!door.lets_in(&msg), "{words}");
+            let line = door.turns_away(&msg).expect("every time");
+            assert!(line.contains("Hi Kim! \u{1f44b} You've been invited"));
+        }
+        for yes in ["yes", "Yes!", "YES. \u{1f60a}", " y "] {
+            let mut msg = writes(5550009, 5550009, yes);
+            assert!(door.lets_in(&msg), "{yes}");
+            msg.voice_file_id = Some("1".into());
+            assert!(
+                !door.lets_in(&msg),
+                "they say something else than they write"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guest_presses_no_buttons_in_the_familys_group() {
+        let (_dir, mut door) = house(SETTINGS);
+        assert!(door.lets_in(&presses_in(-1009, 5550001, "done:some-task")));
+        for guest in [666, 5550009] {
+            let msg = presses_in(-1009, guest, "done:some-task");
+            assert!(!door.lets_in(&msg));
+            assert_eq!(door.turns_away(&msg), None, "everybody would read it");
+        }
+    }
+
+    #[test]
+    fn who_lives_here_is_known_while_somebody_writes_the_list() {
+        let (dir, mut door) = house(SETTINGS);
+        let week = writes(5550001, 5550001, "/week");
+        assert!(door.lets_in(&week));
+        let list = dir.path().join(".wg/agency/bindings/telegram.yaml");
+        let whole = std::fs::read_to_string(&list).unwrap();
+        std::fs::write(&list, format!("{whole}- telegram_user: [\n")).unwrap();
+        assert!(door.lets_in(&week));
+        std::fs::write(&list, whole.replace("5550001", "5550002")).unwrap();
+        assert!(!door.lets_in(&week), "and whoever has left is out at once");
+    }
+
+    #[test]
+    fn only_the_family_tries_links_without_end() {
+        let (_dir, mut door) = house(SETTINGS);
+        let mut may_try = |who| door.may_try_a_link(&writes(who, who, "/start login_guess"));
+        assert!((0..LINKS).all(|_| may_try(666)));
+        assert!(!may_try(666));
+        assert!(may_try(667));
+        assert!((0..3 * LINKS).all(|_| may_try(5550001) && may_try(5550009)));
     }
 
     #[test]
@@ -413,6 +560,13 @@ agent_id  = "ben"
             SETTINGS.replace("-1009", "-100777"),
             "and nothing else"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::metadata(dir.path().join(".wg/notify.toml")).unwrap();
+            let rights = file.permissions().mode() & 0o777;
+            assert_eq!(rights, 0o600, "the bots' secrets are in there");
+        }
         assert!(!door.leads_elsewhere(&writes(5550001, -100777, "hello")));
 
         let mut moved = json!({
@@ -448,16 +602,17 @@ agent_id  = "ben"
         );
         let file = dir.path().join(".wg/casa").join(ASKED);
         update_state(&file, |asked: &mut Asked| {
-            asked.insert("-1008".into(), Utc::now());
+            asked.insert("-1008".into(), "-1008".into());
         })
         .unwrap();
         assert_eq!(
             door.decides(&presses(5550009, &yes)),
-            settled,
+            None,
             "Kim wasn't asked"
         );
-        assert_eq!(door.decides(&presses(5550001, "some-task#yes")), None);
-        assert_eq!(door.decides(&presses(5550001, "done:some-task")), None);
+        assert!(Door::was_asked(&presses(5550001, &yes)));
+        assert!(!Door::was_asked(&presses(5550001, "some-task#yes")));
+        assert!(!Door::was_asked(&presses(5550001, "done:some-task")));
 
         let no = door.decides(&presses(5550001, &format!("{NOT_OURS}:-1008")));
         assert_eq!(no.unwrap(), "All right, I'll stay quiet there.");
