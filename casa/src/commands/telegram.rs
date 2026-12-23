@@ -574,11 +574,11 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
         use crate::notify::telegram_pacing;
         let listener_start = chrono::Utc::now().timestamp();
         let mut backlog_notified = false;
-        // Shared so the OFF-LOOP conversation turn (spawned below) can mark its
-        // reply *sent* when it completes — that ends the pending turn so a genuine
-        // follow-up arriving after the answer is a NEW turn, never coalesced away
-        // (BUG 2, the 2026-07-12 swallowed "why they don't reply?"). Locked only
-        // for the trivial admit/mark calls, never across an `.await`.
+        // Shared so the OFF-LOOP conversation turn (spawned below) can end its
+        // pending turn when it completes, so that a genuine follow-up arriving after
+        // the answer is a NEW turn, never coalesced away (BUG 2, the 2026-07-12
+        // swallowed "why they don't reply?"). Locked only for the trivial admit/mark
+        // calls, never across an `.await`.
         let coalescer =
             std::sync::Arc::new(std::sync::Mutex::new(telegram_pacing::BurstCoalescer::default()));
 
@@ -1309,11 +1309,7 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                 ),
             );
 
-            // If the concierge (auto-routed otto) case admits below, this holds
-            // the agent id so the spawned turn can mark its reply sent (BUG 2).
-            let mut coalesced_named_agent: Option<String> = None;
-
-            let (route_channel, route_body) = match election {
+            let (route_channel, route_body, busy) = match election {
                 Election::Silence(_) => {
                     // Small-talk / no-chat-id / no-voice — bots stay quiet. The
                     // decision line above already recorded the reason.
@@ -1410,17 +1406,16 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                     // DOMAIN-elected auto-route (an unaddressed ask sent to its
                     // domain owner's voice) is the same kind of auto-routed team
                     // ask as the concierge case, so it coalesces the same way.
+                    let mut busy = None;
                     if matches!(
                         addressed_by,
                         crate::notify::telegram_group::AddressedBy::Concierge
                             | crate::notify::telegram_group::AddressedBy::Domain(_)
                     ) {
                         let agent = bot.agent_id.as_deref().unwrap_or(&bot.bot_id);
-                        if !coalescer
-                            .lock()
-                            .unwrap()
-                            .admit_named(agent, chrono::Utc::now().timestamp())
-                        {
+                        let now = chrono::Utc::now().timestamp();
+                        busy = telegram_pacing::Busy::with(&coalescer, agent, now);
+                        if busy.is_none() {
                             println!(
                                 "[{}] concierge coalesced (burst) — msg {}",
                                 chrono::Utc::now().format("%H:%M:%S"),
@@ -1428,13 +1423,10 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                             );
                             continue;
                         }
-                        // Remember the admitted agent so the spawned turn below can
-                        // mark its reply sent when it finishes composing (BUG 2).
-                        coalesced_named_agent = Some(agent.to_string());
                     }
-                    (bot.channel_type.clone(), body.clone())
+                    (bot.channel_type.clone(), body.clone(), busy)
                 }
-                Election::Private => (msg.channel.clone(), msg.body.clone()),
+                Election::Private => (msg.channel.clone(), msg.body.clone(), None),
             };
 
             // Family command with a leading @mention (e.g. "@otto /shopping").
@@ -1830,12 +1822,9 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                             ReplyScope::Private
                         };
                         let family_delivery_owned = family_delivery.clone();
-                        // Hand the coalescer + admitted agent into the spawn so it
-                        // marks the reply *sent* when it finishes — ending the
-                        // pending turn so the next follow-up is a new turn (BUG 2).
-                        let coalescer_spawn = coalescer.clone();
-                        let coalesced_agent_spawn = coalesced_named_agent.clone();
                         tokio::spawn(async move {
+                            // Until the answer is there, or nothing came of it.
+                            let _busy = busy;
                             let base = convo::BotReplySink::new(cfg_owned.clone());
                             let sink = family_delivery_owned.wrap(
                                 base,
@@ -1866,14 +1855,6 @@ pub fn run_listen(dir: &Path, chat_id: Option<&str>) -> Result<()> {
                                     chrono::Utc::now().format("%H:%M:%S"),
                                     sender,
                                 ),
-                            }
-                            // The turn is done (reply sent, or failed fast into the
-                            // glitched follow-up) — end its pending window so a
-                            // genuine follow-up to the concierge is a NEW turn, not
-                            // coalesced away (BUG 2). Only set for the concierge
-                            // case; None for 1:1 / named turns that never coalesced.
-                            if let Some(agent) = coalesced_agent_spawn {
-                                coalescer_spawn.lock().unwrap().mark_named_sent(&agent);
                             }
                         });
                     }

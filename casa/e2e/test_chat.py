@@ -45,6 +45,15 @@ class Chat(HouseTest):
         self.assertIn("You: Fish or noodles?\n", self.told("chat")[-1])
         says("and with what?", BEN, "With lemon.")
 
+    def test_what_is_written_right_after_something_was_done_at_once(self):
+        """Nobody is named in it, so the house chooses who answers. She was taken for busy for half a minute."""
+        noted = lambda: [m.bot for m in self.telegram.to(GROUP) if "Will do" in m.text]
+        self.telegram.writes(SAM, ADA, "remind me tomorrow at 9am to call the vet", group=GROUP)
+        self.until("Ada has noted it", lambda: noted() == [ADA])
+        self.telegram.writes(SAM, ADA, "remind me tomorrow at 10am to pay the milkman", group=GROUP)
+        self.until("and the next one", lambda: noted() == [ADA, ADA], 20)
+        self.says_in_the_group("What's on today?", ADA, "Nothing today.")
+
     def test_a_conversation_with_a_helper_lasts_ten_minutes(self):
         """As long as on the website. After that a word in the group is the family's own again."""
         says = self.says_in_the_group
